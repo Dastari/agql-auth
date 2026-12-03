@@ -1,6 +1,7 @@
 use async_graphql::Value as GqlValue;
-use async_graphql::{Context, ErrorExtensions, Result as GraphqlResult};
+use async_graphql::{Context, Data, ErrorExtensions, Result as GraphqlResult};
 
+use std::any::{Any, TypeId};
 use std::sync::Arc;
 
 use crate::{
@@ -41,6 +42,108 @@ pub fn principal_from_ctx_opt(ctx: &Context<'_>) -> Option<AuthPrincipal> {
 
     ctx.data_opt::<ApiTokenPrincipal>()
         .map(|principal| AuthPrincipal::ApiToken(principal.clone()))
+}
+
+/// Strictly reads an optional authenticated principal across all four
+/// `async-graphql` context data layers (`execute_data`, `query_data`,
+/// `session_data`, and `schema_env.data`).
+///
+/// Unlike [`principal_from_ctx_opt`], which returns the first match from
+/// `ctx.data_opt`, this helper fails closed with `AuthError::Forbidden` when:
+///
+/// - Any identity (`AuthPrincipal`, `AuthUser`, or `ApiTokenPrincipal`) is
+///   installed only on `ctx.schema_env.data` without a matching request-scoped
+///   principal in `execute_data`, `query_data`, or `session_data`.
+/// - Conflicting or opposite-class principal values (`AuthPrincipal` vs
+///   `AuthUser` vs `ApiTokenPrincipal`) coexist within a layer or across
+///   layers.
+///
+/// Returns `Ok(None)` when no principal is present in any layer.
+pub fn principal_from_ctx_strict_opt(ctx: &Context<'_>) -> GraphqlResult<Option<AuthPrincipal>> {
+    let mut request_principal: Option<AuthPrincipal> = None;
+    if let Some(execute_data) = ctx.execute_data {
+        collect_layer_principals(execute_data, &mut request_principal)?;
+    }
+    collect_layer_principals(&ctx.query_env.query_data, &mut request_principal)?;
+    collect_layer_principals(&ctx.query_env.session_data, &mut request_principal)?;
+
+    let mut schema_principal = request_principal.clone();
+    let saw_schema_principal =
+        collect_layer_principals(&ctx.schema_env.data, &mut schema_principal)?;
+    if saw_schema_principal && request_principal.is_none() {
+        return Err(AuthError::Forbidden.extend());
+    }
+
+    Ok(request_principal)
+}
+
+/// Strictly reads a required authenticated principal across all four
+/// `async-graphql` context data layers.
+///
+/// See [`principal_from_ctx_strict_opt`] for coherence rules. Returns
+/// `AuthError::Unauthenticated` when no principal is present in any layer, and
+/// `AuthError::Forbidden` on schema-only or conflicting identity layers.
+pub fn principal_from_ctx_strict(ctx: &Context<'_>) -> GraphqlResult<AuthPrincipal> {
+    principal_from_ctx_strict_opt(ctx)?.ok_or(AuthError::Unauthenticated.extend())
+}
+
+/// Strictly reads an optional authenticated user across all four
+/// `async-graphql` context data layers.
+///
+/// Applies the full coherence rules of [`principal_from_ctx_strict_opt`], and
+/// additionally returns `AuthError::Forbidden` if an [`ApiTokenPrincipal`] is
+/// present where a user session is expected.
+pub fn auth_user_from_ctx_strict_opt(ctx: &Context<'_>) -> GraphqlResult<Option<AuthUser>> {
+    match principal_from_ctx_strict_opt(ctx)? {
+        Some(AuthPrincipal::User(user)) => Ok(Some(user)),
+        Some(AuthPrincipal::ApiToken(_)) => Err(AuthError::Forbidden.extend()),
+        None => Ok(None),
+    }
+}
+
+/// Strictly reads a required authenticated user across all four
+/// `async-graphql` context data layers.
+///
+/// Applies the full coherence rules of [`principal_from_ctx_strict_opt`].
+/// Returns `AuthError::Unauthenticated` when no principal is present, and
+/// `AuthError::Forbidden` on schema-only, conflicting, or API-token identity.
+pub fn auth_user_from_ctx_strict(ctx: &Context<'_>) -> GraphqlResult<AuthUser> {
+    match principal_from_ctx_strict(ctx)? {
+        AuthPrincipal::User(user) => Ok(user),
+        AuthPrincipal::ApiToken(_) => Err(AuthError::Forbidden.extend()),
+    }
+}
+
+fn layer_data_opt<T: Any + Send + Sync>(data: &Data) -> Option<&T> {
+    data.get(&TypeId::of::<T>())
+        .and_then(|value| value.downcast_ref::<T>())
+}
+
+fn collect_layer_principals(
+    data: &Data,
+    expected: &mut Option<AuthPrincipal>,
+) -> GraphqlResult<bool> {
+    let mut saw_any = false;
+    let candidates = [
+        layer_data_opt::<AuthPrincipal>(data).cloned(),
+        layer_data_opt::<AuthUser>(data)
+            .cloned()
+            .map(AuthPrincipal::User),
+        layer_data_opt::<ApiTokenPrincipal>(data)
+            .cloned()
+            .map(AuthPrincipal::ApiToken),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        saw_any = true;
+        match expected {
+            Some(existing) if existing != &candidate => {
+                return Err(AuthError::Forbidden.extend());
+            }
+            Some(_) => {}
+            None => *expected = Some(candidate),
+        }
+    }
+    Ok(saw_any)
 }
 
 /// Reads auth runtime data from an `async-graphql` context, if present.

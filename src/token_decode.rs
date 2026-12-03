@@ -189,8 +189,9 @@ pub(crate) fn decode_access_token_claims(
     validate_type_and_purpose(&claims, config.purpose_policy)?;
     Uuid::parse_str(&claims.sid).map_err(|_| AuthError::InvalidAccessToken)?;
     let scopes = parse_access_token_scopes(&claims, config.legacy_scope_claims)?;
+    let verified_audience = resolve_verified_audience(&claims, &validation);
 
-    let metadata = claims_to_metadata(&claims);
+    let metadata = claims_to_metadata(&claims, verified_audience.as_deref());
     config
         .claim_requirements
         .validate_with_confirmation(&metadata, config.presented_confirmation.as_ref())
@@ -205,12 +206,17 @@ pub(crate) fn decode_access_token_claims(
             .map_err(|_| AuthError::InvalidAccessToken)?;
     }
 
-    Ok(DecodedAccessTokenClaims { claims, scopes })
+    Ok(DecodedAccessTokenClaims {
+        claims,
+        scopes,
+        verified_audience,
+    })
 }
 
 pub(crate) struct DecodedAccessTokenClaims {
     claims: AccessTokenClaims,
     scopes: Vec<String>,
+    verified_audience: Option<String>,
 }
 
 fn validate_time_claims(
@@ -262,9 +268,35 @@ fn validate_type_and_purpose(
     }
 }
 
-pub(crate) fn claims_to_metadata(claims: &AccessTokenClaims) -> AccessTokenMetadata {
+fn resolve_verified_audience(
+    claims: &AccessTokenClaims,
+    validation: &Validation,
+) -> Option<String> {
+    let expected = validation.aud.as_ref();
+    match &claims.aud {
+        JsonValue::String(aud) => (!aud.trim().is_empty()
+            && expected.is_none_or(|allowed| allowed.contains(aud)))
+        .then(|| aud.clone()),
+        JsonValue::Array(items) => items
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .find(|aud| {
+                !aud.trim().is_empty() && expected.is_none_or(|allowed| allowed.contains(*aud))
+            })
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+pub(crate) fn claims_to_metadata(
+    claims: &AccessTokenClaims,
+    verified_audience: Option<&str>,
+) -> AccessTokenMetadata {
     let expires_at = OffsetDateTime::from_unix_timestamp(claims.exp).ok();
+    let issuer = (!claims.iss.trim().is_empty()).then(|| claims.iss.clone());
     AccessTokenMetadata {
+        issuer,
+        audience: verified_audience.map(str::to_owned),
         jti: claims.jti.clone(),
         tenant_id: claims.tenant_id.clone(),
         organization_id: claims.organization_id.clone(),
@@ -315,7 +347,7 @@ pub(crate) fn access_token_claims_to_user(
     decoded: DecodedAccessTokenClaims,
 ) -> AuthResult<AuthUser> {
     let claims = decoded.claims;
-    let metadata = claims_to_metadata(&claims);
+    let metadata = claims_to_metadata(&claims, decoded.verified_audience.as_deref());
     Ok(AuthUser {
         user_id: claims.sub,
         session_id: Uuid::parse_str(&claims.sid).map_err(|_| AuthError::InvalidAccessToken)?,

@@ -187,8 +187,10 @@ pub use grant::{
 pub use graphql::{
     GraphqlRefreshCookieConfig, GraphqlRefreshCookieDirective, GraphqlTopLevelField,
     auth_runtime_from_ctx_opt, auth_user_from_ctx, auth_user_from_ctx_opt,
-    channel_identity_from_ctx, channel_identity_from_ctx_opt, graphql_refresh_cookie_directive,
-    principal_from_ctx, principal_from_ctx_opt, scope_matcher_from_ctx,
+    auth_user_from_ctx_strict, auth_user_from_ctx_strict_opt, channel_identity_from_ctx,
+    channel_identity_from_ctx_opt, graphql_refresh_cookie_directive, principal_from_ctx,
+    principal_from_ctx_opt, principal_from_ctx_strict, principal_from_ctx_strict_opt,
+    scope_matcher_from_ctx,
 };
 pub use guards::{
     RequireAllPrincipalScopes, RequireAllRoles, RequireAllScopes, RequireAnyPrincipalScope,
@@ -247,7 +249,8 @@ pub use role_scope::{
     ROLE_SCOPE_CATALOGUE_PURPOSE, RoleScopeCatalogue, RoleScopeCatalogueClaims,
     RoleScopeCatalogueError, RoleScopeCatalogueValidationOptions, RoleScopeDefinition,
     RoleScopeExpansion, RoleScopeExpansionError, RoleScopeExpansionProvider, RoleScopeGrant,
-    SignedRoleScopeCatalogue, StaticRoleScopeExpansion, effective_scopes,
+    SignedRoleScopeCatalogue, StaticRoleScopeExpansion, VerifiedRoleScopeCatalogue,
+    effective_scopes,
 };
 pub use scope_match::{
     AuthRuntime, ExactScopeMatch, HierarchicalScopeMatch, HierarchicalScopeOptions,
@@ -268,8 +271,9 @@ pub use token_decode::{
     MAX_ACCESS_TOKEN_SCOPE_LENGTH, MAX_ACCESS_TOKEN_SCOPES, PurposePolicy,
 };
 pub use token_status::{
-    AlwaysActiveTokenStatus, ReauthorizationPolicy, StatusCheckFailureMode, TokenStatus,
-    TokenStatusChecker, TokenStatusRequest, revalidate_sensitive_principal,
+    AlwaysActiveTokenStatus, ReauthorizationPolicy, RevalidatedPrincipal, StatusCheckFailureMode,
+    TokenStatus, TokenStatusChecker, TokenStatusRequest, revalidate_sensitive_principal,
+    revalidate_sensitive_principal_with_deadline,
 };
 pub use validator::{AccessTokenValidator, AccessTokenValidatorBuilder};
 

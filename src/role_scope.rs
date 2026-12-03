@@ -8,9 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use jsonwebtoken::{Validation, decode, decode_header};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use time::OffsetDateTime;
 
+use crate::keys::AccessTokenKeyResolver;
 use crate::scope_match::{
     HierarchicalScopeMatch, HierarchicalScopeOptions, HierarchicalScopeValidationError,
 };
@@ -257,6 +260,115 @@ impl SignedRoleScopeCatalogue {
             return invalid("catalogue signature is missing or too large");
         }
         Ok(())
+    }
+
+    /// Cryptographically verifies the JWS signature and claim bindings using an
+    /// [`AccessTokenKeyResolver`], returning a verified expansion provider,
+    /// authoritative expiry, and signed claims.
+    ///
+    /// Verification enforces bounded envelope structure before decoding,
+    /// matches the resolved key's algorithm and optional `kid` against the JWS
+    /// header (preventing algorithm confusion), validates `iss`, `aud`,
+    /// `purpose`, exact catalogue equality, and signed lifetime/leeway rules
+    /// deterministically against `now`.
+    pub fn verify_with_key_resolver(
+        &self,
+        resolver: &dyn AccessTokenKeyResolver,
+        expected_issuer: &str,
+        expected_audience: &str,
+        now: OffsetDateTime,
+        options: RoleScopeCatalogueValidationOptions,
+    ) -> Result<VerifiedRoleScopeCatalogue, RoleScopeCatalogueError> {
+        self.validate_structure()?;
+        if expected_issuer.trim().is_empty() || expected_audience.trim().is_empty() {
+            return invalid("catalogue verification requires non-empty issuer and audience");
+        }
+
+        let header = decode_header(&self.signature).map_err(|_| {
+            RoleScopeCatalogueError::Invalid("catalogue signature header is invalid")
+        })?;
+        let resolved = resolver.resolve(header.kid.as_deref()).map_err(|_| {
+            RoleScopeCatalogueError::Invalid(
+                "catalogue verification key is unavailable or rejected",
+            )
+        })?;
+        if resolved.algorithm != header.alg {
+            return invalid("catalogue signature algorithm does not match resolved key");
+        }
+        if let Some(expected_kid) = resolved.kid.as_deref()
+            && header.kid.as_deref() != Some(expected_kid)
+        {
+            return invalid("catalogue signature key id does not match resolved key");
+        }
+
+        let mut validation = Validation::new(resolved.algorithm);
+        validation.algorithms = vec![resolved.algorithm];
+        validation.set_issuer(&[expected_issuer]);
+        validation.set_audience(&[expected_audience]);
+        // Validate iat/exp deterministically against `now` and `options` below.
+        validation.validate_exp = false;
+        validation.validate_nbf = false;
+        validation.required_spec_claims.clear();
+        validation
+            .required_spec_claims
+            .extend(["exp", "iat", "iss", "aud"].into_iter().map(str::to_string));
+
+        let token_data = decode::<RoleScopeCatalogueClaims>(
+            &self.signature,
+            &resolved.decoding_key,
+            &validation,
+        )
+        .map_err(|_| RoleScopeCatalogueError::Invalid("catalogue signature verification failed"))?;
+        let claims = token_data.claims;
+
+        let expires_at = OffsetDateTime::from_unix_timestamp(claims.exp).map_err(|_| {
+            RoleScopeCatalogueError::Invalid("catalogue signature expiry is out of range")
+        })?;
+        OffsetDateTime::from_unix_timestamp(claims.iat).map_err(|_| {
+            RoleScopeCatalogueError::Invalid("catalogue signature issued-at is out of range")
+        })?;
+
+        claims.validate_binding_with_options(
+            self,
+            expected_issuer,
+            expected_audience,
+            now.unix_timestamp(),
+            options,
+        )?;
+        let expansion =
+            StaticRoleScopeExpansion::new(&claims.catalogue).map_err(|error| match error {
+                RoleScopeExpansionError::InvalidCatalogue(message) => {
+                    RoleScopeCatalogueError::Invalid(message)
+                }
+                _ => {
+                    RoleScopeCatalogueError::Invalid("catalogue expansion could not be constructed")
+                }
+            })?;
+
+        Ok(VerifiedRoleScopeCatalogue {
+            expansion,
+            expires_at,
+            claims,
+        })
+    }
+}
+
+/// Cryptographically verified role-scope catalogue ready for role expansion
+/// and cache expiry scheduling.
+#[derive(Clone, Debug)]
+pub struct VerifiedRoleScopeCatalogue {
+    /// Deterministic role-to-scope expansion built from the verified catalogue.
+    pub expansion: StaticRoleScopeExpansion,
+    /// Authoritative signed expiry timestamp (`claims.exp`).
+    pub expires_at: OffsetDateTime,
+    /// Verified claims carried by the catalogue signature.
+    pub claims: RoleScopeCatalogueClaims,
+}
+
+impl VerifiedRoleScopeCatalogue {
+    /// Returns the verified role-scope catalogue payload.
+    pub fn catalogue(&self) -> &RoleScopeCatalogue {
+        &self.claims.catalogue
     }
 }
 

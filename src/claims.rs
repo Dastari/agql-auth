@@ -74,6 +74,12 @@ pub struct ConfirmationClaims {
 /// stronger guarantees configure [`ClaimRequirements`] on the validator.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccessTokenMetadata {
+    /// Verified JWT issuer (`iss`) when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Verified JWT audience (`aud`) matched during validation, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
     /// JWT ID (`jti`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jti: Option<String>,

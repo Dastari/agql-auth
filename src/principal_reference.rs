@@ -152,6 +152,7 @@ impl PrincipalReference {
                         .as_ref()
                         .is_none_or(|version| current.session_version.as_ref() == Some(version))
                     && self.tenant_id == current.tenant_id
+                    && self.audience == current.audience
                     && self.resource_type == current.resource_type
                     && self.resource_id == current.resource_id
                     && self.actor_subject == current.actor_subject
@@ -192,7 +193,7 @@ impl AuthPrincipal {
                     grant_kind: metadata.grant_kind,
                     session_version: metadata.session_version.clone(),
                     tenant_id: metadata.tenant_id.clone(),
-                    audience: None,
+                    audience: metadata.audience.clone(),
                     resource_type: metadata.resource_type.clone(),
                     resource_id: metadata.resource_id.clone(),
                     actor_subject: metadata.actor.as_ref().map(|actor| actor.sub.clone()),
@@ -265,8 +266,8 @@ impl ResolvedPrincipal {
     ///
     /// - roles, scopes and authorization roles are the parent's current values
     ///   intersected exactly with the ceiling;
-    /// - the reference's token ID, actor, resource, operation and correlation
-    ///   replace the parent's, and the grant kind stays
+    /// - the reference's token ID, audience, actor, resource, operation and
+    ///   correlation replace the parent's, and the grant kind stays
     ///   [`AccessTokenGrantKind::SessionBoundDelegation`];
     /// - expiry is the earlier of the delegated token's and the parent's; a
     ///   reference that has expired at `resolved_at`, or carries no expiry, is
@@ -324,9 +325,10 @@ impl ResolvedPrincipal {
     /// checks that exact original token through [`crate::TokenStatusChecker`].
     /// The current session need not have the access token's jti, correlation or
     /// expiry. Neither principal is rewritten. Subject, session, family, tenant,
-    /// resource, actor, operation and any accepted session version must match;
-    /// both grant kinds must explicitly be ordinary user sessions. A current
-    /// security version and distinct, live current expiry are mandatory.
+    /// audience, resource, actor, operation and any accepted session version
+    /// must match; both grant kinds must explicitly be ordinary user sessions.
+    /// A current security version and distinct, live current expiry are
+    /// mandatory.
     ///
     /// # Errors
     ///
@@ -424,6 +426,7 @@ fn delegated_view(
         .authorization_roles
         .retain(|role| ceiling.authorization_roles.contains(role));
     claims.jti = reference.token_id.clone();
+    claims.audience = reference.audience.clone();
     claims.grant_kind = Some(AccessTokenGrantKind::SessionBoundDelegation);
     claims.session_version = reference.session_version.clone();
     claims.actor = reference.actor_subject.clone().map(|sub| ActorIdentity {
