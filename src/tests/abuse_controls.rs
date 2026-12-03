@@ -13,7 +13,7 @@ use super::{
     MemoryLoginChallengeStore, MemoryPasswordResetStore, MemoryRefreshTokenStore, MemoryUserStore,
     TEST_HS256_SECRET, metadata, stored_user,
 };
-use crate::prelude::*;
+use crate::*;
 
 type Service = AuthService<MemoryUserStore, MemoryRefreshTokenStore>;
 
@@ -233,57 +233,50 @@ async fn full_store_does_not_make_password_login_an_uncounted_oracle() {
 async fn full_store_does_not_make_totp_verification_an_uncounted_oracle() {
     let auth = full_store_service(MemoryUserStore::default()).await;
     let replay = ReplayStore::default();
+    let secret = rfc_secret();
     for n in 0..20 {
         let code = format!("{n:08}");
         assert!(
-            auth.verify_totp_code_for_principal(
-                "user-1",
-                &rfc_secret(),
-                &code,
-                rfc_options(),
-                rfc_now(),
-                metadata(),
+            auth.verify_totp(
+                TotpVerificationRequest::new(&secret, &code, rfc_now())
+                    .with_options(rfc_options())
+                    .with_principal("user-1")
+                    .with_client_metadata(metadata()),
             )
             .await
             .is_err()
         );
         assert!(
-            auth.verify_totp_code_with_replay_store_and_metadata(
-                &replay,
-                "user-1",
-                Some("primary"),
-                &rfc_secret(),
-                &code,
-                rfc_options(),
-                rfc_now(),
-                metadata(),
+            auth.verify_totp(
+                TotpVerificationRequest::new(&secret, &code, rfc_now())
+                    .with_options(rfc_options())
+                    .with_principal("user-1")
+                    .with_factor_id("primary")
+                    .with_replay_store(&replay)
+                    .with_client_metadata(metadata()),
             )
             .await
             .is_err()
         );
     }
     assert!(matches!(
-        auth.verify_totp_code_for_principal(
-            "user-1",
-            &rfc_secret(),
-            RFC_CODE_AT_59,
-            rfc_options(),
-            rfc_now(),
-            metadata(),
+        auth.verify_totp(
+            TotpVerificationRequest::new(&secret, RFC_CODE_AT_59, rfc_now())
+                .with_options(rfc_options())
+                .with_principal("user-1")
+                .with_client_metadata(metadata()),
         )
         .await,
         Err(AuthError::AuthServiceUnavailable)
     ));
     assert!(matches!(
-        auth.verify_totp_code_with_replay_store_and_metadata(
-            &replay,
-            "user-1",
-            Some("primary"),
-            &rfc_secret(),
-            RFC_CODE_AT_59,
-            rfc_options(),
-            rfc_now(),
-            metadata(),
+        auth.verify_totp(
+            TotpVerificationRequest::new(&secret, RFC_CODE_AT_59, rfc_now())
+                .with_options(rfc_options())
+                .with_principal("user-1")
+                .with_factor_id("primary")
+                .with_replay_store(&replay)
+                .with_client_metadata(metadata()),
         )
         .await,
         Err(AuthError::AuthServiceUnavailable)
@@ -457,29 +450,15 @@ async fn successful_totp_does_not_reset_the_shared_client_bucket() {
             let auth = &auth;
             let store = &store;
             async move {
+                let secret = rfc_secret();
+                let mut req = TotpVerificationRequest::new(&secret, code, rfc_now())
+                    .with_options(rfc_options())
+                    .with_principal(principal)
+                    .with_client_metadata(client(ip));
                 if replay {
-                    auth.verify_totp_code_with_replay_store_and_metadata(
-                        store,
-                        principal,
-                        None,
-                        &rfc_secret(),
-                        code,
-                        rfc_options(),
-                        rfc_now(),
-                        client(ip),
-                    )
-                    .await
-                } else {
-                    auth.verify_totp_code_for_principal(
-                        principal,
-                        &rfc_secret(),
-                        code,
-                        rfc_options(),
-                        rfc_now(),
-                        client(ip),
-                    )
-                    .await
+                    req = req.with_replay_store(store);
                 }
+                auth.verify_totp(req).await
             }
         };
         assert!(matches!(
@@ -646,29 +625,14 @@ async fn concurrent_totp_burst_cannot_overrun_the_lockout_budget() {
             let replay_store = replay_store.clone();
             tasks.push(tokio::spawn(async move {
                 let code = format!("{n:08}");
+                let secret = rfc_secret();
+                let mut req = TotpVerificationRequest::new(&secret, &code, rfc_now())
+                    .with_options(rfc_options())
+                    .with_principal("user-burst");
                 if replay {
-                    auth.verify_totp_code_with_replay_store_and_metadata(
-                        &replay_store,
-                        "user-burst",
-                        None,
-                        &rfc_secret(),
-                        &code,
-                        rfc_options(),
-                        rfc_now(),
-                        ClientMetadata::default(),
-                    )
-                    .await
-                } else {
-                    auth.verify_totp_code_for_principal(
-                        "user-burst",
-                        &rfc_secret(),
-                        &code,
-                        rfc_options(),
-                        rfc_now(),
-                        ClientMetadata::default(),
-                    )
-                    .await
+                    req = req.with_replay_store(&replay_store);
                 }
+                auth.verify_totp(req).await
             }));
         }
         let mut verified = 0;
@@ -1043,7 +1007,13 @@ async fn totp_options_and_secrets_are_bounded() {
             false,
         ),
     ] {
-        let result = auth.verify_totp_code(&rfc_secret(), "00000000", options.clone(), rfc_now());
+        let secret = rfc_secret();
+        let result = auth
+            .verify_totp(
+                TotpVerificationRequest::new(&secret, "00000000", rfc_now())
+                    .with_options(options.clone()),
+            )
+            .await;
         if ok {
             assert!(
                 matches!(result, Err(AuthError::InvalidTotpCode)),
@@ -1074,19 +1044,20 @@ async fn totp_options_and_secrets_are_bounded() {
         let short = BASE32_NOPAD.encode(&RFC_SECRET[..bytes]);
         assert!(
             matches!(
-                auth.verify_totp_code(&short, "00000000", rfc_options(), rfc_now()),
+                auth.verify_totp(
+                    TotpVerificationRequest::new(&short, "00000000", rfc_now())
+                        .with_options(rfc_options()),
+                )
+                .await,
                 Err(AuthError::InvalidTotpSecret)
             ),
             "{bytes}-byte secrets are rejected"
         );
         assert!(matches!(
-            auth.verify_totp_code_for_principal(
-                "user-1",
-                &short,
-                "00000000",
-                rfc_options(),
-                rfc_now(),
-                ClientMetadata::default(),
+            auth.verify_totp(
+                TotpVerificationRequest::new(&short, "00000000", rfc_now())
+                    .with_options(rfc_options())
+                    .with_principal("user-1"),
             )
             .await,
             Err(AuthError::InvalidTotpSecret)
@@ -1102,7 +1073,11 @@ async fn totp_options_and_secrets_are_bounded() {
     }
     let sixteen = BASE32_NOPAD.encode(&RFC_SECRET[..16]);
     assert!(matches!(
-        auth.verify_totp_code(&sixteen, "00000000", rfc_options(), rfc_now()),
+        auth.verify_totp(
+            TotpVerificationRequest::new(&sixteen, "00000000", rfc_now())
+                .with_options(rfc_options()),
+        )
+        .await,
         Err(AuthError::InvalidTotpCode)
     ));
 }

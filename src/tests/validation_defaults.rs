@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::jwt_signing::{RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A};
 use super::{MemoryRefreshTokenStore, MemoryUserStore, metadata};
-use crate::prelude::*;
+use crate::*;
 
 fn issuer() -> AuthService<MemoryUserStore, MemoryRefreshTokenStore> {
     AuthService::new(
@@ -67,12 +67,10 @@ fn without(mut claims: JsonValue, names: &[&str]) -> JsonValue {
 async fn current_issuer_tokens_pass_the_strict_defaults() {
     let auth = issuer();
     let payload = auth
-        .issue_verified_user_session_with_scopes(
-            "user-1",
-            vec![],
-            vec!["orders.read".to_string()],
-            AuthMethod::Password,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_scopes(["orders.read"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();

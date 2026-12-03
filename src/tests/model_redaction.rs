@@ -1,7 +1,7 @@
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::prelude::*;
+use crate::*;
 
 const SECRET: &str = "synthetic-secret-sentinel";
 

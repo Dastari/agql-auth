@@ -570,6 +570,54 @@ pub struct OAuth2CallbackOutcome {
     pub profile: OAuth2UserProfile,
 }
 
+/// Host dependencies and request context for [`OAuth2Provider::login_with_callback`].
+#[non_exhaustive]
+pub struct OAuth2LoginCallbackContext<'a, U, R> {
+    /// Local authentication service used to verify the local user and issue a session.
+    pub auth_service: &'a AuthService<U, R>,
+    /// One-time OAuth state store.
+    pub state_store: &'a dyn OAuthStateStore,
+    /// Store for stable external-identity links.
+    pub external_identity_store: &'a dyn ExternalIdentityStore,
+    /// Host provisioner resolving or linking the local user.
+    pub provisioner: &'a dyn OAuth2UserProvisioner,
+    /// Client IP and user-agent metadata for the issued session.
+    pub client_metadata: ClientMetadata,
+}
+
+impl<'a, U, R> OAuth2LoginCallbackContext<'a, U, R> {
+    /// Creates an OAuth 2.0 callback login context with empty client metadata.
+    pub fn new(
+        auth_service: &'a AuthService<U, R>,
+        state_store: &'a dyn OAuthStateStore,
+        external_identity_store: &'a dyn ExternalIdentityStore,
+        provisioner: &'a dyn OAuth2UserProvisioner,
+    ) -> Self {
+        Self {
+            auth_service,
+            state_store,
+            external_identity_store,
+            provisioner,
+            client_metadata: ClientMetadata::default(),
+        }
+    }
+
+    /// Sets client IP and user-agent metadata for the issued session.
+    #[must_use]
+    pub fn with_client_metadata(mut self, client_metadata: ClientMetadata) -> Self {
+        self.client_metadata = client_metadata;
+        self
+    }
+}
+
+impl<U, R> fmt::Debug for OAuth2LoginCallbackContext<'_, U, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuth2LoginCallbackContext")
+            .field("client_metadata", &self.client_metadata)
+            .finish_non_exhaustive()
+    }
+}
+
 #[async_trait]
 /// Host extension point resolving an OAuth 2.0 profile to a local user.
 ///
@@ -742,7 +790,7 @@ impl OAuth2Provider {
         input: OAuthCallbackInput,
     ) -> AuthResult<OAuth2CallbackOutcome>
     where
-        S: OAuthStateStore,
+        S: OAuthStateStore + ?Sized,
     {
         let consumed = consume_and_validate_callback_state(
             state_store,
@@ -783,23 +831,22 @@ impl OAuth2Provider {
     /// user with [`AuthError::ExternalLoginRejected`], before any identity is
     /// linked or updated and before a session is issued. The session uses
     /// [`AuthMethod::OAuth2`] and the provisioner's roles and scopes.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn login_with_callback<U, R, S, E, P>(
+    pub async fn login_with_callback<U, R>(
         &self,
-        auth_service: &AuthService<U, R>,
-        state_store: &S,
-        external_identity_store: &E,
-        provisioner: &P,
+        context: OAuth2LoginCallbackContext<'_, U, R>,
         input: OAuthCallbackInput,
-        metadata: ClientMetadata,
     ) -> AuthResult<OAuth2LoginResult>
     where
         U: UserStore + 'static,
         R: RefreshTokenStore + 'static,
-        S: OAuthStateStore,
-        E: ExternalIdentityStore,
-        P: OAuth2UserProvisioner,
     {
+        let OAuth2LoginCallbackContext {
+            auth_service,
+            state_store,
+            external_identity_store,
+            provisioner,
+            client_metadata,
+        } = context;
         let OAuth2CallbackOutcome {
             token_response,
             profile,
@@ -832,7 +879,7 @@ impl OAuth2Provider {
             identity_spec,
             AuthMethod::OAuth2,
             None,
-            metadata,
+            client_metadata,
             self.clock.now(),
         )
         .await?;

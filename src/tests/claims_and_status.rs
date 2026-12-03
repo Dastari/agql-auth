@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::jwt_signing::{RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A};
 use super::validator::rs256_config;
 use super::{MemoryRefreshTokenStore, MemoryUserStore};
-use crate::prelude::*;
+use crate::*;
 
 #[test]
 fn access_token_only_grant_debug_redacts_token() {

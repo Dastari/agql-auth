@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::jwt_signing::{RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A, RSA_PUBLIC_KEY_B};
 use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET};
-use crate::prelude::*;
+use crate::*;
 use crate::{
     MAX_OIDC_CACHE_TTL, MAX_OIDC_CLOCK_SKEW, MAX_OIDC_JWKS_FORCED_REFRESH_COOLDOWN,
     MAX_PREVIOUS_VERIFICATION_KEYS, MAX_RATE_LIMIT_DURATION,

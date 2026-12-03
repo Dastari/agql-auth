@@ -66,9 +66,9 @@ where
     ) -> AuthResult<IssuedPurposeToken> {
         validate_purpose_token_issue_request(&request)?;
         if self
-            .fixed_delegation_audience
-            .as_deref()
-            .is_some_and(|reserved| reserved.eq_ignore_ascii_case(&request.audience))
+            .fixed_delegation_audiences
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(&request.audience))
         {
             return Err(AuthError::Forbidden);
         }

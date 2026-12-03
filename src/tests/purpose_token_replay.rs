@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET};
-use crate::prelude::*;
+use crate::*;
 
 fn service() -> AuthService<MemoryUserStore, MemoryRefreshTokenStore> {
     AuthService::new(

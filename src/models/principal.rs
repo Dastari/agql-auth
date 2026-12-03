@@ -12,6 +12,7 @@ use crate::session::SessionContext;
 
 /// Authenticated local user attached to `async-graphql` request data.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AuthUser {
     /// Stable local user ID.
     pub user_id: String,
@@ -31,6 +32,55 @@ pub struct AuthUser {
 }
 
 impl AuthUser {
+    /// Creates an authenticated user with empty roles, scopes, and default
+    /// session context and token metadata.
+    pub fn new(user_id: impl Into<String>, session_id: Uuid) -> Self {
+        Self {
+            user_id: user_id.into(),
+            session_id,
+            roles: Vec::new(),
+            scopes: Vec::new(),
+            session: SessionContext::default(),
+            token_claims: AccessTokenMetadata::default(),
+        }
+    }
+
+    /// Sets the local roles assigned to this user session.
+    #[must_use]
+    pub fn with_roles<I, S>(mut self, roles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.roles = roles.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the local scopes assigned to this user session.
+    #[must_use]
+    pub fn with_scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.scopes = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the typed session context.
+    #[must_use]
+    pub fn with_session(mut self, session: SessionContext) -> Self {
+        self.session = session;
+        self
+    }
+
+    /// Sets the access-token metadata claims.
+    #[must_use]
+    pub fn with_token_claims(mut self, token_claims: AccessTokenMetadata) -> Self {
+        self.token_claims = token_claims;
+        self
+    }
+
     /// Returns whether this access token is a session-bound delegation.
     pub fn is_session_bound_delegation(&self) -> bool {
         self.token_claims.grant_kind == Some(AccessTokenGrantKind::SessionBoundDelegation)
@@ -165,6 +215,7 @@ impl From<String> for ApiTokenPrincipalKind {
 
 /// Authenticated API-token principal.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ApiTokenPrincipal {
     /// API token ID.
     pub token_id: Uuid,
@@ -185,6 +236,56 @@ pub struct ApiTokenPrincipal {
 }
 
 impl ApiTokenPrincipal {
+    /// Creates an authenticated API-token principal with empty scopes and no
+    /// audience or resource binding.
+    pub fn new(
+        token_id: Uuid,
+        subject: impl Into<String>,
+        principal_kind: impl Into<ApiTokenPrincipalKind>,
+        expires_at: OffsetDateTime,
+    ) -> Self {
+        Self {
+            token_id,
+            subject: subject.into(),
+            principal_kind: principal_kind.into(),
+            scopes: Vec::new(),
+            audience: None,
+            resource_type: None,
+            resource_id: None,
+            expires_at,
+        }
+    }
+
+    /// Sets the local scopes granted to this token.
+    #[must_use]
+    pub fn with_scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.scopes = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the intended audience for this token.
+    #[must_use]
+    pub fn with_audience(mut self, audience: Option<String>) -> Self {
+        self.audience = audience;
+        self
+    }
+
+    /// Sets the generic resource binding for this token.
+    #[must_use]
+    pub fn with_resource(
+        mut self,
+        resource_type: Option<String>,
+        resource_id: Option<String>,
+    ) -> Self {
+        self.resource_type = resource_type;
+        self.resource_id = resource_id;
+        self
+    }
+
     /// Returns `true` when the exact required scope is present.
     pub fn has_scope(&self, required: &str) -> bool {
         scope_exists(&self.scopes, required)
@@ -231,6 +332,7 @@ impl ApiTokenPrincipal {
 
 /// Authenticated principal that can represent a user session or an API token.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AuthPrincipal {
     /// Existing local user-session principal.
     User(Box<AuthUser>),
@@ -240,6 +342,7 @@ pub enum AuthPrincipal {
 
 /// Borrowed view of an authenticated principal without cloning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AuthPrincipalRef<'a> {
     /// Borrowed local user-session principal.
     User(&'a AuthUser),

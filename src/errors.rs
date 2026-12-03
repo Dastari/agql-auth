@@ -12,6 +12,7 @@ use async_graphql::ErrorExtensions;
 /// [`Self::diagnostic`], [`Self::internal_detail`] or `Debug`, none of which
 /// may be sent to clients.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AuthError {
     /// Principal/password did not match.
     InvalidCredentials,

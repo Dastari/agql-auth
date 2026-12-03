@@ -15,7 +15,7 @@ use super::oidc::{
 };
 use super::provider_http::{RecordingHttpClient, bearer_token_response};
 use super::{MemoryRefreshTokenStore, MemoryUserStore, metadata, stored_user, test_auth_service};
-use crate::prelude::*;
+use crate::*;
 
 const OTHER_TENANT_ID: &str = "33333333-3333-3333-3333-333333333333";
 const ORGANIZATIONS_DISCOVERY_URL: &str =
@@ -73,17 +73,20 @@ async fn oidc_login(
         valid_claims(&request.nonce),
         "rsa01",
     ))));
+    let provisioner = StaticProvisioner {
+        user_id: "local-user".to_string(),
+    };
     let result = provider
         .login_with_callback(
-            &auth,
-            &state_store,
-            &identities,
-            &StaticProvisioner {
-                user_id: "local-user".to_string(),
-            },
-            &NoopClaimsMapper,
+            OidcLoginCallbackContext::new(
+                &auth,
+                &state_store,
+                &identities,
+                &provisioner,
+                &NoopClaimsMapper,
+            )
+            .with_client_metadata(metadata()),
             callback_with_code(&request, "auth-code"),
-            metadata(),
         )
         .await;
     (result, identities)

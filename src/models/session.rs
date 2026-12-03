@@ -12,6 +12,7 @@ use crate::session::SessionContext;
 ///
 /// `Debug` redacts `password_hash`.
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct StoredUser {
     /// Stable local user ID.
     pub id: String,
@@ -42,6 +43,51 @@ impl fmt::Debug for StoredUser {
 }
 
 impl StoredUser {
+    /// Creates an enabled user record with empty roles and scopes.
+    pub fn new(
+        id: impl Into<String>,
+        principal: impl Into<String>,
+        password_hash: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            principal: principal.into(),
+            password_hash: password_hash.into(),
+            roles: Vec::new(),
+            scopes: Vec::new(),
+            disabled: false,
+        }
+    }
+
+    /// Sets the user's local roles.
+    #[must_use]
+    pub fn with_roles<I, S>(mut self, roles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.roles = roles.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the user's local scopes.
+    #[must_use]
+    pub fn with_scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.scopes = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Marks the user enabled (`false`) or disabled (`true`).
+    #[must_use]
+    pub fn with_disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
     pub(crate) fn zeroize_secrets(&mut self) {
         self.password_hash.zeroize();
     }
@@ -55,6 +101,7 @@ impl Drop for StoredUser {
 
 /// Reason a refresh token was revoked.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RefreshTokenRevocationReason {
     /// User logged out.
     Logout,
@@ -73,6 +120,7 @@ pub enum RefreshTokenRevocationReason {
 /// The raw refresh token is returned only once in [`AuthPayload`]. Stores should
 /// persist `token_hash`, not the raw token. `Debug` redacts `token_hash`.
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct StoredRefreshToken {
     /// Refresh-token record ID.
     pub id: Uuid,
@@ -160,6 +208,139 @@ impl Drop for StoredRefreshToken {
 }
 
 impl StoredRefreshToken {
+    /// Creates a stored refresh-token record with default grant source, empty
+    /// roles/scopes, and optional fields unset.
+    pub fn new(
+        id: Uuid,
+        user_id: impl Into<String>,
+        session_id: Uuid,
+        session_family_id: Uuid,
+        token_hash: impl Into<String>,
+        created_at: OffsetDateTime,
+        expires_at: OffsetDateTime,
+    ) -> Self {
+        Self {
+            id,
+            user_id: user_id.into(),
+            session_id,
+            session_family_id,
+            grant_source: crate::RefreshGrantSource::default(),
+            authorization_roles: Vec::new(),
+            roles: Vec::new(),
+            scopes: Vec::new(),
+            session: SessionContext::default(),
+            refreshable_metadata: None,
+            token_hash: token_hash.into(),
+            created_at,
+            expires_at,
+            session_expires_at: None,
+            last_used_at: None,
+            revoked_at: None,
+            replaced_by_token_id: None,
+            user_agent: None,
+            ip_address: None,
+        }
+    }
+
+    /// Sets the refresh grant authority source.
+    #[must_use]
+    pub fn with_grant_source(mut self, grant_source: crate::RefreshGrantSource) -> Self {
+        self.grant_source = grant_source;
+        self
+    }
+
+    /// Sets the typed authorization-role ceiling.
+    #[must_use]
+    pub fn with_authorization_roles<I, S>(mut self, roles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.authorization_roles = roles.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the application role ceiling.
+    #[must_use]
+    pub fn with_roles<I, S>(mut self, roles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.roles = roles.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the local scopes bound to this refresh token.
+    #[must_use]
+    pub fn with_scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.scopes = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the session context bound to this refresh token.
+    #[must_use]
+    pub fn with_session(mut self, session: SessionContext) -> Self {
+        self.session = session;
+        self
+    }
+
+    /// Sets the refreshable token metadata preserved across rotation.
+    #[must_use]
+    pub fn with_refreshable_metadata(
+        mut self,
+        refreshable_metadata: Option<crate::RefreshableTokenMetadata>,
+    ) -> Self {
+        self.refreshable_metadata = refreshable_metadata;
+        self
+    }
+
+    /// Sets the absolute expiry of the session family.
+    #[must_use]
+    pub fn with_session_expires_at(mut self, session_expires_at: Option<OffsetDateTime>) -> Self {
+        self.session_expires_at = session_expires_at;
+        self
+    }
+
+    /// Sets the last successful use timestamp.
+    #[must_use]
+    pub fn with_last_used_at(mut self, last_used_at: Option<OffsetDateTime>) -> Self {
+        self.last_used_at = last_used_at;
+        self
+    }
+
+    /// Sets the revocation timestamp.
+    #[must_use]
+    pub fn with_revoked_at(mut self, revoked_at: Option<OffsetDateTime>) -> Self {
+        self.revoked_at = revoked_at;
+        self
+    }
+
+    /// Sets the replacement token ID after rotation.
+    #[must_use]
+    pub fn with_replaced_by_token_id(mut self, replaced_by_token_id: Option<Uuid>) -> Self {
+        self.replaced_by_token_id = replaced_by_token_id;
+        self
+    }
+
+    /// Sets the last recorded user-agent metadata.
+    #[must_use]
+    pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
+        self.user_agent = user_agent;
+        self
+    }
+
+    /// Sets the last recorded IP address metadata.
+    #[must_use]
+    pub fn with_ip_address(mut self, ip_address: Option<String>) -> Self {
+        self.ip_address = ip_address;
+        self
+    }
+
     pub(crate) fn zeroize_secrets(&mut self) {
         self.token_hash.zeroize();
     }
@@ -177,6 +358,7 @@ impl StoredRefreshToken {
 
 /// Local session payload returned after login, refresh, or verified-session issuance.
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AuthPayload {
     /// Authenticated local user.
     pub user: AuthUser,

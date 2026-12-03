@@ -7,8 +7,19 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
-use agql_auth::AuthResult;
+use agql_auth::DEFAULT_MEMORY_AUTH_RATE_LIMIT_CAPACITY;
+use agql_auth::models::{
+    AuthRateLimitBucket, AuthRateLimitFlow, AuthRateLimitKey, AuthRateLimitSnapshot,
+    AuthRateLimitState,
+};
+use agql_auth::oidc::{hash_oauth_state, pkce_s256_challenge};
 use agql_auth::prelude::*;
+use agql_auth::role_scope::{
+    RoleScopeCatalogue, RoleScopeDefinition, RoleScopeExpansionProvider, RoleScopeGrant,
+    StaticRoleScopeExpansion, effective_scopes,
+};
+use agql_auth::scope_match::HierarchicalScopeOptions;
+use agql_auth::stores::MemoryAuthRateLimitStore;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -104,17 +115,13 @@ fn bench_jwt_decode(should_run: &impl Fn(&str) -> bool) {
     )
     .expect("service");
     let payload = runtime
-        .block_on(service.issue_session_for_user_with_scopes(
-            "bench-user-1",
-            vec!["operator".to_string(), "support".to_string()],
-            vec![
-                "orders.read".to_string(),
-                "orders.write".to_string(),
-                "inventory.*".to_string(),
-            ],
-            SessionContext::for_auth_method(AuthMethod::Password),
-            ClientMetadata::default(),
-        ))
+        .block_on(
+            service.issue_session(
+                SessionIssueRequest::new("bench-user-1", AuthMethod::Password)
+                    .with_roles(["operator", "support"])
+                    .with_scopes(["orders.read", "orders.write", "inventory.*"]),
+            ),
+        )
         .expect("issue session");
     let token = payload.access_token.clone();
     let bearer = format!("Bearer {token}");
@@ -309,11 +316,11 @@ fn bench_rate_limit_cas(should_run: &impl Fn(&str) -> bool) {
         NonZeroUsize::new(DEFAULT_MEMORY_AUTH_RATE_LIMIT_CAPACITY).expect("nonzero"),
         Arc::new(clock.clone()),
     );
-    let key = AuthRateLimitKey {
-        flow: AuthRateLimitFlow::PasswordLogin,
-        bucket: AuthRateLimitBucket::Principal,
-        value_hash: hash_oauth_state("bench-principal"),
-    };
+    let key = AuthRateLimitKey::new(
+        AuthRateLimitFlow::PasswordLogin,
+        AuthRateLimitBucket::Principal,
+        hash_oauth_state("bench-principal"),
+    );
     let now = clock.now();
     let expiry = now + time::Duration::minutes(15);
     let mut current_rev = Uuid::new_v4();
@@ -321,18 +328,10 @@ fn bench_rate_limit_cas(should_run: &impl Fn(&str) -> bool) {
         .block_on(store.compare_exchange_auth_rate_limit_state(
             &key,
             None,
-            AuthRateLimitSnapshot {
-                revision: current_rev,
-                state: AuthRateLimitState {
-                    key: key.clone(),
-                    attempts: 1,
-                    first_attempt_at: now,
-                    last_attempt_at: now,
-                    backoff_until: None,
-                    locked_until: None,
-                    expires_at: expiry,
-                },
-            },
+            AuthRateLimitSnapshot::new(
+                AuthRateLimitState::new(key.clone(), 1, now, now, expiry),
+                current_rev,
+            ),
         ))
         .expect("seed");
 
@@ -355,18 +354,10 @@ fn bench_rate_limit_cas(should_run: &impl Fn(&str) -> bool) {
                 .block_on(store.compare_exchange_auth_rate_limit_state(
                     black_box(&key),
                     Some(current_rev),
-                    AuthRateLimitSnapshot {
-                        revision: next_rev,
-                        state: AuthRateLimitState {
-                            key: key.clone(),
-                            attempts,
-                            first_attempt_at: now,
-                            last_attempt_at: now,
-                            backoff_until: None,
-                            locked_until: None,
-                            expires_at: expiry,
-                        },
-                    },
+                    AuthRateLimitSnapshot::new(
+                        AuthRateLimitState::new(key.clone(), attempts, now, now, expiry),
+                        next_rev,
+                    ),
                 ))
                 .expect("cas");
             assert!(ok);
@@ -387,18 +378,16 @@ fn bench_rate_limit_cas(should_run: &impl Fn(&str) -> bool) {
                 .block_on(store.compare_exchange_auth_rate_limit_state(
                     black_box(&key),
                     Some(current_rev),
-                    AuthRateLimitSnapshot {
-                        revision: next_rev,
-                        state: AuthRateLimitState {
-                            key: key.clone(),
+                    AuthRateLimitSnapshot::new(
+                        AuthRateLimitState::new(
+                            key.clone(),
                             attempts,
-                            first_attempt_at: now,
-                            last_attempt_at: now,
-                            backoff_until: None,
-                            locked_until: None,
-                            expires_at: expiry + time::Duration::seconds(offset),
-                        },
-                    },
+                            now,
+                            now,
+                            expiry + time::Duration::seconds(offset),
+                        ),
+                        next_rev,
+                    ),
                 ))
                 .expect("cas");
             assert!(ok);
@@ -412,34 +401,26 @@ fn bench_rate_limit_cas(should_run: &impl Fn(&str) -> bool) {
         NonZeroUsize::new(4_096).expect("nonzero"),
         Arc::new(burst_clock.clone()),
     );
-    let probe_key = AuthRateLimitKey {
-        flow: AuthRateLimitFlow::PasswordLogin,
-        bucket: AuthRateLimitBucket::Principal,
-        value_hash: hash_oauth_state("probe-key"),
-    };
+    let probe_key = AuthRateLimitKey::new(
+        AuthRateLimitFlow::PasswordLogin,
+        AuthRateLimitBucket::Principal,
+        hash_oauth_state("probe-key"),
+    );
     for i in 0..1_024usize {
-        let k = AuthRateLimitKey {
-            flow: AuthRateLimitFlow::PasswordLogin,
-            bucket: AuthRateLimitBucket::Principal,
-            value_hash: format!("expired-{i:04}"),
-        };
+        let k = AuthRateLimitKey::new(
+            AuthRateLimitFlow::PasswordLogin,
+            AuthRateLimitBucket::Principal,
+            format!("expired-{i:04}"),
+        );
         let t = burst_clock.now();
         runtime
             .block_on(burst_store.compare_exchange_auth_rate_limit_state(
                 &k,
                 None,
-                AuthRateLimitSnapshot {
-                    revision: Uuid::new_v4(),
-                    state: AuthRateLimitState {
-                        key: k.clone(),
-                        attempts: 1,
-                        first_attempt_at: t,
-                        last_attempt_at: t,
-                        backoff_until: None,
-                        locked_until: None,
-                        expires_at: t + time::Duration::seconds(10),
-                    },
-                },
+                AuthRateLimitSnapshot::new(
+                    AuthRateLimitState::new(k.clone(), 1, t, t, t + time::Duration::seconds(10)),
+                    Uuid::new_v4(),
+                ),
             ))
             .expect("insert expired");
     }

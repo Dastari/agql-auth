@@ -860,13 +860,7 @@ async fn facade_creates_no_refresh_row_or_idle_extension_and_cannot_chain() {
         Err(error) => panic!("facade startup failed: {error}"),
     };
     owner
-        .issue_session_for_user_with_scopes(
-            "another-user",
-            Vec::new(),
-            Vec::new(),
-            SessionContext::for_auth_method(AuthMethod::Oidc),
-            ClientMetadata::default(),
-        )
+        .issue_session(SessionIssueRequest::new("another-user", AuthMethod::Oidc))
         .await
         .unwrap();
     let provider_calls_before = provider_calls.load(Ordering::SeqCst);
@@ -966,4 +960,102 @@ async fn cnf_bound_fixed_audience_delegation_requires_confirmation() {
         )
         .unwrap();
     assert_eq!(decoded.user_id, "user-1");
+}
+
+#[tokio::test]
+async fn multi_audience_fixed_delegation_isolates_receivers_and_validates_startup() {
+    let sessions = active_store(OffsetDateTime::now_utc());
+
+    // Rejects empty list and case-insensitive duplicates.
+    let empty_err = match owner_with_parent(rs256_config(), &sessions)
+        .into_shared_with_fixed_audience_delegations(Vec::<String>::new())
+    {
+        Ok(_) => panic!("empty fixed audience list should be rejected"),
+        Err(error) => error,
+    };
+    assert!(matches!(empty_err, AuthError::InvalidConfiguration(_)));
+
+    let dup_err = match owner_with_parent(rs256_config(), &sessions)
+        .into_shared_with_fixed_audience_delegations(["receiver-a", "RECEIVER-A"])
+    {
+        Ok(_) => panic!("duplicate fixed audience should be rejected"),
+        Err(error) => error,
+    };
+    assert!(matches!(dup_err, AuthError::InvalidConfiguration(_)));
+
+    let (owner, facades) = match owner_with_parent(rs256_config(), &sessions)
+        .into_shared_with_fixed_audience_delegations(["receiver-a", "receiver-b"])
+    {
+        Ok(pair) => pair,
+        Err(error) => panic!("multi-audience startup failed: {error}"),
+    };
+    assert_eq!(facades.len(), 2);
+    let receiver_a = &facades["receiver-a"];
+    let receiver_b = &facades["receiver-b"];
+    assert_eq!(receiver_a.audience(), "receiver-a");
+    assert_eq!(receiver_b.audience(), "receiver-b");
+
+    // Purpose tokens are refused for every registered fixed delegation audience.
+    for reserved in ["receiver-a", "RECEIVER-B"] {
+        let err = owner
+            .issue_purpose_token(PurposeTokenIssueRequest::new(
+                "user-1",
+                "export",
+                reserved,
+                Duration::minutes(5),
+            ))
+            .unwrap_err();
+        assert!(matches!(err, AuthError::Forbidden));
+    }
+
+    let req_a = facade_request(receiver_a, &sessions).await;
+
+    // Receiver B rejects a request prepared for receiver A.
+    let wrong_facade_req = facade_request(receiver_a, &sessions).await;
+    assert!(matches!(
+        receiver_b
+            .issue_session_bound_access_token_only(wrong_facade_req)
+            .await,
+        Err(AuthError::Forbidden)
+    ));
+
+    let grant_a = receiver_a
+        .issue_session_bound_access_token_only(req_a)
+        .await
+        .unwrap();
+    assert_eq!(
+        receiver_a
+            .authenticate_access_token(&grant_a.access_token)
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+    assert!(
+        receiver_b
+            .authenticate_access_token(&grant_a.access_token)
+            .is_err()
+    );
+    assert!(
+        owner
+            .authenticate_access_token(&grant_a.access_token)
+            .is_err()
+    );
+
+    let req_b = facade_request(receiver_b, &sessions).await;
+    let grant_b = receiver_b
+        .issue_session_bound_access_token_only(req_b)
+        .await
+        .unwrap();
+    assert_eq!(
+        receiver_b
+            .authenticate_access_token(&grant_b.access_token)
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+    assert!(
+        receiver_a
+            .authenticate_access_token(&grant_b.access_token)
+            .is_err()
+    );
 }

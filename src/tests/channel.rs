@@ -1,6 +1,6 @@
 use async_graphql::{Context, EmptyMutation, EmptySubscription, Object, Request, Schema};
 
-use crate::prelude::*;
+use crate::*;
 
 struct ChannelQuery;
 

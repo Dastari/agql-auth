@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use super::MemoryRefreshTokenStore;
 use super::refresh_reuse_grace::seed_record;
-use crate::prelude::*;
 use crate::util::hash_refresh_token;
+use crate::*;
 
 /// Races are repeated because one interleaving proves little.
 const ROUNDS: usize = 4;

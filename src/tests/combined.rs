@@ -6,7 +6,7 @@ use time::Duration;
 use super::jwt_signing::RSA_PUBLIC_KEY_A;
 use super::validator::rs256_config;
 use super::{MemoryApiTokenStore, MemoryRefreshTokenStore, MemoryUserStore, metadata};
-use crate::prelude::*;
+use crate::*;
 
 struct CombinedQuery;
 
@@ -26,12 +26,10 @@ impl CombinedQuery {
 async fn combined_auth_injects_user_jwt_principal() {
     let auth = auth_service(rs256_config());
     let payload = auth
-        .issue_verified_user_session_with_scopes(
-            "user-1",
-            vec![],
-            vec!["shared.read".to_string()],
-            AuthMethod::Password,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_scopes(["shared.read"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -60,7 +58,10 @@ async fn combined_auth_injects_user_jwt_principal() {
 async fn combined_auth_preserves_the_validators_required_bearer_scheme() {
     let auth = auth_service(rs256_config());
     let payload = auth
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
     let validator = AccessTokenValidator::builder()
@@ -231,12 +232,10 @@ impl ApiTokenStore for CountingApiTokenStore {
 async fn combined_auth_respects_bearer_or_raw_mode_on_validator() {
     let auth = auth_service(rs256_config());
     let payload = auth
-        .issue_verified_user_session_with_scopes(
-            "user-1",
-            vec![],
-            vec!["shared.read".to_string()],
-            AuthMethod::Password,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_scopes(["shared.read"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -452,12 +451,10 @@ async fn combined_auth_with_confirmation_enforces_cnf_binding() {
 async fn combined_auth_works_with_auth_service_and_custom_access_token_auth() {
     let auth = auth_service(rs256_config());
     let payload = auth
-        .issue_verified_user_session_with_scopes(
-            "user-svc",
-            vec![],
-            vec!["shared.read".to_string()],
-            AuthMethod::Password,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("user-svc", AuthMethod::Password)
+                .with_scopes(["shared.read"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();

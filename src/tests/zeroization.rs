@@ -14,7 +14,7 @@ use super::jwt_signing::{RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A};
 use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata};
 use crate::AuthResult;
 use crate::client_auth::{ZeroizingPairs, zeroize_pairs, zeroizing_pairs_drop_count};
-use crate::prelude::*;
+use crate::*;
 
 const SENTINEL: &str = "synthetic-zeroize-secret-value-at-least-32-bytes";
 
@@ -94,7 +94,10 @@ async fn auth_service_scrubs_raw_signing_secrets_after_constructing_keys() {
         JwtSigningConfig::Rs256 { .. } => panic!("expected HS256"),
     }
     let hs_payload = hs256_service
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
     hs256_service
@@ -123,7 +126,10 @@ async fn auth_service_scrubs_raw_signing_secrets_after_constructing_keys() {
         JwtSigningConfig::Hs256 { .. } => panic!("expected RS256"),
     }
     let rs_payload = rs256_service
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
     rs256_service

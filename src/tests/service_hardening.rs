@@ -23,8 +23,8 @@ use super::{
     TEST_HS256_SECRET, metadata, stored_user, test_auth_service,
 };
 use crate::AuthResult;
-use crate::prelude::*;
 use crate::util::{generate_totp_value_for_step, totp_step};
+use crate::*;
 
 fn client_ip(ip: &str) -> ClientMetadata {
     ClientMetadata {
@@ -619,19 +619,17 @@ async fn blank_principals_and_user_ids_are_rejected_consistently() {
         assert!(auth.password_work.lock().unwrap().is_empty());
         assert!(challenge_store.challenges.lock().unwrap().is_empty());
 
-        // verify_totp_code_for_principal & replay variant: InvalidConfiguration
+        // verify_totp with principal & replay variant: InvalidConfiguration
         assert!(matches!(
-            auth.verify_totp_code_for_principal(
-                blank,
-                &secret,
-                "94287082",
-                TotpOptions {
-                    digits: 8,
-                    period_seconds: 30,
-                    allowed_skew: 0,
-                },
-                now,
-                client_ip("198.51.100.30"),
+            auth.verify_totp(
+                TotpVerificationRequest::new(&secret, "94287082", now)
+                    .with_options(TotpOptions {
+                        digits: 8,
+                        period_seconds: 30,
+                        allowed_skew: 0,
+                    })
+                    .with_principal(blank)
+                    .with_client_metadata(client_ip("198.51.100.30")),
             )
             .await,
             Err(AuthError::InvalidConfiguration(_))
@@ -651,34 +649,27 @@ async fn blank_principals_and_user_ids_are_rejected_consistently() {
             }
         }
         assert!(matches!(
-            auth.verify_totp_code_with_replay_store_and_metadata(
-                &NoopTotpReplayStore,
-                blank,
-                None,
-                &secret,
-                "94287082",
-                TotpOptions {
-                    digits: 8,
-                    period_seconds: 30,
-                    allowed_skew: 0,
-                },
-                now,
-                client_ip("198.51.100.30"),
+            auth.verify_totp(
+                TotpVerificationRequest::new(&secret, "94287082", now)
+                    .with_options(TotpOptions {
+                        digits: 8,
+                        period_seconds: 30,
+                        allowed_skew: 0,
+                    })
+                    .with_principal(blank)
+                    .with_replay_store(&NoopTotpReplayStore)
+                    .with_client_metadata(client_ip("198.51.100.30")),
             )
             .await,
             Err(AuthError::InvalidConfiguration(_))
         ));
 
-        // issue_session_for_user_with_metadata: InvalidConfiguration, no refresh row
+        // issue_session: InvalidConfiguration, no refresh row
         assert!(matches!(
-            auth.issue_session_for_user_with_metadata(
+            auth.issue_session(SessionIssueRequest::for_session_context(
                 blank,
-                vec![],
-                vec![],
                 SessionContext::default(),
-                RefreshableTokenMetadata::default(),
-                ClientMetadata::default(),
-            )
+            ))
             .await,
             Err(AuthError::InvalidConfiguration(_))
         ));
@@ -1173,12 +1164,15 @@ async fn totp_rejects_pre_epoch_zero_step_and_wrong_length_codes_and_matches_ske
         generate_totp_value_for_step(raw_secret, 0, 8).unwrap()
     );
     assert!(matches!(
-        auth.verify_totp_code(
-            &base32_secret,
-            &step0,
-            options.clone(),
-            OffsetDateTime::from_unix_timestamp(-1).unwrap(),
-        ),
+        auth.verify_totp(
+            TotpVerificationRequest::new(
+                &base32_secret,
+                &step0,
+                OffsetDateTime::from_unix_timestamp(-1).unwrap(),
+            )
+            .with_options(options.clone()),
+        )
+        .await,
         Err(AuthError::InvalidTotpCode)
     ));
 
@@ -1187,7 +1181,11 @@ async fn totp_rejects_pre_epoch_zero_step_and_wrong_length_codes_and_matches_ske
     let huge_digits = "1".repeat(100_000);
     for bad in ["", "9428708", "942870820", huge_digits.as_str()] {
         assert!(matches!(
-            auth.verify_totp_code(&base32_secret, bad, options.clone(), now),
+            auth.verify_totp(
+                TotpVerificationRequest::new(&base32_secret, bad, now)
+                    .with_options(options.clone()),
+            )
+            .await,
             Err(AuthError::InvalidTotpCode)
         ));
     }
@@ -1227,14 +1225,12 @@ async fn totp_rejects_pre_epoch_zero_step_and_wrong_length_codes_and_matches_ske
             "{:06}",
             generate_totp_value_for_step(raw_secret, target_step as u64, 6).unwrap()
         );
-        auth.verify_totp_code_with_replay_store(
-            &store,
-            "user-skew",
-            Some("primary"),
-            &base32_secret,
-            &code,
-            skew_options.clone(),
-            check_time,
+        auth.verify_totp(
+            TotpVerificationRequest::new(&base32_secret, &code, check_time)
+                .with_options(skew_options.clone())
+                .with_principal("user-skew")
+                .with_factor_id("primary")
+                .with_replay_store(&store),
         )
         .await
         .unwrap();

@@ -19,7 +19,9 @@ use std::borrow::Cow;
 
 use async_graphql::{Context, ErrorExtensions, Guard, Result as GraphqlResult};
 
-use crate::{AuthError, AuthPrincipalRef, AuthRuntime, AuthUser, ChannelIdentity};
+use crate::{
+    AuthError, AuthPrincipalRef, AuthRuntime, AuthUser, ChannelIdentity, ExactOperationBinding,
+};
 use crate::{ExactScopeMatch, ScopeMatch};
 
 static EXACT_SCOPE_MATCH: ExactScopeMatch = ExactScopeMatch;
@@ -131,6 +133,7 @@ impl RequireAuth {
     }
 
     /// Also admits delegated and actor tokens.
+    #[must_use]
     pub const fn allow_delegated(mut self) -> Self {
         self.allow_delegated = true;
         self
@@ -144,6 +147,49 @@ impl Guard for RequireAuth {
     ) -> impl std::future::Future<Output = GraphqlResult<()>> + Send {
         let result = user_from_ctx(ctx, self.allow_delegated).map(|_| ());
         async move { result }
+    }
+}
+
+/// `async-graphql` guard requiring one exact role.
+///
+/// An empty role name denies. Delegated and actor tokens are refused unless
+/// [`Self::allow_delegated`] is set.
+#[derive(Clone, Debug)]
+pub struct RequireRole {
+    role: Cow<'static, str>,
+    allow_delegated: bool,
+}
+
+impl RequireRole {
+    /// Creates a guard requiring one exact role name.
+    pub fn new(role: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            role: role.into(),
+            allow_delegated: false,
+        }
+    }
+
+    /// Also admits delegated and actor tokens.
+    #[must_use]
+    pub fn allow_delegated(mut self) -> Self {
+        self.allow_delegated = true;
+        self
+    }
+}
+
+impl Guard for RequireRole {
+    fn check(
+        &self,
+        ctx: &Context<'_>,
+    ) -> impl std::future::Future<Output = GraphqlResult<()>> + Send {
+        let allowed = user_from_ctx(ctx, self.allow_delegated).and_then(|user| {
+            if !self.role.is_empty() && user.roles.iter().any(|r| r == self.role.as_ref()) {
+                Ok(())
+            } else {
+                Err(AuthError::Forbidden.extend())
+            }
+        });
+        async move { allowed }
     }
 }
 
@@ -179,6 +225,7 @@ impl RequireAnyRole {
     }
 
     /// Also admits delegated and actor tokens.
+    #[must_use]
     pub fn allow_delegated(mut self) -> Self {
         self.allow_delegated = true;
         self
@@ -233,6 +280,7 @@ impl RequireAllRoles {
     }
 
     /// Also admits delegated and actor tokens.
+    #[must_use]
     pub fn allow_delegated(mut self) -> Self {
         self.allow_delegated = true;
         self
@@ -275,6 +323,7 @@ impl RequireScope {
     }
 
     /// Also admits delegated and actor tokens.
+    #[must_use]
     pub fn allow_delegated(mut self) -> Self {
         self.allow_delegated = true;
         self
@@ -330,6 +379,7 @@ impl RequireAnyScope {
     }
 
     /// Also admits delegated and actor tokens.
+    #[must_use]
     pub fn allow_delegated(mut self) -> Self {
         self.allow_delegated = true;
         self
@@ -385,6 +435,7 @@ impl RequireAllScopes {
     }
 
     /// Also admits delegated and actor tokens.
+    #[must_use]
     pub fn allow_delegated(mut self) -> Self {
         self.allow_delegated = true;
         self
@@ -426,6 +477,7 @@ impl RequirePrincipal {
     }
 
     /// Also admits delegated and actor user tokens.
+    #[must_use]
     pub const fn allow_delegated(mut self) -> Self {
         self.allow_delegated = true;
         self
@@ -462,6 +514,7 @@ impl RequirePrincipalScope {
     }
 
     /// Also admits delegated and actor user tokens.
+    #[must_use]
     pub fn allow_delegated(mut self) -> Self {
         self.allow_delegated = true;
         self
@@ -518,6 +571,7 @@ impl RequireAnyPrincipalScope {
     }
 
     /// Also admits delegated and actor user tokens.
+    #[must_use]
     pub fn allow_delegated(mut self) -> Self {
         self.allow_delegated = true;
         self
@@ -574,6 +628,7 @@ impl RequireAllPrincipalScopes {
     }
 
     /// Also admits delegated and actor user tokens.
+    #[must_use]
     pub fn allow_delegated(mut self) -> Self {
         self.allow_delegated = true;
         self
@@ -621,6 +676,134 @@ impl Guard for RequireChannelScheme {
             Some(identity) if identity.scheme == self.scheme => Ok(()),
             _ => Err(AuthError::Forbidden.extend()),
         };
+        async move { allowed }
+    }
+}
+
+/// `async-graphql` guard requiring an exact delegation operation binding
+/// (`operation_name` and `document_sha256`).
+///
+/// This guard exists specifically to enforce delegation bindings and therefore
+/// admits delegated user tokens whose `token_claims.operation` matches the
+/// required binding exactly. Tokens without a matching `operation` binding
+/// (including unbound user sessions and API tokens) are denied with
+/// [`AuthError::Forbidden`]. Empty `operation_name` or `document_sha256`
+/// values always deny.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequireOperation {
+    binding: ExactOperationBinding,
+}
+
+impl RequireOperation {
+    /// Creates an exact operation-binding guard.
+    pub fn new(operation_name: impl Into<String>, document_sha256: impl Into<String>) -> Self {
+        Self {
+            binding: ExactOperationBinding::new(operation_name, document_sha256),
+        }
+    }
+
+    /// Creates a guard from an existing [`ExactOperationBinding`].
+    pub fn from_binding(binding: ExactOperationBinding) -> Self {
+        Self { binding }
+    }
+}
+
+impl Guard for RequireOperation {
+    fn check(
+        &self,
+        ctx: &Context<'_>,
+    ) -> impl std::future::Future<Output = GraphqlResult<()>> + Send {
+        let allowed = crate::principal_ref_from_ctx_strict(ctx).and_then(|principal| {
+            if self.binding.operation_name.trim().is_empty()
+                || self.binding.document_sha256.trim().is_empty()
+            {
+                return Err(AuthError::Forbidden.extend());
+            }
+            let matched = principal
+                .access_token_metadata()
+                .and_then(|claims| claims.operation.as_ref())
+                .is_some_and(|op| op == &self.binding);
+            if matched {
+                Ok(())
+            } else {
+                Err(AuthError::Forbidden.extend())
+            }
+        });
+        async move { allowed }
+    }
+}
+
+/// `async-graphql` guard requiring a resource binding (`resource_type` and
+/// optionally `resource_id`) on the authenticated principal.
+///
+/// Inspects `token_claims.resource_type` / `token_claims.resource_id` for user
+/// access tokens (including session-bound delegations and sessionless grants)
+/// and `resource_type` / `resource_id` for API-token principals. Because this
+/// guard enforces resource bindings, delegated tokens whose binding matches are
+/// admitted. Unbound credentials or mismatched bindings are denied with
+/// [`AuthError::Forbidden`]. Empty `resource_type` or `resource_id` values
+/// always deny.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequireResource {
+    resource_type: Cow<'static, str>,
+    resource_id: Option<Cow<'static, str>>,
+}
+
+impl RequireResource {
+    /// Creates a guard requiring an exact `resource_type` and `resource_id`.
+    pub fn new(
+        resource_type: impl Into<Cow<'static, str>>,
+        resource_id: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self {
+            resource_type: resource_type.into(),
+            resource_id: Some(resource_id.into()),
+        }
+    }
+
+    /// Creates a guard requiring an exact `resource_type` regardless of `resource_id`.
+    pub fn resource_type(resource_type: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            resource_type: resource_type.into(),
+            resource_id: None,
+        }
+    }
+}
+
+impl Guard for RequireResource {
+    fn check(
+        &self,
+        ctx: &Context<'_>,
+    ) -> impl std::future::Future<Output = GraphqlResult<()>> + Send {
+        let allowed = crate::principal_ref_from_ctx_strict(ctx).and_then(|principal| {
+            if self.resource_type.trim().is_empty()
+                || self
+                    .resource_id
+                    .as_deref()
+                    .is_some_and(|id| id.trim().is_empty())
+            {
+                return Err(AuthError::Forbidden.extend());
+            }
+            let (actual_type, actual_id) = match principal {
+                AuthPrincipalRef::User(user) => (
+                    user.token_claims.resource_type.as_deref(),
+                    user.token_claims.resource_id.as_deref(),
+                ),
+                AuthPrincipalRef::ApiToken(token) => {
+                    (token.resource_type.as_deref(), token.resource_id.as_deref())
+                }
+            };
+            let type_matches = actual_type == Some(self.resource_type.as_ref());
+            let id_matches = match &self.resource_id {
+                Some(expected_id) => actual_id == Some(expected_id.as_ref()),
+                None => true,
+            };
+            if type_matches && id_matches {
+                Ok(())
+            } else {
+                Err(AuthError::Forbidden.extend())
+            }
+        });
         async move { allowed }
     }
 }

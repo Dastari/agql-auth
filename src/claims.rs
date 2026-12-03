@@ -284,7 +284,7 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
 /// Defaults keep existing tokens valid. Stricter resource servers opt in
 /// explicitly; a future major release may tighten defaults after a migration
 /// window.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClaimRequirements {
     /// Require a non-empty `jti`.
     pub require_jti: bool,

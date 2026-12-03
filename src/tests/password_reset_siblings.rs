@@ -2,7 +2,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::{MemoryPasswordResetStore, TEST_HS256_SECRET, test_auth_service};
-use crate::prelude::*;
+use crate::*;
 
 fn signed_reset_token(user_id: &str, token_id: Uuid, typ: Option<&str>) -> String {
     let now = OffsetDateTime::now_utc().unix_timestamp();

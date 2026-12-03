@@ -13,7 +13,7 @@ use super::oidc::{
     query_pairs, signed_id_token, valid_claims,
 };
 use super::provider_http::RecordingHttpClient;
-use crate::prelude::*;
+use crate::*;
 use crate::{
     CLIENT_ASSERTION_TYPE_JWT_BEARER, DEFAULT_CLIENT_JWT_ISSUED_AT_SKEW_SECONDS,
     MAX_CLIENT_JWT_ISSUED_AT_SKEW_SECONDS, MAX_CLIENT_JWT_LIFETIME_SECONDS,

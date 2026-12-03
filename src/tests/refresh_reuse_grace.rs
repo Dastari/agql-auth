@@ -10,8 +10,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata};
-use crate::prelude::*;
 use crate::util::hash_refresh_token;
+use crate::*;
 
 const WINDOW_SECONDS: i64 = 10;
 const USER_ID: &str = "user-1";
@@ -199,7 +199,7 @@ async fn off_by_default_a_lost_race_is_replay_and_logout_of_a_revoked_token_stil
     assert_eq!(store.inner.family_revocations.lock().unwrap().len(), 1);
 
     // The token was superseded, so sign-out with it revokes the family again.
-    h.auth.logout(SEED_TOKEN, false).await.unwrap();
+    h.auth.logout(SEED_TOKEN).await.unwrap();
     assert_eq!(store.revoke_calls.load(Ordering::SeqCst), 0);
     assert_eq!(store.inner.family_revocations.lock().unwrap().len(), 2);
 }
@@ -363,7 +363,7 @@ async fn logout_of_a_superseded_token_inside_the_window_is_replay() {
     let before = h.record(SEED_TOKEN).await;
 
     h.clock.advance_seconds(WINDOW_SECONDS - 1);
-    h.auth.logout(SEED_TOKEN, false).await.unwrap();
+    h.auth.logout(SEED_TOKEN).await.unwrap();
     assert_eq!(store.revoke_calls.load(Ordering::SeqCst), 0);
     let revocations = store.inner.family_revocations.lock().unwrap().clone();
     assert_eq!(revocations.len(), 1);
@@ -387,14 +387,13 @@ async fn logout_of_a_token_revoked_without_a_replacement_changes_nothing() {
     let store = Arc::new(ScriptedStore::default());
     let h = Harness::with(store.clone(), None, |auth| auth).await;
     let second = h.rotated(SEED_TOKEN).await;
-    h.auth.logout(&second, false).await.unwrap();
-    assert_eq!(store.revoke_calls.load(Ordering::SeqCst), 1);
+    h.auth.logout(&second).await.unwrap();
+    assert_eq!(store.inner.family_revocations.lock().unwrap().len(), 1);
     let revoked = h.record(&second).await;
 
     h.clock.advance_seconds(1);
-    h.auth.logout(&second, false).await.unwrap();
-    assert_eq!(store.revoke_calls.load(Ordering::SeqCst), 1);
-    assert!(store.inner.family_revocations.lock().unwrap().is_empty());
+    h.auth.logout(&second).await.unwrap();
+    assert_eq!(store.inner.family_revocations.lock().unwrap().len(), 1);
     assert_eq!(h.record(&second).await.revoked_at, revoked.revoked_at);
 }
 
@@ -408,7 +407,7 @@ async fn logout_of_a_superseded_token_ends_the_family() {
         )
         .await;
         let successor = h.rotated(SEED_TOKEN).await;
-        h.auth.logout(SEED_TOKEN, false).await.unwrap();
+        h.auth.logout(SEED_TOKEN).await.unwrap();
         assert_eq!(
             h.live_count().await,
             0,
@@ -449,7 +448,7 @@ async fn a_revoked_family_gets_no_grace_inside_the_window() {
 async fn logging_out_the_newest_token_ends_the_grace_of_older_tokens() {
     let h = memory_harness().await;
     let second = h.rotated(SEED_TOKEN).await;
-    h.auth.logout(&second, false).await.unwrap();
+    h.auth.logout(&second).await.unwrap();
 
     h.assert_replay_ends_family(SEED_TOKEN).await;
 }
@@ -653,9 +652,9 @@ pub(super) async fn logout_racing_rotation_contract<S: RefreshTokenStore + 'stat
     competitor.id = Uuid::new_v4();
     competitor.token_hash = hash_refresh_token(COMPETITOR_TOKEN);
     let rotated_at = h.clock.now() - Duration::seconds(1);
-    *racing.armed.lock().unwrap() = Some((competitor.clone(), rotated_at));
+    *racing.armed.lock().unwrap() = Some((seed.id, competitor.clone(), rotated_at));
 
-    h.auth.logout(SEED_TOKEN, false).await.unwrap();
+    h.auth.logout(SEED_TOKEN).await.unwrap();
 
     let after_revoke = racing.after_revoke.lock().unwrap().take().unwrap();
     assert_eq!(
@@ -680,7 +679,7 @@ pub(super) async fn logout_racing_rotation_contract<S: RefreshTokenStore + 'stat
 /// Commits one armed rotation of a token just before revoking it.
 struct RotateBeforeRevoke<S> {
     inner: Arc<S>,
-    armed: Mutex<Option<(StoredRefreshToken, OffsetDateTime)>>,
+    armed: Mutex<Option<(Uuid, StoredRefreshToken, OffsetDateTime)>>,
     /// The seed record as the store left it after the stale revocation.
     after_revoke: Mutex<Option<StoredRefreshToken>>,
 }
@@ -705,25 +704,9 @@ impl<S: RefreshTokenStore + 'static> RefreshTokenStore for RotateBeforeRevoke<S>
         replaced_by_token_id: Option<Uuid>,
         reason: RefreshTokenRevocationReason,
     ) -> crate::AuthResult<()> {
-        let armed = self.armed.lock().unwrap().take();
-        let raced = armed.is_some();
-        if let Some((replacement, rotated_at)) = armed {
-            assert!(
-                self.inner
-                    .rotate_refresh_token(token_id, replacement, rotated_at, None, None)
-                    .await?
-            );
-        }
         self.inner
             .revoke_refresh_token(token_id, revoked_at, replaced_by_token_id, reason)
-            .await?;
-        if raced {
-            *self.after_revoke.lock().unwrap() = self
-                .inner
-                .find_refresh_token_by_hash(&hash_refresh_token(SEED_TOKEN))
-                .await?;
-        }
-        Ok(())
+            .await
     }
 
     async fn revoke_refresh_token_family(
@@ -732,9 +715,25 @@ impl<S: RefreshTokenStore + 'static> RefreshTokenStore for RotateBeforeRevoke<S>
         revoked_at: OffsetDateTime,
         reason: RefreshTokenRevocationReason,
     ) -> crate::AuthResult<()> {
+        let armed = self.armed.lock().unwrap().take();
+        let raced = armed.is_some();
+        if let Some((token_id, replacement, rotated_at)) = armed {
+            assert!(
+                self.inner
+                    .rotate_refresh_token(token_id, replacement, rotated_at, None, None)
+                    .await?
+            );
+        }
         self.inner
             .revoke_refresh_token_family(session_family_id, revoked_at, reason)
-            .await
+            .await?;
+        if raced {
+            *self.after_revoke.lock().unwrap() = self
+                .inner
+                .find_refresh_token_by_hash(&hash_refresh_token(SEED_TOKEN))
+                .await?;
+        }
+        Ok(())
     }
 
     async fn revoke_refresh_tokens_for_user(

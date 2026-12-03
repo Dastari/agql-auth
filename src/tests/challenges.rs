@@ -1,7 +1,7 @@
 use time::{Duration, OffsetDateTime};
 
 use super::{MemoryLoginChallengeStore, test_auth_service};
-use crate::prelude::*;
+use crate::*;
 
 #[tokio::test]
 async fn login_challenges_support_success_invalid_code_exhaustion_and_replay() {

@@ -2,7 +2,7 @@
 use async_graphql::{Response, ServerError, Value};
 use serde_json::{Value as JsonValue, json};
 
-use crate::prelude::*;
+use crate::*;
 
 /// Shaped like a token from `AuthService`: 48 random bytes, base64url.
 const TOKEN: &str = "Zm9vYmFyLXJlZnJlc2gtdG9rZW4tc2hhcGVkLWxpa2UtdGhlLXJlYWwtb25lLW9r";

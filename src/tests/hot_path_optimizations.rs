@@ -7,11 +7,11 @@ use serde_json::{Value as JsonValue, json};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::prelude::*;
 use crate::token_decode::AccessTokenClaims;
 use crate::util::{
     dedupe_stable, encode_hex, extract_connection_init_token, strip_bearer_prefix_with_mode,
 };
+use crate::*;
 
 use super::validator::rs256_config;
 use super::{MemoryRefreshTokenStore, MemoryUserStore, metadata, stored_user, test_auth_service};

@@ -9,6 +9,7 @@ use zeroize::Zeroize;
 
 /// Request used to issue a short-lived JWT for one narrow purpose.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PurposeTokenIssueRequest {
     /// Token subject.
     pub subject: String,
@@ -48,12 +49,14 @@ impl PurposeTokenIssueRequest {
     }
 
     /// Binds the token to a local session ID.
+    #[must_use]
     pub fn with_session_id(mut self, session_id: Uuid) -> Self {
         self.session_id = Some(session_id);
         self
     }
 
     /// Sets scopes carried by the token.
+    #[must_use]
     pub fn with_scopes<I, S>(mut self, scopes: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -64,6 +67,7 @@ impl PurposeTokenIssueRequest {
     }
 
     /// Adds a custom JWT claim.
+    #[must_use]
     pub fn with_claim(mut self, name: impl Into<String>, value: JsonValue) -> Self {
         self.claims.insert(name.into(), value);
         self
@@ -73,6 +77,7 @@ impl PurposeTokenIssueRequest {
 /// Purpose-token validation requirements.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct PurposeTokenValidation {
     /// Required purpose claim.
     pub purpose: String,
@@ -92,6 +97,7 @@ impl PurposeTokenValidation {
 
 /// Purpose token returned at issuance time.
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct IssuedPurposeToken {
     /// Raw signed JWT.
     pub token: String,
@@ -143,6 +149,7 @@ impl Drop for IssuedPurposeToken {
 
 /// Validated short-lived purpose token.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct VerifiedPurposeToken {
     /// Token id from the `jti` claim; `None` only for tokens minted before
     /// 0.27, which cannot be consumed.
@@ -168,6 +175,7 @@ pub struct VerifiedPurposeToken {
 
 /// Password-reset token issued by [`crate::AuthService`].
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PasswordResetToken {
     /// Local user ID.
     pub user_id: String,
@@ -204,6 +212,7 @@ impl Drop for PasswordResetToken {
 
 /// Verified password-reset token claims.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifiedPasswordResetToken {
     /// Local user ID.
     pub user_id: String,
@@ -219,6 +228,7 @@ pub struct VerifiedPasswordResetToken {
 ///
 /// `Debug` redacts `code_hash`.
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct StoredLoginChallenge {
     /// Challenge ID.
     pub id: Uuid,
@@ -264,6 +274,49 @@ impl Drop for StoredLoginChallenge {
 }
 
 impl StoredLoginChallenge {
+    /// Creates a stored login challenge with zero attempts, unconsumed, and no channel.
+    pub fn new(
+        id: Uuid,
+        principal: impl Into<String>,
+        code_hash: impl Into<String>,
+        created_at: OffsetDateTime,
+        expires_at: OffsetDateTime,
+        max_attempts: u32,
+    ) -> Self {
+        Self {
+            id,
+            principal: principal.into(),
+            code_hash: code_hash.into(),
+            created_at,
+            expires_at,
+            attempts: 0,
+            max_attempts,
+            consumed_at: None,
+            channel: None,
+        }
+    }
+
+    /// Sets the number of admitted verification attempts.
+    #[must_use]
+    pub fn with_attempts(mut self, attempts: u32) -> Self {
+        self.attempts = attempts;
+        self
+    }
+
+    /// Sets the consumption timestamp.
+    #[must_use]
+    pub fn with_consumed_at(mut self, consumed_at: Option<OffsetDateTime>) -> Self {
+        self.consumed_at = consumed_at;
+        self
+    }
+
+    /// Sets the optional delivery channel label.
+    #[must_use]
+    pub fn with_channel(mut self, channel: Option<String>) -> Self {
+        self.channel = channel;
+        self
+    }
+
     pub(crate) fn zeroize_secrets(&mut self) {
         self.code_hash.zeroize();
     }
@@ -287,6 +340,7 @@ impl StoredLoginChallenge {
 /// Options for a one-time login challenge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct LoginChallengeOptions {
     /// Numeric code length, 6 to 12 digits.
     pub code_length: usize,
@@ -310,6 +364,41 @@ impl Default for LoginChallengeOptions {
     }
 }
 
+impl LoginChallengeOptions {
+    /// Creates default login-challenge options (6 digits, 10-minute TTL, 5 attempts).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the numeric code length (6 to 12 digits).
+    #[must_use]
+    pub fn with_code_length(mut self, code_length: usize) -> Self {
+        self.code_length = code_length;
+        self
+    }
+
+    /// Sets the challenge lifetime.
+    #[must_use]
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    /// Sets the maximum admitted verification attempts (1 to 10).
+    #[must_use]
+    pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = max_attempts;
+        self
+    }
+
+    /// Sets the optional delivery channel label.
+    #[must_use]
+    pub fn with_channel(mut self, channel: impl Into<String>) -> Self {
+        self.channel = Some(channel.into());
+        self
+    }
+}
+
 /// Principal and delivery channel a login-challenge verification requires.
 ///
 /// Pass this to [`crate::AuthService::verify_login_challenge_for`] when the
@@ -319,6 +408,7 @@ impl Default for LoginChallengeOptions {
 /// stored challenge, so normalize them the same way as at creation. Every
 /// constructor sets at least one value; an unset value is not checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LoginChallengeExpectation {
     principal: Option<String>,
     channel: Option<String>,
@@ -342,6 +432,7 @@ impl LoginChallengeExpectation {
     }
 
     /// Also requires exactly this principal.
+    #[must_use]
     pub fn with_principal(mut self, principal: impl Into<String>) -> Self {
         self.principal = Some(principal.into());
         self
@@ -349,6 +440,7 @@ impl LoginChallengeExpectation {
 
     /// Also requires exactly this delivery channel label. A challenge created
     /// without a channel never matches.
+    #[must_use]
     pub fn with_channel(mut self, channel: impl Into<String>) -> Self {
         self.channel = Some(channel.into());
         self
@@ -380,6 +472,7 @@ impl LoginChallengeExpectation {
 ///
 /// `Debug` redacts the raw `code`; serialization still contains it.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IssuedLoginChallenge {
     /// Challenge ID.
     pub challenge_id: Uuid,
@@ -422,6 +515,7 @@ impl Drop for IssuedLoginChallenge {
 
 /// Result of a successfully verified login challenge.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifiedLoginChallenge {
     /// Challenge ID.
     pub challenge_id: Uuid,
@@ -435,11 +529,27 @@ pub struct VerifiedLoginChallenge {
 
 /// Generated TOTP secret.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TotpSecret {
     /// Raw random secret bytes.
     pub raw_secret: Vec<u8>,
     /// Base32-encoded secret used in authenticator apps.
     pub base32_secret: String,
+}
+
+impl TotpSecret {
+    /// Creates a TOTP secret from raw bytes and their base32 encoding.
+    pub fn new(raw_secret: Vec<u8>, base32_secret: impl Into<String>) -> Self {
+        Self {
+            raw_secret,
+            base32_secret: base32_secret.into(),
+        }
+    }
+
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.raw_secret.zeroize();
+        self.base32_secret.zeroize();
+    }
 }
 
 impl fmt::Debug for TotpSecret {
@@ -451,13 +561,6 @@ impl fmt::Debug for TotpSecret {
     }
 }
 
-impl TotpSecret {
-    pub(crate) fn zeroize_secrets(&mut self) {
-        self.raw_secret.zeroize();
-        self.base32_secret.zeroize();
-    }
-}
-
 impl Drop for TotpSecret {
     fn drop(&mut self) {
         self.zeroize_secrets();
@@ -466,6 +569,7 @@ impl Drop for TotpSecret {
 
 /// TOTP provisioning details for authenticator apps.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TotpProvisioning {
     /// Issuer displayed by authenticator apps.
     pub issuer: String,
@@ -504,6 +608,7 @@ impl Drop for TotpProvisioning {
 /// TOTP generation and validation options.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct TotpOptions {
     /// Number of digits in generated codes, 6 to 8.
     pub digits: u32,
@@ -520,5 +625,33 @@ impl Default for TotpOptions {
             period_seconds: 30,
             allowed_skew: 1,
         }
+    }
+}
+
+impl TotpOptions {
+    /// Creates default TOTP options (6 digits, 30-second period, skew of 1 step).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the number of digits in generated codes (6 to 8).
+    #[must_use]
+    pub fn with_digits(mut self, digits: u32) -> Self {
+        self.digits = digits;
+        self
+    }
+
+    /// Sets the TOTP period length in seconds (15 to 300).
+    #[must_use]
+    pub fn with_period_seconds(mut self, period_seconds: u64) -> Self {
+        self.period_seconds = period_seconds;
+        self
+    }
+
+    /// Sets the allowed number of time steps before and after the current step (0 to 2).
+    #[must_use]
+    pub fn with_allowed_skew(mut self, allowed_skew: u64) -> Self {
+        self.allowed_skew = allowed_skew;
+        self
     }
 }

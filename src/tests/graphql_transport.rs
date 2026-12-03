@@ -1,7 +1,7 @@
 use async_graphql::{Response, ServerError, Value};
 use serde_json::json;
 
-use crate::prelude::*;
+use crate::*;
 
 #[test]
 fn refresh_cookie_directive_uses_schema_field_and_alias_response_key() {

@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use super::refresh_reuse_grace::seed_record;
 use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata, stored_user};
-use crate::prelude::*;
 use crate::util::hash_refresh_token;
+use crate::*;
 
 const USER_ID: &str = "user-1";
 

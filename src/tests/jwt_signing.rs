@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata, stored_user};
 use crate::AuthResult;
-use crate::prelude::*;
+use crate::*;
 
 pub(super) const RSA_PRIVATE_KEY_A: &str = r#"-----BEGIN RSA PRIVATE KEY-----
 MIIEpAIBAAKCAQEAyRE6rHuNR0QbHO3H3Kt2pOKGVhQqGZXInOduQNxXzuKlvQTL
@@ -123,12 +123,11 @@ impl GuardedQuery {
 async fn hs256_auth_config_new_emits_standard_scope_claim() {
     let auth = auth_service(AuthConfig::new(TEST_HS256_SECRET));
     let payload = auth
-        .issue_verified_user_session_with_scopes(
-            "user-1",
-            vec!["CatalogEditor".to_string()],
-            vec!["users.read".to_string()],
-            AuthMethod::Password,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_roles(["CatalogEditor"])
+                .with_scopes(["users.read"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -156,12 +155,11 @@ async fn additional_authorization_roles_use_a_distinct_typed_claim() {
     let auth = auth_service(AuthConfig::new(TEST_HS256_SECRET))
         .with_additional_token_roles_provider(Arc::new(FixedAdditionalRoles));
     let payload = auth
-        .issue_verified_user_session_with_scopes(
-            "user-1",
-            vec!["CatalogEditor".to_owned()],
-            vec!["users.read".to_owned()],
-            AuthMethod::Password,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_roles(["CatalogEditor"])
+                .with_scopes(["users.read"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -220,7 +218,10 @@ async fn set_jwt_signing_updates_single_authoritative_signing_config() {
 
     let auth = auth_service(config);
     let payload = auth
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
 
@@ -242,7 +243,10 @@ async fn set_jwt_signing_updates_single_authoritative_signing_config() {
 async fn issued_access_tokens_include_purpose() {
     let auth = auth_service(AuthConfig::new(TEST_HS256_SECRET));
     let payload = auth
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
     let claims = decode_payload(&payload.access_token);
@@ -254,12 +258,11 @@ async fn issued_access_tokens_include_purpose() {
 async fn refreshable_access_token_omits_unset_optional_top_level_claims() {
     let auth = auth_service(rs256_config("auth-key-1"));
     let issued = auth
-        .issue_verified_user_session_with_scopes(
-            "user-1",
-            vec!["Operator".to_string()],
-            vec!["records.read".to_string()],
-            AuthMethod::Password,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_roles(["Operator"])
+                .with_scopes(["records.read"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -565,12 +568,11 @@ fn access_token_rejects_wrong_purpose() {
 async fn rs256_tokens_are_issued_and_validated_with_kid() {
     let auth = auth_service(rs256_config("auth-key-1"));
     let payload = auth
-        .issue_verified_user_session_with_scopes(
-            "user-1",
-            vec!["CatalogEditor".to_string()],
-            vec!["users.read".to_string()],
-            AuthMethod::Password,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_roles(["CatalogEditor"])
+                .with_scopes(["users.read"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -603,7 +605,10 @@ async fn rs256_rejects_wrong_public_key() {
         "auth-key-1",
     ));
     let payload = issuer
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
 
@@ -645,7 +650,10 @@ fn rs256_requires_non_empty_kid() {
 async fn rs256_rejects_wrong_issuer_and_audience() {
     let issuer = auth_service(rs256_config("auth-key-1"));
     let payload = issuer
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
 

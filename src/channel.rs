@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 /// bindings. Hosts verify the channel first, then inject this bag for guards
 /// and resolvers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ChannelIdentity {
     /// Host-defined channel scheme, such as `"mtls"`, `"spiffe"`, or `"hmac"`.
     pub scheme: String,
@@ -29,8 +30,23 @@ impl ChannelIdentity {
     }
 
     /// Adds a host-defined claim.
+    #[must_use]
     pub fn with_claim(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.claims.insert(key.into(), value.into());
+        self
+    }
+
+    /// Extends host-defined claims from an iterator of `(key, value)` pairs.
+    #[must_use]
+    pub fn with_claims<I, K, V>(mut self, claims: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        for (key, value) in claims {
+            self.claims.insert(key.into(), value.into());
+        }
         self
     }
 }

@@ -8,7 +8,7 @@ use super::{
     MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata, stored_user,
     test_auth_service,
 };
-use crate::prelude::*;
+use crate::*;
 
 #[derive(Serialize)]
 struct LegacyAccessTokenClaims {
@@ -28,15 +28,11 @@ struct LegacyAccessTokenClaims {
 async fn access_tokens_round_trip_scopes() {
     let auth = test_auth_service(Default::default(), Default::default());
     let payload = auth
-        .issue_verified_user_session_with_scopes(
-            "user-1",
-            vec!["Operator".to_string()],
-            vec![
-                "global.admin".to_string(),
-                "collection.collection-1.media.write".to_string(),
-            ],
-            AuthMethod::EmailCode,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::EmailCode)
+                .with_roles(["Operator"])
+                .with_scopes(["global.admin", "collection.collection-1.media.write"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -60,7 +56,10 @@ async fn access_tokens_round_trip_scopes() {
 async fn empty_scopes_omit_both_claim_shapes() {
     let auth = test_auth_service(Default::default(), Default::default());
     let payload = auth
-        .issue_verified_user_session("user-1", Vec::new(), AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
 
@@ -84,12 +83,10 @@ async fn legacy_issuance_is_explicit_and_cannot_reject_its_own_shape() {
         .with_legacy_scope_claims(LegacyScopeClaims::Accept);
     let auth = test_auth_service_with_config(config);
     let payload = auth
-        .issue_verified_user_session_with_scopes(
-            "legacy-user",
-            Vec::new(),
-            vec!["records.read".to_string()],
-            AuthMethod::Password,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("legacy-user", AuthMethod::Password)
+                .with_scopes(["records.read"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -225,12 +222,10 @@ async fn malformed_scope_claims_and_unrepresentable_issued_scopes_fail_closed() 
     }
 
     let result = auth
-        .issue_verified_user_session_with_scopes(
-            "invalid-scope-user",
-            Vec::new(),
-            vec!["records read".to_string()],
-            AuthMethod::Password,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("invalid-scope-user", AuthMethod::Password)
+                .with_scopes(["records read"])
+                .with_client_metadata(metadata()),
         )
         .await;
     assert!(matches!(result.unwrap_err(), AuthError::TokenCreation(_)));

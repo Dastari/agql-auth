@@ -6,7 +6,7 @@ use data_encoding::BASE32_NOPAD;
 use time::OffsetDateTime;
 
 use super::test_auth_service;
-use crate::prelude::*;
+use crate::*;
 
 #[tokio::test]
 async fn totp_supports_known_vector_and_invalid_code_rejection() {
@@ -21,21 +21,27 @@ async fn totp_supports_known_vector_and_invalid_code_rejection() {
         base32_secret: BASE32_NOPAD.encode(b"12345678901234567890"),
     };
 
-    auth.verify_totp_code(
-        &secret.base32_secret,
-        "94287082",
-        options.clone(),
-        OffsetDateTime::from_unix_timestamp(59).unwrap(),
+    auth.verify_totp(
+        TotpVerificationRequest::new(
+            &secret.base32_secret,
+            "94287082",
+            OffsetDateTime::from_unix_timestamp(59).unwrap(),
+        )
+        .with_options(options.clone()),
     )
+    .await
     .unwrap();
 
     let err = auth
-        .verify_totp_code(
-            &secret.base32_secret,
-            "00000000",
-            options.clone(),
-            OffsetDateTime::from_unix_timestamp(59).unwrap(),
+        .verify_totp(
+            TotpVerificationRequest::new(
+                &secret.base32_secret,
+                "00000000",
+                OffsetDateTime::from_unix_timestamp(59).unwrap(),
+            )
+            .with_options(options.clone()),
         )
+        .await
         .unwrap_err();
     assert!(matches!(err, AuthError::InvalidTotpCode));
 
@@ -61,31 +67,40 @@ async fn totp_replay_store_rejects_reused_step() {
     };
     let now = OffsetDateTime::from_unix_timestamp(59).unwrap();
 
-    auth.verify_totp_code_with_replay_store(
-        &store,
-        "user-1",
-        Some("primary"),
-        &secret.base32_secret,
-        "94287082",
-        options.clone(),
-        now,
+    auth.verify_totp(
+        TotpVerificationRequest::new(&secret.base32_secret, "94287082", now)
+            .with_options(options.clone())
+            .with_principal("user-1")
+            .with_factor_id("primary")
+            .with_replay_store(&store),
     )
     .await
     .unwrap();
 
     let err = auth
-        .verify_totp_code_with_replay_store(
-            &store,
-            "user-1",
-            Some("primary"),
-            &secret.base32_secret,
-            "94287082",
-            options,
-            now,
+        .verify_totp(
+            TotpVerificationRequest::new(&secret.base32_secret, "94287082", now)
+                .with_options(options.clone())
+                .with_principal("user-1")
+                .with_factor_id("primary")
+                .with_replay_store(&store),
         )
         .await
         .unwrap_err();
     assert!(matches!(err, AuthError::TotpCodeReplayed));
+
+    let missing_principal = auth
+        .verify_totp(
+            TotpVerificationRequest::new(&secret.base32_secret, "94287082", now)
+                .with_options(options)
+                .with_replay_store(&store),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        missing_principal,
+        AuthError::InvalidConfiguration(_)
+    ));
 }
 
 #[test]
@@ -108,6 +123,15 @@ fn totp_secret_and_provisioning_debug_redact_secret_material() {
     assert!(!debug_provisioning.contains("JBSWY3DPEHPK3PXP"));
     assert!(!debug_provisioning.contains("otpauth://"));
     assert!(debug_provisioning.contains("alice@example.com"));
+
+    let request = TotpVerificationRequest::new(
+        "JBSWY3DPEHPK3PXP",
+        "123456",
+        OffsetDateTime::from_unix_timestamp(59).unwrap(),
+    );
+    let debug_request = format!("{request:?}");
+    assert!(!debug_request.contains("JBSWY3DPEHPK3PXP"));
+    assert!(!debug_request.contains("123456"));
 }
 
 type ConsumedTotpSteps = HashSet<(String, Option<String>, i64)>;

@@ -20,6 +20,7 @@ pub const DEFAULT_MAX_SESSION_LIFETIME: Duration = Duration::days(90);
 ///
 /// Dropping `AuthConfig` zeroizes signing secrets through [`JwtSigningConfig`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct AuthConfig {
     /// Expected issuer for locally issued JWTs.
     pub issuer: String,
@@ -180,6 +181,27 @@ impl AuthConfig {
         self.jwt_signing = signing;
     }
 
+    /// Sets the expected issuer for locally issued JWTs.
+    #[must_use]
+    pub fn with_issuer(mut self, issuer: impl Into<String>) -> Self {
+        self.issuer = issuer.into();
+        self
+    }
+
+    /// Sets the expected audience for locally issued JWTs.
+    #[must_use]
+    pub fn with_audience(mut self, audience: impl Into<String>) -> Self {
+        self.audience = audience.into();
+        self
+    }
+
+    /// Replaces the local JWT signing configuration.
+    #[must_use]
+    pub fn with_jwt_signing(mut self, signing: JwtSigningConfig) -> Self {
+        self.set_jwt_signing(signing);
+        self
+    }
+
     /// Adds a verification-only public key from an earlier RS256 signing key.
     ///
     /// See [`Self::previous_verification_keys`].
@@ -191,6 +213,51 @@ impl AuthConfig {
     ) -> Self {
         self.previous_verification_keys
             .push(JwtVerificationKey::rs256_pem(key_id, public_key_pem));
+        self
+    }
+
+    /// Replaces the list of verification-only public keys from earlier RS256 signing keys.
+    #[must_use]
+    pub fn with_previous_verification_keys<I>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = JwtVerificationKey>,
+    {
+        self.previous_verification_keys = keys.into_iter().collect();
+        self
+    }
+
+    /// Sets the ordinary session access-token lifetime.
+    #[must_use]
+    pub fn with_access_token_ttl(mut self, ttl: Duration) -> Self {
+        self.access_token_ttl = ttl;
+        self
+    }
+
+    /// Sets the maximum allowed access-token lifetime for custom TTLs.
+    #[must_use]
+    pub fn with_max_access_token_ttl(mut self, ttl: Duration) -> Self {
+        self.max_access_token_ttl = ttl;
+        self
+    }
+
+    /// Sets the maximum lifetime for existing-session-bound delegations.
+    #[must_use]
+    pub fn with_max_session_bound_delegation_ttl(mut self, ttl: Duration) -> Self {
+        self.max_session_bound_delegation_ttl = ttl;
+        self
+    }
+
+    /// Sets the refresh-token lifetime.
+    #[must_use]
+    pub fn with_refresh_token_ttl(mut self, ttl: Duration) -> Self {
+        self.refresh_token_ttl = ttl;
+        self
+    }
+
+    /// Sets the absolute session lifetime, or `None` to allow indefinite sliding rotation.
+    #[must_use]
+    pub fn with_max_session_lifetime(mut self, lifetime: Option<Duration>) -> Self {
+        self.max_session_lifetime = lifetime;
         self
     }
 
@@ -211,10 +278,17 @@ impl AuthConfig {
         self
     }
 
-    /// Sets the maximum lifetime for existing-session-bound delegations.
+    /// Sets abuse-protection rate-limit configuration.
     #[must_use]
-    pub fn with_max_session_bound_delegation_ttl(mut self, ttl: Duration) -> Self {
-        self.max_session_bound_delegation_ttl = ttl;
+    pub fn with_rate_limits(mut self, rate_limits: AuthRateLimitConfig) -> Self {
+        self.rate_limits = rate_limits;
+        self
+    }
+
+    /// Sets Argon2id password-hashing configuration and password length cap.
+    #[must_use]
+    pub fn with_password_hashing(mut self, password_hashing: PasswordHashingConfig) -> Self {
+        self.password_hashing = password_hashing;
         self
     }
 
@@ -302,6 +376,7 @@ pub const MAX_PASSWORD_BYTES_LIMIT: usize = 4096;
 /// other parameters and replace them. The defaults match the `argon2` crate's
 /// defaults (19 MiB, 2 iterations, 1 lane), the OWASP minimum for Argon2id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PasswordHashingConfig {
     /// Longest password accepted, in UTF-8 bytes. Defaults to
     /// [`DEFAULT_MAX_PASSWORD_BYTES`]; at most [`MAX_PASSWORD_BYTES_LIMIT`].
@@ -331,6 +406,39 @@ impl Default for PasswordHashingConfig {
 }
 
 impl PasswordHashingConfig {
+    /// Creates the default Argon2id password-hashing configuration.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the maximum accepted password length in UTF-8 bytes.
+    #[must_use]
+    pub fn with_max_password_bytes(mut self, max_password_bytes: usize) -> Self {
+        self.max_password_bytes = max_password_bytes;
+        self
+    }
+
+    /// Sets the Argon2id memory cost in KiB.
+    #[must_use]
+    pub fn with_memory_kib(mut self, memory_kib: u32) -> Self {
+        self.memory_kib = memory_kib;
+        self
+    }
+
+    /// Sets the Argon2id iteration (time) cost.
+    #[must_use]
+    pub fn with_iterations(mut self, iterations: u32) -> Self {
+        self.iterations = iterations;
+        self
+    }
+
+    /// Sets the Argon2id lane count (parallelism).
+    #[must_use]
+    pub fn with_parallelism(mut self, parallelism: u32) -> Self {
+        self.parallelism = parallelism;
+        self
+    }
+
     pub(crate) fn argon2(&self) -> crate::AuthResult<argon2::Argon2<'static>> {
         if !(1..=MAX_PASSWORD_BYTES_LIMIT).contains(&self.max_password_bytes) {
             return Err(AuthError::InvalidConfiguration(format!(
@@ -438,6 +546,7 @@ pub const MAX_PREVIOUS_VERIFICATION_KEYS: usize = 8;
 /// Configure it through [`AuthConfig::previous_verification_keys`]. Public key
 /// material is not secret, so `Debug` shows the key id only for brevity.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct JwtVerificationKey {
     key_id: String,
     public_key_pem: String,
@@ -473,9 +582,31 @@ impl fmt::Debug for JwtVerificationKey {
 
 /// Metadata captured when issuing or rotating a local session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ClientMetadata {
     /// Client IP address, if the host chooses to record it.
     pub ip_address: Option<String>,
     /// Client user-agent, if the host chooses to record it.
     pub user_agent: Option<String>,
+}
+
+impl ClientMetadata {
+    /// Creates empty client metadata.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the client IP address.
+    #[must_use]
+    pub fn with_ip_address(mut self, ip_address: impl Into<String>) -> Self {
+        self.ip_address = Some(ip_address.into());
+        self
+    }
+
+    /// Sets the client user-agent string.
+    #[must_use]
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
+        self
+    }
 }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_graphql::{EmptyMutation, EmptySubscription, Object, Request, Schema};
 
-use crate::prelude::*;
+use crate::*;
 
 #[test]
 fn hierarchical_matcher_satisfies_golden_vectors() {

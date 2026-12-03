@@ -1,8 +1,8 @@
 //! Injectable clocks for deterministic auth tests and validation.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime, PrimitiveDateTime};
 
 /// Source of the current UTC time used by validators and status checks.
 pub trait Clock: Send + Sync + std::fmt::Debug {
@@ -34,20 +34,40 @@ impl FixedClock {
         }
     }
 
+    fn lock_now(&self) -> MutexGuard<'_, OffsetDateTime> {
+        self.now
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Sets the current time.
     pub fn set(&self, now: OffsetDateTime) {
-        *self.now.lock().expect("fixed clock lock") = now;
+        *self.lock_now() = now;
+    }
+
+    /// Advances the clock by `delta` (may be negative or sub-second).
+    ///
+    /// Uses checked timestamp arithmetic and saturates at `time`'s
+    /// representable UTC bounds if adding `delta` overflows.
+    pub fn advance(&self, delta: Duration) {
+        let mut guard = self.lock_now();
+        *guard = guard.checked_add(delta).unwrap_or_else(|| {
+            if delta.is_negative() {
+                PrimitiveDateTime::MIN.assume_utc()
+            } else {
+                PrimitiveDateTime::MAX.assume_utc()
+            }
+        });
     }
 
     /// Advances the clock by `delta` seconds (may be negative).
     pub fn advance_seconds(&self, delta: i64) {
-        let mut guard = self.now.lock().expect("fixed clock lock");
-        *guard += time::Duration::seconds(delta);
+        self.advance(Duration::seconds(delta));
     }
 }
 
 impl Clock for FixedClock {
     fn now(&self) -> OffsetDateTime {
-        *self.now.lock().expect("fixed clock lock")
+        *self.lock_now()
     }
 }

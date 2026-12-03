@@ -8,8 +8,8 @@ use super::{
     MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata, stored_user,
     test_auth_service,
 };
-use crate::prelude::*;
 use crate::util::hash_refresh_token;
+use crate::*;
 
 #[tokio::test]
 async fn hashes_and_verifies_passwords() {
@@ -450,7 +450,7 @@ async fn logout_revokes_single_token_or_entire_family() {
     let first_hash = hash_refresh_token(&first.refresh_token);
     let second_hash = hash_refresh_token(&second.refresh_token);
 
-    auth.logout(&second.refresh_token, false).await.unwrap();
+    auth.logout(&second.refresh_token).await.unwrap();
     assert!(
         refresh_store
             .get_by_hash(&second_hash)
@@ -459,7 +459,7 @@ async fn logout_revokes_single_token_or_entire_family() {
             .is_some()
     );
 
-    auth.logout(&first.refresh_token, true).await.unwrap();
+    auth.logout(&first.refresh_token).await.unwrap();
     assert!(
         refresh_store
             .get_by_hash(&first_hash)
@@ -576,11 +576,10 @@ async fn bearer_and_connection_init_authentication_work() {
 async fn verified_user_session_issuance_supports_email_code_and_totp_context() {
     let auth = test_auth_service(Default::default(), Default::default());
     let payload = auth
-        .issue_verified_user_session(
-            "user-verified",
-            vec!["CatalogEditor".to_string()],
-            AuthMethod::EmailCode,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("user-verified", AuthMethod::EmailCode)
+                .with_roles(["CatalogEditor"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -592,27 +591,26 @@ async fn verified_user_session_issuance_supports_email_code_and_totp_context() {
     assert!(payload.user.session.active_scope.is_none());
 
     let stepped_up = auth
-        .issue_session_for_user_with_scopes(
-            "user-verified",
-            vec!["CatalogEditor".to_string()],
-            vec![
-                "global.admin".to_string(),
-                "collection.catalog-1.records.write".to_string(),
-            ],
-            SessionContext {
-                auth_method: AuthMethod::TotpStepUp,
-                mfa: MfaState {
-                    satisfied: true,
-                    methods: vec![MfaFactor::Totp],
+        .issue_session(
+            SessionIssueRequest::for_session_context(
+                "user-verified",
+                SessionContext {
+                    auth_method: AuthMethod::TotpStepUp,
+                    mfa: MfaState {
+                        satisfied: true,
+                        methods: vec![MfaFactor::Totp],
+                    },
+                    assurance: None,
+                    active_scope: Some(ActiveScope {
+                        tenant_id: Some("tenant-1".to_string()),
+                        organization_id: Some("org-1".to_string()),
+                        catalog_id: Some("catalog-1".to_string()),
+                    }),
                 },
-                assurance: None,
-                active_scope: Some(ActiveScope {
-                    tenant_id: Some("tenant-1".to_string()),
-                    organization_id: Some("org-1".to_string()),
-                    catalog_id: Some("catalog-1".to_string()),
-                }),
-            },
-            metadata(),
+            )
+            .with_roles(["CatalogEditor"])
+            .with_scopes(["global.admin", "collection.catalog-1.records.write"])
+            .with_client_metadata(metadata()),
         )
         .await
         .unwrap();

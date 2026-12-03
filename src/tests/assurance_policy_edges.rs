@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use time::{Duration, OffsetDateTime};
 
 use super::{MemoryRefreshTokenStore, MemoryUserStore, metadata, stored_user, test_auth_service};
-use crate::prelude::*;
+use crate::*;
 
 fn now() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp()).unwrap()
@@ -106,7 +106,10 @@ async fn step_up_with_no_methods_is_refused_without_rotating() {
         .with_refresh_grant_authority(Arc::new(CurrentGrant));
     users.insert(stored_user(&auth, "user-1", "user@example.test", "pw-123"));
     let session = auth
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
     for methods in [vec![], vec!["  ".to_string()]] {
