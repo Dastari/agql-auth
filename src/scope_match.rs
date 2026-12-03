@@ -509,3 +509,65 @@ impl Default for AuthRuntime {
         }
     }
 }
+
+/// Returns `true` when the exact required scope is present.
+pub fn has_scope(scopes: &[String], required: &str) -> bool {
+    ExactScopeMatch.has_scope(scopes, required)
+}
+
+/// Returns `true` when any required scope is present.
+pub fn has_any_scope<S>(scopes: &[String], required: &[S]) -> bool
+where
+    S: AsRef<str>,
+{
+    has_any_scope_with_matcher(&ExactScopeMatch, scopes, required)
+}
+
+/// Returns `true` when all required scopes are present.
+///
+/// An empty requirement list is a configuration mistake and returns `false`.
+pub fn has_all_scopes<S>(scopes: &[String], required: &[S]) -> bool
+where
+    S: AsRef<str>,
+{
+    has_all_scopes_with_matcher(&ExactScopeMatch, scopes, required)
+}
+
+pub(crate) fn has_any_scope_with_matcher<S>(
+    matcher: &dyn ScopeMatch,
+    granted: &[String],
+    required: &[S],
+) -> bool
+where
+    S: AsRef<str>,
+{
+    with_str_slice(required, |slice| matcher.has_any_scope(granted, slice))
+}
+
+pub(crate) fn has_all_scopes_with_matcher<S>(
+    matcher: &dyn ScopeMatch,
+    granted: &[String],
+    required: &[S],
+) -> bool
+where
+    S: AsRef<str>,
+{
+    with_str_slice(required, |slice| matcher.has_all_scopes(granted, slice))
+}
+
+fn with_str_slice<S, R>(items: &[S], f: impl FnOnce(&[&str]) -> R) -> R
+where
+    S: AsRef<str>,
+{
+    const STACK_CAPACITY: usize = 8;
+    if items.len() <= STACK_CAPACITY {
+        let mut buf = [""; STACK_CAPACITY];
+        for (slot, item) in buf.iter_mut().zip(items) {
+            *slot = item.as_ref();
+        }
+        f(&buf[..items.len()])
+    } else {
+        let vec: Vec<&str> = items.iter().map(AsRef::as_ref).collect();
+        f(&vec)
+    }
+}

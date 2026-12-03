@@ -142,7 +142,7 @@ fn secret_holding_models_implement_drop_and_zeroize_secret_fields() {
     assert!(std::mem::needs_drop::<PasswordResetToken>());
     assert!(std::mem::needs_drop::<IssuedLoginChallenge>());
     assert!(std::mem::needs_drop::<OidcAuthorizationRequest>());
-    assert!(std::mem::needs_drop::<OidcCallbackInput>());
+    assert!(std::mem::needs_drop::<OAuthCallbackInput>());
     assert!(std::mem::needs_drop::<StoredUser>());
     assert!(std::mem::needs_drop::<StoredRefreshToken>());
     assert!(std::mem::needs_drop::<StoredApiToken>());
@@ -251,7 +251,7 @@ fn secret_holding_models_implement_drop_and_zeroize_secret_fields() {
     assert!(auth_req.nonce.is_empty());
     assert_eq!(auth_req.browser_binding.as_deref(), Some(""));
 
-    let mut callback = OidcCallbackInput::code_and_state(SENTINEL, SENTINEL)
+    let mut callback = OAuthCallbackInput::code_and_state(SENTINEL, SENTINEL)
         .with_browser_binding(SENTINEL)
         .with_issuer("https://idp.example.invalid");
     callback.zeroize_secrets();
@@ -362,7 +362,7 @@ struct PendingHttpClient {
 }
 
 #[async_trait]
-impl OidcHttpClient for PendingHttpClient {
+impl OAuthHttpClient for PendingHttpClient {
     async fn get_json(&self, _url: &str) -> AuthResult<JsonValue> {
         Ok(self.discovery_doc.clone())
     }

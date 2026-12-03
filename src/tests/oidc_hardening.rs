@@ -386,7 +386,7 @@ async fn github_callback(client: &RecordingHttpClient) -> crate::AuthResult<OAut
     provider
         .handle_callback(
             &store,
-            OidcCallbackInput::code_and_state("auth-code", &request.state)
+            OAuthCallbackInput::code_and_state("auth-code", &request.state)
                 .with_browser_binding(request.browser_binding.unwrap()),
         )
         .await

@@ -29,18 +29,16 @@ Do not use either path to create an interactive browser session.
 use agql_auth::{AccessTokenOnlyRequest, AuthMethod, SessionContext};
 use time::Duration;
 
-let grant = auth
-    .issue_access_token_only(
-        AccessTokenOnlyRequest::new(
-            "device-user-1",
-            vec!["Device".into()],
-            vec!["devices.read".into()],
-            SessionContext::for_auth_method(AuthMethod::ServiceToken),
-        )
-        .with_ttl(Duration::minutes(30))
-        .with_tenant_id("tenant-1"),
+let grant = auth.issue_access_token_only(
+    AccessTokenOnlyRequest::new(
+        "device-user-1",
+        vec!["Device".into()],
+        vec!["devices.read".into()],
+        SessionContext::for_auth_method(AuthMethod::ServiceToken),
     )
-    .await?;
+    .with_ttl(Duration::minutes(30))
+    .with_tenant_id("tenant-1"),
+)?;
 
 // grant.access_token  — raw JWT (redacted in Debug)
 // grant.access_token_expires_at

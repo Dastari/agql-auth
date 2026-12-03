@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use async_graphql::Request;
+use async_graphql::{Data, Request};
 use jsonwebtoken::{Algorithm, Validation, decode_header};
 use serde_json::Value as JsonValue;
 
@@ -14,7 +14,7 @@ use crate::keys::{
 use crate::scope_match::{AuthRuntime, ExactScopeMatch, ScopeMatch};
 use crate::token_decode::{
     AccessTokenDecodeConfig, BearerParseMode, PurposePolicy, access_token_claims_to_user,
-    decode_access_token_claims,
+    build_jwt_validation, decode_access_token_claims,
 };
 use crate::util::strip_bearer_prefix_with_mode;
 use crate::{AuthError, AuthPrincipal, AuthResult, AuthUser};
@@ -27,6 +27,7 @@ const DEFAULT_MAX_LEEWAY_SECONDS: u64 = 300;
 /// material without implementing [`crate::UserStore`] or
 /// [`crate::RefreshTokenStore`].
 pub struct AccessTokenValidator {
+    issuer: String,
     leeway_seconds: u64,
     validations: Vec<(Algorithm, Validation)>,
     purpose_policy: PurposePolicy,
@@ -307,22 +308,12 @@ impl AccessTokenValidatorBuilder {
             {
                 continue;
             }
-            let mut validation = Validation::new(algorithm);
-            validation.algorithms = vec![algorithm];
-            validation.set_issuer(std::slice::from_ref(&issuer));
-            validation.set_audience(&self.audiences);
-            validation.leeway = leeway;
-            validation.validate_exp = false;
-            validation.validate_nbf = false;
-            validation.required_spec_claims.extend(
-                ["exp", "iat", "iss", "aud", "sub"]
-                    .into_iter()
-                    .map(str::to_string),
-            );
+            let validation = build_jwt_validation(algorithm, &issuer, &self.audiences, leeway);
             validations.push((algorithm, validation));
         }
 
         Ok(AccessTokenValidator {
+            issuer,
             leeway_seconds: leeway,
             validations,
             purpose_policy: self.purpose_policy,
@@ -369,6 +360,60 @@ impl AccessTokenValidator {
         self.bearer_parse_mode
     }
 
+    pub(crate) fn set_clock(&mut self, clock: Arc<dyn Clock>) {
+        self.clock = clock;
+    }
+
+    pub(crate) fn set_scope_matcher(&mut self, scope_matcher: Arc<dyn ScopeMatch>) {
+        self.scope_matcher = scope_matcher;
+    }
+
+    pub(crate) fn authenticate_for_audience_with_requirements(
+        &self,
+        token: &str,
+        audience: &str,
+        claim_requirements: &ClaimRequirements,
+        presented: Option<&PresentedConfirmation>,
+    ) -> AuthResult<AuthUser> {
+        let (header, resolved) = self.resolve_key_for_token(token)?;
+        let validation = build_jwt_validation(
+            resolved.algorithm,
+            &self.issuer,
+            &[audience.to_string()],
+            self.leeway_seconds,
+        );
+        let decode_config = AccessTokenDecodeConfig {
+            decoding_key: &resolved.decoding_key,
+            validation: &validation,
+            leeway_seconds: self.leeway_seconds,
+            purpose_policy: self.purpose_policy,
+            legacy_scope_claims: self.legacy_scope_claims,
+            claim_requirements,
+            presented_confirmation: presented,
+            clock: self.clock.as_ref(),
+        };
+        let claims = decode_access_token_claims(token, &header, &decode_config)?;
+        access_token_claims_to_user(claims)
+    }
+
+    pub(crate) fn authenticate_connection_init_data_with_confirmation(
+        &self,
+        value: &JsonValue,
+        authorization_keys: &[&str],
+        presented: Option<&PresentedConfirmation>,
+    ) -> AuthResult<Data> {
+        let auth_user = self.authenticate_connection_init_value_with_confirmation(
+            value,
+            authorization_keys,
+            presented,
+        )?;
+        let mut data = Data::default();
+        data.insert(AuthRuntime::new(self.scope_matcher()));
+        data.insert(AuthPrincipal::User(Box::new(auth_user.clone())));
+        data.insert(auth_user);
+        Ok(data)
+    }
+
     /// Validates a raw access token and returns the authenticated user.
     ///
     /// Tokens carrying a `cnf` binding (or any validator with
@@ -409,11 +454,10 @@ impl AccessTokenValidator {
         self.authenticate_access_token_with_confirmation(token, presented)
     }
 
-    fn authenticate(
+    fn resolve_key_for_token(
         &self,
         token: &str,
-        presented: Option<&PresentedConfirmation>,
-    ) -> AuthResult<AuthUser> {
+    ) -> AuthResult<(jsonwebtoken::Header, crate::keys::ResolvedKey)> {
         let header = decode_header(token).map_err(|_| AuthError::InvalidAccessToken)?;
         if !self.algorithm_permitted(header.alg) {
             return Err(AuthError::InvalidAccessToken);
@@ -433,6 +477,15 @@ impl AccessTokenValidator {
         if resolved.algorithm != header.alg || !self.algorithm_permitted(resolved.algorithm) {
             return Err(AuthError::InvalidAccessToken);
         }
+        Ok((header, resolved))
+    }
+
+    fn authenticate(
+        &self,
+        token: &str,
+        presented: Option<&PresentedConfirmation>,
+    ) -> AuthResult<AuthUser> {
+        let (header, resolved) = self.resolve_key_for_token(token)?;
         let validation = self
             .validation_for_algorithm(resolved.algorithm)
             .ok_or(AuthError::InvalidAccessToken)?;

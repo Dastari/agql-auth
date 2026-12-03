@@ -70,8 +70,8 @@ async fn start(
 }
 
 /// Callback input from the browser that started `request`.
-fn callback(request: &OAuth2AuthorizationRequest) -> OidcCallbackInput {
-    OidcCallbackInput::code_and_state("auth-code", &request.state)
+fn callback(request: &OAuth2AuthorizationRequest) -> OAuthCallbackInput {
+    OAuthCallbackInput::code_and_state("auth-code", &request.state)
         .with_browser_binding(request.browser_binding.clone().unwrap())
 }
 
@@ -89,7 +89,10 @@ async fn complete_state(
     state: &str,
 ) -> crate::AuthResult<OAuth2CallbackOutcome> {
     provider
-        .handle_callback(store, OidcCallbackInput::code_and_state("auth-code", state))
+        .handle_callback(
+            store,
+            OAuthCallbackInput::code_and_state("auth-code", state),
+        )
         .await
 }
 
@@ -246,7 +249,7 @@ async fn replayed_unknown_and_missing_state_are_refused_without_token_requests()
     let missing = provider
         .handle_callback(
             &store,
-            OidcCallbackInput {
+            OAuthCallbackInput {
                 code: Some("auth-code".to_string()),
                 state: None,
                 iss: None,
@@ -294,7 +297,7 @@ async fn provider_error_and_missing_code_do_not_consume_state() {
     let denied = provider
         .handle_callback(
             &store,
-            OidcCallbackInput {
+            OAuthCallbackInput {
                 code: None,
                 state: Some(request.state.clone()),
                 iss: None,
@@ -313,7 +316,7 @@ async fn provider_error_and_missing_code_do_not_consume_state() {
         let missing = provider
             .handle_callback(
                 &store,
-                OidcCallbackInput {
+                OAuthCallbackInput {
                     code,
                     state: Some(request.state.clone()),
                     iss: None,
@@ -824,4 +827,65 @@ async fn oauth2_profile_fields_reject_whitespace_only_and_control_chars_and_acce
     let profile = profile.unwrap();
     assert_eq!(profile.subject, "escaped-sub");
     assert_eq!(profile.name.as_deref(), Some("Escaped Name"));
+}
+
+#[tokio::test]
+async fn oauth2_login_without_link_external_identity_returns_none_and_does_not_persist() {
+    struct UnlinkedOAuth2Provisioner;
+    #[async_trait::async_trait]
+    impl OAuth2UserProvisioner for UnlinkedOAuth2Provisioner {
+        async fn resolve_oauth2_user(
+            &self,
+            _profile: &OAuth2UserProfile,
+            _existing_identity: Option<&ExternalIdentity>,
+        ) -> crate::AuthResult<ProvisionedExternalUser> {
+            let mut user = ProvisionedExternalUser::new("local-user", vec![], vec![]);
+            user.link_external_identity = false;
+            Ok(user)
+        }
+    }
+
+    let client = github_client();
+    let provider = provider_with(github_config(), &client);
+    let state_store = MemoryOAuthStateStore::default();
+    let identity_store = super::oidc::MemoryExternalIdentityStore::default();
+    let user_store = super::MemoryUserStore::default();
+    let auth = AuthService::new(
+        AuthConfig::new(super::TEST_HS256_SECRET),
+        Arc::new(user_store.clone()),
+        Arc::new(super::MemoryRefreshTokenStore::default()),
+    )
+    .unwrap();
+    user_store.insert(super::stored_user(
+        &auth,
+        "local-user",
+        "local@example.test",
+        "password-123",
+    ));
+
+    let request = provider
+        .create_authorization_request(&state_store)
+        .await
+        .unwrap();
+    let result = provider
+        .login_with_callback(
+            &auth,
+            &state_store,
+            &identity_store,
+            &UnlinkedOAuth2Provisioner,
+            callback(&request),
+            super::metadata(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.auth.user.user_id, "local-user");
+    assert!(
+        result.external_identity.is_none(),
+        "unlinked OAuth2 login must return None instead of a fabricated ExternalIdentity"
+    );
+    assert!(
+        identity_store.identities.lock().unwrap().is_empty(),
+        "unlinked OAuth2 login must not persist an external identity"
+    );
 }

@@ -1046,7 +1046,6 @@ async fn access_token_expires_at_matches_whole_second_jwt_claim() {
             vec!["read".into()],
             SessionContext::default(),
         ))
-        .await
         .unwrap();
     assert_eq!(grant.access_token_expires_at.nanosecond(), 0);
     assert_eq!(
@@ -1076,7 +1075,6 @@ async fn issue_access_token_only_validates_and_reconciles_session_assurance() {
             vec![],
             bad_session,
         ))
-        .await
         .unwrap_err();
     assert!(matches!(err, AuthError::InvalidConfiguration(_)));
 
@@ -1097,7 +1095,7 @@ async fn issue_access_token_only_validates_and_reconciles_session_assurance() {
     request.amr = Some(vec!["spoofed".to_string()]);
     request.acr = Some("spoofed-acr".to_string());
 
-    let grant = auth.issue_access_token_only(request).await.unwrap();
+    let grant = auth.issue_access_token_only(request).unwrap();
     assert!(grant.user.session.mfa.satisfied);
     assert_eq!(
         grant.user.token_claims.auth_time,
@@ -1123,7 +1121,7 @@ async fn issue_access_token_only_validates_and_reconciles_session_assurance() {
     let mut request = AccessTokenOnlyRequest::new("user-1", vec![], vec![], session);
     request.acr = Some("should-be-cleared".to_string());
 
-    let grant = auth.issue_access_token_only(request).await.unwrap();
+    let grant = auth.issue_access_token_only(request).unwrap();
     assert!(!grant.user.session.mfa.satisfied);
     assert_eq!(grant.user.token_claims.acr, None);
 }

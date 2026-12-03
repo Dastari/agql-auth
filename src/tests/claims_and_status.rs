@@ -411,7 +411,6 @@ async fn issue_access_token_only_includes_jti_and_no_refresh() {
             .with_tenant_id("tenant-9")
             .with_ttl(Duration::minutes(10)),
         )
-        .await
         .unwrap();
 
     assert!(refresh_store.tokens_by_id.lock().unwrap().is_empty());

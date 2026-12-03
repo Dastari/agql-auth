@@ -29,7 +29,7 @@ fn service(
     let refresh = MemoryRefreshTokenStore::default();
     // The 0.26 setter: it must now cover issuance and validation as well.
     let auth = test_auth_service(users.clone(), refresh.clone())
-        .with_refresh_rotation_clock(Arc::new(clock.clone()));
+        .with_session_clock(Arc::new(clock.clone()));
     users.insert(stored_user(
         &auth,
         "user-1",

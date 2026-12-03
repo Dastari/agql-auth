@@ -55,18 +55,24 @@ pub use crate::keys::{
     AccessTokenKeyResolver, ForcedRefreshGuard, KeyRefreshPolicy, RotatingJwksKeySet,
     StaleKeyPolicy, StaticJwksKeySet, StaticRs256Key,
 };
+#[allow(deprecated)]
+pub use crate::models::OidcCallbackInput;
 pub use crate::models::{
     ApiTokenIssueRequest, ApiTokenPrincipal, ApiTokenPrincipalKind, ApiTokenRevocationReason,
     AuthPayload, AuthPrincipal, AuthPrincipalRef, AuthRateLimitBucket, AuthRateLimitFlow,
     AuthRateLimitKey, AuthRateLimitSnapshot, AuthRateLimitState, AuthUser, ExternalIdentity,
     IssuedApiToken, IssuedLoginChallenge, IssuedPurposeToken, LoginChallengeExpectation,
-    LoginChallengeOptions, MicrosoftEntraClaims, OAuthLoginState, OidcAuthorizationRequest,
-    OidcCallbackInput, OidcLoginResult, OidcTokenResponse, PasswordResetToken,
+    LoginChallengeOptions, MicrosoftEntraClaims, OAuthCallbackInput, OAuthLoginState,
+    OidcAuthorizationRequest, OidcLoginResult, OidcTokenResponse, PasswordResetToken,
     PurposeTokenIssueRequest, PurposeTokenValidation, RefreshTokenRevocationReason, StoredApiToken,
     StoredLoginChallenge, StoredRefreshToken, StoredUser, TotpOptions, TotpProvisioning,
     TotpSecret, ValidatedOidcClaims, VerifiedLoginChallenge, VerifiedPasswordResetToken,
     VerifiedPurposeToken,
 };
+pub use crate::oauth_flow::OAuthHttpClient;
+/// Deprecated alias for [`OAuthHttpClient`].
+#[deprecated(note = "use `OAuthHttpClient` instead")]
+pub use crate::oauth_flow::OAuthHttpClient as OidcHttpClient;
 pub use crate::oauth2::{
     OAuth2AuthorizationRequest, OAuth2CallbackOutcome, OAuth2EmailVerification, OAuth2LoginResult,
     OAuth2ProfileMapping, OAuth2Provider, OAuth2ProviderConfig, OAuth2TokenResponse,
@@ -76,9 +82,8 @@ pub use crate::oauth2::{
 pub use crate::oidc::{
     ClaimsMapper, ExternalUserProvisioner, MAX_OAUTH_STATE_TTL_SECONDS, MappedClaims,
     MicrosoftClaimsMapper, NoopClaimsMapper, OidcCallbackOutcome, OidcDiscoveryDocument,
-    OidcHttpClient, OidcProvider, PkcePair, ProvisionedExternalUser, generate_oauth_state,
-    generate_oidc_nonce, generate_pkce_pair, hash_oauth_state, pkce_s256_challenge,
-    stable_external_subject,
+    OidcProvider, PkcePair, ProvisionedExternalUser, generate_oauth_state, generate_oidc_nonce,
+    generate_pkce_pair, hash_oauth_state, pkce_s256_challenge, stable_external_subject,
 };
 pub use crate::oidc_authorization::{
     MAX_OIDC_AUTHORIZATION_TOTAL_VALUE_LENGTH, MAX_OIDC_AUTHORIZATION_VALUE_LENGTH,
@@ -103,8 +108,8 @@ pub use crate::role_scope::{
 pub use crate::scope_match::{
     AuthRuntime, ExactScopeMatch, HierarchicalScopeMatch, HierarchicalScopeOptions,
     HierarchicalScopeValidationError, HierarchicalScopeValidationWarning, ScopeMatch, ScopeMatcher,
+    has_all_scopes, has_any_scope, has_scope,
 };
-pub use crate::scopes::{has_all_scopes, has_any_scope, has_scope};
 pub use crate::service::{AuthService, FixedAudienceDelegation};
 pub use crate::session::{ActiveScope, AuthMethod, MfaFactor, MfaState, SessionContext};
 pub use crate::stores::{

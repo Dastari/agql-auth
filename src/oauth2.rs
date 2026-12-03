@@ -16,20 +16,21 @@ use time::{Duration, OffsetDateTime};
 
 use crate::client_auth::{
     ClientJwtAudiences, ClientJwtSigner, TokenEndpointAuthMethod, ZeroizingPairs,
-    client_authentication, validate_client_authentication,
+    validate_client_authentication,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::config::{ClientMetadata, OAuthBrowserBinding, OAuthResponseMode, zeroize_secret};
-use crate::models::{AuthPayload, ExternalIdentity, OAuthLoginState, OidcCallbackInput};
-use crate::oidc::{
-    ACCEPT_JSON, OidcHttpClient, ProvisionedExternalUser, append_query,
-    ensure_no_reserved_authorization_parameters, generate_oauth_state, generate_pkce_pair,
-    hash_oauth_state, is_secure_endpoint_url, is_valid_redirect_uri, new_browser_binding,
-    parse_email_verified, validate_oauth_scopes, verify_browser_binding, zeroize_json,
-    zeroize_provider_tokens,
+use crate::models::{AuthPayload, ExternalIdentity, OAuthCallbackInput, OAuthLoginState};
+use crate::oauth_flow::{
+    ACCEPT_JSON, CallbackFlowKind, ExternalIdentitySpec, OAuthHttpClient, TokenExchangeParams,
+    append_query, complete_external_login, consume_and_validate_callback_state,
+    create_and_store_oauth_state, ensure_no_reserved_authorization_parameters,
+    exchange_authorization_code, is_secure_endpoint_url, is_valid_redirect_uri,
+    parse_email_verified, validate_oauth_scopes, zeroize_json, zeroize_provider_tokens,
 };
+use crate::oidc::ProvisionedExternalUser;
 use crate::service::AuthService;
-use crate::session::{AuthMethod, SessionContext};
+use crate::session::AuthMethod;
 use crate::stores::{ExternalIdentityStore, OAuthStateStore, RefreshTokenStore, UserStore};
 use crate::{AuthError, AuthResult};
 
@@ -455,7 +456,7 @@ pub struct OAuth2AuthorizationRequest {
     /// PKCE S256 challenge sent to the provider.
     pub code_challenge: String,
     /// Raw browser-binding secret to store in a cookie on the initiating
-    /// browser and pass back as [`OidcCallbackInput::browser_binding`]. `None`
+    /// browser and pass back as [`OAuthCallbackInput::browser_binding`]. `None`
     /// only with [`OAuthBrowserBinding::NotRequiredHostBindsState`].
     pub browser_binding: Option<String>,
     /// State expiry time.
@@ -594,8 +595,9 @@ pub struct OAuth2LoginResult {
     pub auth: AuthPayload,
     /// Resolved provider profile.
     pub profile: OAuth2UserProfile,
-    /// External identity that was linked or updated.
-    pub external_identity: ExternalIdentity,
+    /// External identity that was linked or updated, or `None` when the
+    /// provisioner opted out of linking and no existing identity was present.
+    pub external_identity: Option<ExternalIdentity>,
     /// Token endpoint response.
     pub token_response: OAuth2TokenResponse,
 }
@@ -621,7 +623,7 @@ impl fmt::Debug for OAuth2LoginResult {
 #[derive(Clone)]
 pub struct OAuth2Provider {
     config: OAuth2ProviderConfig,
-    http_client: Arc<dyn OidcHttpClient>,
+    http_client: Arc<dyn OAuthHttpClient>,
     clock: Arc<dyn Clock>,
 }
 
@@ -639,7 +641,7 @@ impl OAuth2Provider {
     /// The HTTP client must support request headers (bearer userinfo requests).
     pub fn new(
         config: OAuth2ProviderConfig,
-        http_client: Arc<dyn OidcHttpClient>,
+        http_client: Arc<dyn OAuthHttpClient>,
     ) -> AuthResult<Self> {
         Self::new_with_clock(config, http_client, Arc::new(SystemClock))
     }
@@ -647,7 +649,7 @@ impl OAuth2Provider {
     /// Creates a provider with an injected clock.
     pub fn new_with_clock(
         config: OAuth2ProviderConfig,
-        http_client: Arc<dyn OidcHttpClient>,
+        http_client: Arc<dyn OAuthHttpClient>,
         clock: Arc<dyn Clock>,
     ) -> AuthResult<Self> {
         config.validate()?;
@@ -681,30 +683,20 @@ impl OAuth2Provider {
     where
         S: OAuthStateStore,
     {
-        let state = generate_oauth_state();
-        let pkce = generate_pkce_pair();
-        let now = self.clock.now();
-        let expires_at = now.checked_add(self.config.state_ttl).ok_or_else(|| {
-            AuthError::InvalidConfiguration("OAuth 2.0 state expiry overflowed".to_string())
-        })?;
-        let (browser_binding, browser_binding_hash) =
-            new_browser_binding(self.config.browser_binding);
-        state_store
-            .insert_oauth_state(OAuthLoginState {
-                provider_name: self.config.provider_name.clone(),
-                state_hash: hash_oauth_state(&state),
-                nonce: String::new(),
-                code_verifier: pkce.code_verifier.clone(),
-                redirect_uri: self.config.redirect_uri.clone(),
-                scopes: self.config.scopes.clone(),
-                authorization_policy: None,
-                response_mode: OAuthResponseMode::Query,
-                browser_binding_hash,
-                created_at: now,
-                expires_at,
-                consumed_at: None,
-            })
-            .await?;
+        let created = create_and_store_oauth_state(
+            state_store,
+            &self.config.provider_name,
+            String::new(),
+            &self.config.redirect_uri,
+            self.config.scopes.clone(),
+            None,
+            OAuthResponseMode::Query,
+            self.config.browser_binding,
+            self.clock.now(),
+            self.config.state_ttl,
+            "OAuth 2.0 state expiry overflowed",
+        )
+        .await?;
 
         let mut params = vec![
             ("client_id".to_string(), self.config.client_id.clone()),
@@ -715,18 +707,21 @@ impl OAuth2Provider {
             params.push(("scope".to_string(), self.config.scopes.join(" ")));
         }
         params.extend([
-            ("state".to_string(), state.clone()),
-            ("code_challenge".to_string(), pkce.code_challenge.clone()),
+            ("state".to_string(), created.state.clone()),
+            (
+                "code_challenge".to_string(),
+                created.pkce.code_challenge.clone(),
+            ),
             ("code_challenge_method".to_string(), "S256".to_string()),
         ]);
 
         Ok(OAuth2AuthorizationRequest {
             authorization_url: append_query(&self.config.authorization_endpoint, &params),
             provider_name: self.config.provider_name.clone(),
-            state,
-            code_challenge: pkce.code_challenge.clone(),
-            browser_binding,
-            expires_at,
+            state: created.state,
+            code_challenge: created.pkce.code_challenge,
+            browser_binding: created.browser_binding,
+            expires_at: created.expires_at,
         })
     }
 
@@ -744,53 +739,23 @@ impl OAuth2Provider {
     pub async fn handle_callback<S>(
         &self,
         state_store: &S,
-        input: OidcCallbackInput,
+        input: OAuthCallbackInput,
     ) -> AuthResult<OAuth2CallbackOutcome>
     where
         S: OAuthStateStore,
     {
-        if input.error.is_some() {
-            return Err(AuthError::OAuthProviderError);
-        }
-        let code = input
-            .code
-            .as_deref()
-            .filter(|code| !code.is_empty())
-            .ok_or_else(|| {
-                AuthError::OAuthCallback("authorization callback is missing code".to_string())
-            })?;
-        let raw_state = input
-            .state
-            .as_deref()
-            .filter(|state| !state.is_empty())
-            .ok_or(AuthError::InvalidOAuthState)?;
-        let now = self.clock.now();
-        let state = state_store
-            .consume_oauth_state(
-                &self.config.provider_name,
-                &hash_oauth_state(raw_state),
-                now,
-            )
-            .await?
-            .ok_or(AuthError::InvalidOAuthState)?;
-        if state.is_consumed() {
-            return Err(AuthError::OAuthStateReplayed);
-        }
-        if state.is_expired(now) {
-            return Err(AuthError::OAuthStateExpired);
-        }
-        if !state.nonce.is_empty()
-            || state.authorization_policy.is_some()
-            || state.response_mode != OAuthResponseMode::Query
-        {
-            return Err(AuthError::InvalidOAuthState);
-        }
-        verify_browser_binding(
+        let consumed = consume_and_validate_callback_state(
+            state_store,
+            CallbackFlowKind::OAuth2,
+            &self.config.provider_name,
+            OAuthResponseMode::Query,
+            OAuthResponseMode::Query,
             self.config.browser_binding,
-            state.browser_binding_hash.as_deref(),
-            input.browser_binding.as_deref(),
-        )?;
-        match (input.iss.as_deref(), self.config.issuer.as_deref()) {
+            self.clock.now(),
+            input,
+        )
+        .await?;
+        match (consumed.iss.as_deref(), self.config.issuer.as_deref()) {
             (Some(iss), Some(issuer)) if iss == issuer => {}
             (None, _) if !self.config.require_authorization_response_iss => {}
             _ => {
@@ -800,10 +765,10 @@ impl OAuth2Provider {
             }
         }
 
-        let token_response = self.exchange_code(code, &state).await?;
+        let token_response = self.exchange_code(&consumed.code, &consumed.state).await?;
         let profile = self.fetch_profile(&token_response.access_token).await?;
         Ok(OAuth2CallbackOutcome {
-            state,
+            state: consumed.state,
             token_response,
             profile,
         })
@@ -825,7 +790,7 @@ impl OAuth2Provider {
         state_store: &S,
         external_identity_store: &E,
         provisioner: &P,
-        input: OidcCallbackInput,
+        input: OAuthCallbackInput,
         metadata: ClientMetadata,
     ) -> AuthResult<OAuth2LoginResult>
     where
@@ -846,66 +811,31 @@ impl OAuth2Provider {
         let provisioned_user = provisioner
             .resolve_oauth2_user(&profile, existing_identity.as_ref())
             .await?;
-        if let Some(existing) = existing_identity.as_ref()
-            && existing.user_id != provisioned_user.user_id
-        {
-            return Err(AuthError::ExternalLoginRejected(
-                "provisioner returned a different user for an existing external identity"
-                    .to_string(),
-            ));
-        }
-        auth_service
-            .require_enabled_external_user(&provisioned_user.user_id)
-            .await?;
 
-        let now = self.clock.now();
-        let claims_snapshot = profile.raw.clone();
-        let external_identity = if let Some(mut identity) = existing_identity {
-            identity.claims_snapshot = claims_snapshot.clone();
-            identity.updated_at = now;
-            external_identity_store
-                .update_external_identity_claims_snapshot(
-                    &identity.provider_name,
-                    &identity.external_subject,
-                    claims_snapshot,
-                    now,
-                )
-                .await?;
-            identity
-        } else {
-            let identity = ExternalIdentity {
-                provider_name: profile.provider_name.clone(),
-                external_subject: profile.subject.clone(),
-                user_id: provisioned_user.user_id.clone(),
-                issuer: self
-                    .config
-                    .issuer
-                    .clone()
-                    .unwrap_or_else(|| self.config.authorization_endpoint.clone()),
-                tenant_id: None,
-                provider_user_id: Some(profile.subject.clone()),
-                claims_snapshot,
-                created_at: now,
-                updated_at: now,
-            };
-            if provisioned_user.link_external_identity {
-                external_identity_store
-                    .link_external_identity(identity.clone())
-                    .await?;
-            }
-            identity
+        let identity_spec = ExternalIdentitySpec {
+            provider_name: profile.provider_name.clone(),
+            external_subject: profile.subject.clone(),
+            issuer: self
+                .config
+                .issuer
+                .clone()
+                .unwrap_or_else(|| self.config.authorization_endpoint.clone()),
+            tenant_id: None,
+            provider_user_id: Some(profile.subject.clone()),
+            claims_snapshot: profile.raw.clone(),
         };
-
-        let auth = auth_service
-            .issue_session_for_user_with_metadata(
-                provisioned_user.user_id,
-                provisioned_user.roles,
-                provisioned_user.scopes,
-                SessionContext::for_auth_method(AuthMethod::OAuth2),
-                crate::RefreshableTokenMetadata::default(),
-                metadata,
-            )
-            .await?;
+        let (auth, external_identity) = complete_external_login(
+            auth_service,
+            external_identity_store,
+            existing_identity,
+            provisioned_user,
+            identity_spec,
+            AuthMethod::OAuth2,
+            None,
+            metadata,
+            self.clock.now(),
+        )
+        .await?;
 
         Ok(OAuth2LoginResult {
             auth,
@@ -923,43 +853,30 @@ impl OAuth2Provider {
         code: &str,
         state: &OAuthLoginState,
     ) -> AuthResult<OAuth2TokenResponse> {
-        let authentication = client_authentication(
-            self.config.token_endpoint_auth_method,
-            &self.config.client_id,
-            self.config.client_secret.as_deref(),
-            self.config.client_jwt.as_ref(),
-            ClientJwtAudiences {
-                assertion: self
-                    .config
-                    .issuer
-                    .as_deref()
-                    .unwrap_or(&self.config.token_endpoint),
-                signed_secret: &self.config.token_endpoint,
+        let mut raw = exchange_authorization_code(
+            self.http_client.as_ref(),
+            TokenExchangeParams {
+                token_endpoint: &self.config.token_endpoint,
+                auth_method: self.config.token_endpoint_auth_method,
+                client_id: &self.config.client_id,
+                client_secret: self.config.client_secret.as_deref(),
+                client_jwt: self.config.client_jwt.as_ref(),
+                jwt_audiences: ClientJwtAudiences {
+                    assertion: self
+                        .config
+                        .issuer
+                        .as_deref()
+                        .unwrap_or(&self.config.token_endpoint),
+                    signed_secret: &self.config.token_endpoint,
+                },
+                code,
+                state,
+                now: self.clock.now(),
+                always_send_accept_header: true,
             },
-            self.clock.now(),
+            AuthError::OAuthTokenExchange,
         )
-        .map_err(|_| {
-            AuthError::OAuthTokenExchange("client authentication could not be prepared".to_string())
-        })?;
-        let mut form = ZeroizingPairs::new(vec![
-            ("grant_type".to_string(), "authorization_code".to_string()),
-            ("code".to_string(), code.to_string()),
-            ("redirect_uri".to_string(), state.redirect_uri.clone()),
-            ("code_verifier".to_string(), state.code_verifier.clone()),
-        ]);
-        form.extend_from(authentication.form);
-        let mut headers = authentication.headers;
-        headers.push((ACCEPT_JSON.0.to_string(), ACCEPT_JSON.1.to_string()));
-
-        let response = self
-            .http_client
-            .post_form_json_with_headers(&self.config.token_endpoint, &headers, &form)
-            .await;
-        drop(headers);
-        drop(form);
-        let mut raw = response.map_err(|_| {
-            AuthError::OAuthTokenExchange("provider token endpoint request failed".to_string())
-        })?;
+        .await?;
         let parsed = Self::parse_token_response(&raw);
         if parsed.is_err() {
             zeroize_json(&mut raw);

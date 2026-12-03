@@ -266,15 +266,15 @@ minted before 0.27 have no `jti`; they still pass `authenticate_purpose_token`
 use agql_auth::{AccessTokenOnlyRequest, AuthMethod, SessionContext};
 use time::Duration;
 
-let grant = auth
-    .issue_access_token_only(AccessTokenOnlyRequest {
-        user_id: user_id.to_string(),
-        roles: vec!["Device".to_string()],
-        scopes: vec!["devices.read".to_string()],
-        session: SessionContext::for_auth_method(AuthMethod::ServiceToken),
-        ttl: Some(Duration::minutes(30)),
-    })
-    .await?;
+let grant = auth.issue_access_token_only(
+    AccessTokenOnlyRequest::new(
+        user_id.to_string(),
+        vec!["Device".to_string()],
+        vec!["devices.read".to_string()],
+        SessionContext::for_auth_method(AuthMethod::ServiceToken),
+    )
+    .with_ttl(Duration::minutes(30)),
+)?;
 ```
 
 The token validates through `AuthService::authenticate_access_token` and
