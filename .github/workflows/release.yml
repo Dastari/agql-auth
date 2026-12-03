@@ -103,8 +103,9 @@ jobs:
           set +e
           cargo semver-checks --color never --baseline-rev "$baseline" \
             --default-features --release-type minor 2>&1 | tee semver-report.txt
-          status=${PIPESTATUS[0]}
-          tee_status=${PIPESTATUS[1]}
+          pipe_status=("${PIPESTATUS[@]}")
+          status=${pipe_status[0]}
+          tee_status=${pipe_status[1]}
           set -e
           if [[ "$tee_status" -ne 0 ]]; then
             exit "$tee_status"
