@@ -1295,7 +1295,7 @@ fn purpose_token_validates_type_purpose_and_audience_before_expiry() {
             "iat": now.unix_timestamp(),
             "exp": now.unix_timestamp() + 60,
         }),
-        &jsonwebtoken::EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
     )
     .unwrap();
     assert!(matches!(

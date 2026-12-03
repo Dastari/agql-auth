@@ -1,6 +1,54 @@
 # Migration Guide
 
-## Optional Cargo features (#69)
+## 0.27.0 to 0.28.0
+
+`0.28.0` is a breaking pre-1.0 minor release. It upgrades `jsonwebtoken` to 12
+(resolving all remaining RustSec advisories), introduces optional Cargo
+features, marks error/config/model types `#[non_exhaustive]` with builders,
+consolidates service/provider request APIs, unifies local JWT validation and
+OIDC/OAuth 2.0 internals, optimizes hot-path types (`AuthPrincipal::User`,
+`ResolvedKey`, `RotatingJwksKeySet`, GraphQL guards), hardens store/config/
+delegation contracts, and adds `graphql-orm` integration primitives.
+
+### Dependency upgrades: `jsonwebtoken` 12, `argon2` 0.6, and `digest` 0.11
+
+- **`jsonwebtoken` 11 -> 12 (`rust_crypto`):**
+  - `agql-auth` exposes `jsonwebtoken::Algorithm` and `jsonwebtoken::DecodingKey`
+    in its public API (`AccessTokenValidatorBuilder::allowed_algorithms`,
+    `ResolvedKey`, `OidcProviderConfig::allowed_id_token_algs`). Hosts and
+    composing crates (including `graphql-orm` and `graphql-orm-router`) that
+    pass or construct `jsonwebtoken` types alongside `agql-auth` must upgrade
+    their `jsonwebtoken` dependency to `12` (`features = ["rust_crypto"]`) so
+    types unify across the dependency graph.
+  - In `jsonwebtoken` 12, `EncodingKey::from_secret(&[u8])` and
+    `DecodingKey::from_secret(&[u8])` now return `Result<_, Error>` (rejecting
+    empty secrets with `ErrorKind::InvalidKeyFormat`) rather than returning the
+    key directly. Update custom `AccessTokenKeyResolver` implementations or
+    test helpers that construct HMAC keys directly:
+
+    ```rust
+    // Before (jsonwebtoken 11)
+    let key = Arc::new(DecodingKey::from_secret(secret.as_bytes()));
+
+    // After (jsonwebtoken 12)
+    let key = Arc::new(DecodingKey::from_secret(secret.as_bytes())?);
+    ```
+
+  - `jsonwebtoken` 12 (`rust_crypto`) upgrades `rsa` to 0.10, `p256`/`p384` to
+    0.14 (`crypto-bigint` 0.7), and `ed25519-dalek` to 3.0
+    (`curve25519-dalek` 5.1), resolving `RUSTSEC-2023-0071`,
+    `RUSTSEC-2026-0387`, and `RUSTSEC-2026-0620` with zero ignored advisories.
+    `EncodingKey` and `DecodingKey` also derive `ZeroizeOnDrop`.
+- **`argon2` 0.5 -> 0.6, `sha1`/`sha2` 0.10 -> 0.11, `hmac` 0.12 -> 0.13:**
+  - These crates are internal to `agql-auth` and do not change `agql-auth`'s
+    public Rust types or PHC password-hash wire format: existing Argon2id PHC
+    hashes produced under `0.27.x` (`argon2` 0.5) continue to verify cleanly
+    under `0.28.0` (`argon2` 0.6).
+  - `argon2` 0.6 generates salts directly via `getrandom` 0.4, removing
+    `rand_core` from password hashing, and `hmac` 0.13 / `sha2` 0.11 share the
+    same `digest` 0.11 dependency line as `jsonwebtoken` 12.
+
+### Optional Cargo features (#69)
 
 `agql-auth` now defines six additive, optional Cargo features — `graphql`,
 `password`, `totp`, `oidc`, `oauth2`, and `api-tokens` — all enabled in
@@ -12,16 +60,16 @@ they need:
 
 ```toml
 # Stateless JWT resource server without async-graphql, Argon2, TOTP, or OIDC/OAuth2:
-agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.27.1", default-features = false }
+agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.28.0", default-features = false }
 
 # GraphQL resource server (guards + strict context extractors + JWT validation):
-agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.27.1", default-features = false, features = ["graphql"] }
+agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.28.0", default-features = false, features = ["graphql"] }
 ```
 
 Enabling `graphql` continues to depend on `async-graphql` with
 `default-features = false` and zero named features.
 
-## Unreleased (post-0.27.0): public API ergonomics and SemVer hygiene (#68)
+### Public API ergonomics and SemVer hygiene (#68)
 
 This release marks error, channel, configuration, and model types
 `#[non_exhaustive]`, exposes curated public domain modules, trims `prelude` to
@@ -29,7 +77,7 @@ core symbols, consolidates telescoping service/provider methods into typed
 request/context structs, simplifies `logout`, and supports multiple fixed
 delegation audiences at startup.
 
-### Summary of breaking changes
+#### Summary of breaking changes
 
 | Old API | New API |
 |---|---|
@@ -42,9 +90,9 @@ delegation audiences at startup.
 | `OAuth2Provider::login_with_callback(auth, state, ext, prov, input, meta)` | `OAuth2Provider::login_with_callback(OAuth2LoginCallbackContext::new(auth, state, ext, prov).with_client_metadata(meta), input)` |
 | `AuthService::logout(refresh_token, revoke_family)` | `AuthService::logout(refresh_token)` (always revokes the session family) |
 
-### Before / after recipes
+#### Before / after recipes
 
-#### 1. `#[non_exhaustive]` config & model construction
+##### 1. `#[non_exhaustive]` config & model construction
 
 ```rust
 // Before
@@ -80,7 +128,7 @@ let meta = ClientMetadata::new().with_ip_address(ip);
 `with_client_jwt`, and `with_allowed_id_token_algs` directly before
 `into_oidc_provider_config()`.
 
-#### 2. Trimmed `prelude` and curated public domain modules
+##### 2. Trimmed `prelude` and curated public domain modules
 
 ```rust
 // Core types remain in prelude (now also including AuthResult, PasswordHashingConfig,
@@ -94,7 +142,7 @@ use agql_auth::oidc::{OidcLoginCallbackContext, OidcProvider};
 use agql_auth::stores::MemoryAuthRateLimitStore;
 ```
 
-#### 3. Session issuance (`SessionIssueRequest`)
+##### 3. Session issuance (`SessionIssueRequest`)
 
 ```rust
 // Before
@@ -119,7 +167,7 @@ let payload = auth
     .await?;
 ```
 
-#### 4. TOTP verification (`TotpVerificationRequest`)
+##### 4. TOTP verification (`TotpVerificationRequest`)
 
 ```rust
 // Before
@@ -146,7 +194,7 @@ auth.verify_totp(
 .await?;
 ```
 
-#### 5. OIDC / OAuth 2.0 callbacks & `logout`
+##### 5. OIDC / OAuth 2.0 callbacks & `logout`
 
 ```rust
 // Before
@@ -182,7 +230,7 @@ let result = oidc
 auth.logout(&refresh_token).await?;
 ```
 
-#### 6. Multi-audience fixed delegation (additive)
+##### 6. Multi-audience fixed delegation (additive)
 
 ```rust
 let (auth, delegations) = AuthService::new(config, users, refresh_tokens)?
@@ -191,13 +239,13 @@ let (auth, delegations) = AuthService::new(config, users, refresh_tokens)?
 let billing = &delegations["billing-service"];
 ```
 
-## Unreleased (post-0.27.0): architecture unification and OIDC/OAuth 2.0 deduplication
+### Architecture unification and OIDC/OAuth 2.0 deduplication (#67)
 
 This release unifies local JWT validation across `AuthService` and
 `AccessTokenValidator`, deduplicates OIDC and OAuth 2.0 flows into a shared
 internal engine, and fixes edge-case drift between them.
 
-### Breaking changes
+#### Breaking changes
 
 1. **Synchronous `AuthService` validation and sessionless issuance helpers.**
    `AuthService::inject_http_auth`, `AuthService::inject_http_auth_with_confirmation`,
@@ -264,16 +312,14 @@ internal engine, and fixes edge-case drift between them.
    directly to `ScopeMatch::has_any_scope` and `ScopeMatch::has_all_scopes`
    instead of bypassing overrides with a manual loop over `has_scope`.
 
-### Deprecations
+#### Deprecations
 
 - `AuthService::with_refresh_rotation_clock` is now `#[deprecated]`; use
   `AuthService::with_session_clock`.
 - `OidcHttpClient` is now a `#[deprecated]` alias for `OAuthHttpClient`.
 - `OidcCallbackInput` is now a `#[deprecated]` alias for `OAuthCallbackInput`.
 
-## Unreleased (post-0.27.0): hot-path performance & concurrency hardening
-
-### Breaking API changes
+### Hot-path performance & concurrency hardening (#64)
 
 1. **`AuthPrincipal::User` now boxes `AuthUser` (`AuthPrincipal::User(Box<AuthUser>)`).**
    - This reduces `AuthPrincipal`'s stack size from ~850 bytes to ~184 bytes and removes the `large_enum_variant` allowance.
@@ -296,9 +342,12 @@ internal engine, and fixes edge-case drift between them.
    - Callers passing a non-`'static` borrowed `&str` should pass `.to_owned()`.
    - Multi-value guards also provide zero-allocation `from_static(&'static [&'static str])` constructors.
 
-## Unreleased (post-0.27.0): config validation hardening and `ReauthorizationPolicy`
+### `PasswordResetTokenStore` atomic replacement (#60)
 
-Breaking changes in this update:
+- **`PasswordResetTokenStore::insert_password_reset_token` replaced by `replace_password_reset_token`.**
+  Implement `replace_password_reset_token(&self, token_id: Uuid, user_id: &str, expires_at: OffsetDateTime, issued_at: OffsetDateTime) -> AuthResult<u64>` to atomically invalidate any earlier live reset tokens for `user_id` and insert the new token in one transaction (returning the count of invalidated prior tokens).
+
+### Config validation hardening and `ReauthorizationPolicy` (#63)
 
 - **Strict deserialization (`#[serde(deny_unknown_fields)]`) on host configuration
   and policy structs:** `OidcProviderConfig`, `MicrosoftEntraConfig`,
@@ -338,9 +387,7 @@ Breaking changes in this update:
     `MAX_RATE_LIMIT_DURATION` (365 days) and checked for timestamp overflow at
     startup.
 
-## Unreleased: secret zeroization and `AuthConfig::jwt_secret` removal
-
-### Breaking API changes
+### Secret zeroization and `AuthConfig::jwt_secret` removal (#61)
 
 - **`AuthConfig::jwt_secret` removed.** `AuthConfig::jwt_signing` is now the single
   authoritative signing configuration (removing the legacy mirror field that was
@@ -359,9 +406,9 @@ Breaking changes in this update:
   Borrow the field, `.clone()` it, mutate a cloned value, or use
   `std::mem::take(&mut value.field)`.
 
-## Unreleased (post-0.27.0): delegation, principal reference, and purpose-grant hardening
+### Delegation, principal reference, and purpose-grant hardening (#53, #66)
 
-### Breaking API changes
+#### Breaking API changes
 
 - **`PurposeBoundGrantReference` and `PurposeGrantBoundary`:**
   - `PurposeBoundGrantReference` gains a required `principal_kind: PrincipalReferenceKind` field so an API token with the same `subject` string cannot satisfy a user's grant (or vice versa). Update struct literals and persisted grant records to populate `principal_kind`.
@@ -371,7 +418,7 @@ Breaking changes in this update:
   - `PrincipalReference` gains `organization_id: Option<String>` (`#[serde(default)]`). Update any manual struct literals (prefer `AuthPrincipal::reference()`). `PrincipalReference::matches` and `revalidate_sensitive_principal` now require matching `organization_id`.
   - `DelegationGrantCeiling` gains `mfa_satisfied: bool`, `amr: Option<Vec<String>>`, `acr: Option<String>`, `assurance_context: Option<String>`, and `actor_amr: Vec<String>` (all `#[serde(default)]`). Update any manual struct literals. Older persisted `DelegationGrantCeiling` records that omit these fields deserialize fail-closed and inherit no MFA or `SessionAssurance`.
 
-### Behaviour changes
+#### Behaviour changes
 
 - **Impersonation (`actor`) tokens:** `AuthUser::require_session_management_eligible` (and therefore `AuthService::authenticate_session_management_bearer` and `AccessTokenValidator::authenticate_session_management_bearer`) now rejects any credential with `token_claims.actor.is_some()`, even when `grant_kind` is `None` or `Some(UserSession)`. Delegation preparation (`prepare_session_bound_access_token_only`), `PrincipalReference::matches` for delegation parents, `ResolvedPrincipal::new`, and `VerifiedActiveUserSession::from_authoritative_record` also reject actor-bearing parent sessions.
 - **`ResolvedPrincipal::new` and `VerifiedActiveUserSession::from_authoritative_record`:**

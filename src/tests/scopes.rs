@@ -252,7 +252,7 @@ fn legacy_access_tokens_without_scopes_decode_to_empty_scopes() {
             exp: expires_at.unix_timestamp(),
             iat: issued_at.unix_timestamp(),
         },
-        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
     )
     .unwrap();
 
@@ -329,7 +329,7 @@ fn signed_access_token(extra: JsonValue) -> String {
     encode(
         &Header::new(Algorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
     )
     .unwrap()
 }

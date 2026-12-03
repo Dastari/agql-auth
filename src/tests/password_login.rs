@@ -1,7 +1,7 @@
 //! One password-login contract reused by memory and SQL consumer stores.
 use std::sync::{Arc, atomic::Ordering};
 
-use argon2::password_hash::PasswordHash;
+use argon2::PasswordHash;
 #[cfg(feature = "graphql")]
 use async_graphql::ErrorExtensions;
 use async_trait::async_trait;

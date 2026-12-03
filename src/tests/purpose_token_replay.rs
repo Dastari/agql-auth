@@ -140,7 +140,7 @@ async fn purpose_token_consumption_fails_closed() {
     let legacy = jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
         &claims,
-        &jsonwebtoken::EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
     )
     .unwrap();
     assert_eq!(

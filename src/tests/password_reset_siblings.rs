@@ -16,7 +16,7 @@ fn signed_reset_token(user_id: &str, token_id: Uuid, typ: Option<&str>) -> Strin
     jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
         &claims,
-        &jsonwebtoken::EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
     )
     .unwrap()
 }

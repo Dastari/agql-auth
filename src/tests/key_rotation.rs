@@ -233,7 +233,7 @@ fn key_resolver_returning_hmac_keys_requires_accept_hs256() {
     let hs256 = Arc::new(StaticHs256Key::from_secret(TEST_HS256_SECRET, None).unwrap());
     let token = sign(
         header(Algorithm::HS256, None),
-        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
     );
     match validator_builder().key_resolver(hs256.clone()).build() {
         Err(AuthError::InvalidConfiguration(_)) => {}
@@ -247,7 +247,7 @@ fn key_resolver_returning_hmac_keys_requires_accept_hs256() {
     }
 
     let hs384 = Arc::new(FixedResolver(ResolvedKey {
-        decoding_key: Arc::new(DecodingKey::from_secret(TEST_HS256_SECRET.as_bytes())),
+        decoding_key: Arc::new(DecodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap()),
         algorithm: Algorithm::HS384,
         kid: None,
     }));
@@ -281,7 +281,9 @@ fn key_resolver_switching_to_hmac_at_request_time_is_refused() {
         fn resolve(&self, kid: Option<&str>) -> AuthResult<ResolvedKey> {
             Ok(match kid {
                 Some("hmac") => ResolvedKey {
-                    decoding_key: Arc::new(DecodingKey::from_secret(TEST_HS256_SECRET.as_bytes())),
+                    decoding_key: Arc::new(
+                        DecodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
+                    ),
                     algorithm: Algorithm::HS256,
                     kid: Some("hmac".into()),
                 },
@@ -302,7 +304,7 @@ fn key_resolver_switching_to_hmac_at_request_time_is_refused() {
         .unwrap();
     let token = sign(
         header(Algorithm::HS256, Some("hmac")),
-        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
     );
     assert!(validator.authenticate_access_token(&token).is_err());
 }
@@ -575,7 +577,7 @@ fn static_hs256_and_rs256_keys_enforce_kid_pin_and_reject_blank_kids() {
         .unwrap();
     let no_kid_token = sign(
         header(Algorithm::HS256, None),
-        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
     );
     assert!(matches!(
         validator.authenticate_access_token(&no_kid_token),
@@ -583,7 +585,7 @@ fn static_hs256_and_rs256_keys_enforce_kid_pin_and_reject_blank_kids() {
     ));
     let with_kid_token = sign(
         header(Algorithm::HS256, Some("hs-1")),
-        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
     );
     assert_eq!(
         validator
