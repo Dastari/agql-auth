@@ -136,10 +136,10 @@ where
     where
         S: LoginChallengeStore,
     {
+        let policy = &self.config.rate_limits.credential;
         let client_keys =
             self.rate_limit_keys(AuthRateLimitFlow::LoginCodeVerification, None, &metadata);
-        self.reject_if_rate_limited(&self.config.rate_limits.credential, &client_keys)
-            .await?;
+        let client_permit = self.reject_if_rate_limited(policy, &client_keys).await?;
 
         let challenge = store
             .find_login_challenge(challenge_id)
@@ -150,14 +150,11 @@ where
         if expected.is_some_and(|expected| !expected.matches(&challenge)) {
             return Err(AuthError::InvalidLoginChallenge);
         }
-        let rate_limit_keys = self.rate_limit_keys(
+        let principal_keys = self.principal_rate_limit_keys(
             AuthRateLimitFlow::LoginCodeVerification,
-            Some(&challenge.principal),
-            &metadata,
+            &challenge.principal,
         );
-        let policy = &self.config.rate_limits.credential;
-        self.reject_if_rate_limited(policy, &rate_limit_keys)
-            .await?;
+        let mut permit = self.reject_if_rate_limited(policy, &principal_keys).await?;
 
         let now = self.login_challenge_clock.now();
         if challenge.is_consumed() {
@@ -188,8 +185,9 @@ where
             return Err(AuthError::LoginChallengeExpired);
         }
         // Count the guess against principal and client before any code work.
+        permit.extend(client_permit);
         let reservation = self
-            .reserve_credential_attempt(policy, &rate_limit_keys)
+            .reserve_credential_attempt_with_permit(policy, permit)
             .await?;
         let verified = self
             .verify_password_async_before(

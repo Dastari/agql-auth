@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -5,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use jsonwebtoken::jwk::{Jwk, JwkSet, KeyOperations, PublicKeyUse};
+use jsonwebtoken::jwk::{JwkSet, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,7 @@ const QUERY_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 pub(crate) const MICROSOFT_CONSUMER_TENANT_ID: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+const FORCED_JWKS_REFRESH_FAILURE_BACKOFF: time::Duration = time::Duration::seconds(5);
 
 #[async_trait]
 /// Minimal HTTP abstraction used by [`OidcProvider`] and [`crate::OAuth2Provider`].
@@ -467,10 +469,14 @@ impl ClaimsMapper for MicrosoftClaimsMapper {
     }
 }
 
-fn push_mapped(values: Option<&Vec<String>>, output: &mut Vec<String>, seen: &mut HashSet<String>) {
+fn push_mapped<'a>(
+    values: Option<&'a Vec<String>>,
+    output: &mut Vec<String>,
+    seen: &mut HashSet<&'a str>,
+) {
     if let Some(values) = values {
         for value in values {
-            if seen.insert(value.clone()) {
+            if seen.insert(value.as_str()) {
                 output.push(value.clone());
             }
         }
@@ -481,10 +487,11 @@ fn push_mapped(values: Option<&Vec<String>>, output: &mut Vec<String>, seen: &mu
 #[derive(Clone)]
 pub struct OidcProvider {
     config: OidcProviderConfig,
+    allowed_id_token_algs: Vec<Algorithm>,
     http_client: Arc<dyn OidcHttpClient>,
     discovery_cache: Arc<Mutex<Option<CachedDiscovery>>>,
-    jwks_cache: Arc<Mutex<Option<CachedJwks>>>,
-    last_forced_jwks_refresh: Arc<Mutex<Option<OffsetDateTime>>>,
+    jwks_cache: Arc<Mutex<Option<Arc<CachedJwks>>>>,
+    forced_jwks_refresh: Arc<Mutex<ForcedJwksRefreshState>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -505,6 +512,7 @@ impl OidcProvider {
         clock: Arc<dyn Clock>,
     ) -> AuthResult<Self> {
         config.validate_at(clock.now())?;
+        let allowed_id_token_algs = config.id_token_algorithms()?;
         if config.token_endpoint_auth_method == TokenEndpointAuthMethod::ClientSecretBasic
             && !http_client.supports_request_headers()
         {
@@ -515,10 +523,11 @@ impl OidcProvider {
         }
         Ok(Self {
             config,
+            allowed_id_token_algs,
             http_client,
             discovery_cache: Arc::new(Mutex::new(None)),
             jwks_cache: Arc::new(Mutex::new(None)),
-            last_forced_jwks_refresh: Arc::new(Mutex::new(None)),
+            forced_jwks_refresh: Arc::new(Mutex::new(ForcedJwksRefreshState::default())),
             clock,
         })
     }
@@ -530,6 +539,10 @@ impl OidcProvider {
 
     /// Fetches and caches the OIDC discovery document.
     pub async fn discover(&self) -> AuthResult<OidcDiscoveryDocument> {
+        Ok((*self.discover_cached().await?).clone())
+    }
+
+    async fn discover_cached(&self) -> AuthResult<Arc<OidcDiscoveryDocument>> {
         let now = self.clock.now();
         if let Some(cache) = self
             .discovery_cache
@@ -559,13 +572,14 @@ impl OidcProvider {
             .ok_or_else(|| {
                 AuthError::OidcDiscovery("discovery cache expiry overflowed".to_string())
             })?;
+        let document = Arc::new(document);
 
         *self
             .discovery_cache
             .lock()
             .map_err(|_| AuthError::OidcDiscovery("discovery cache lock poisoned".to_string()))? =
             Some(CachedDiscovery {
-                document: document.clone(),
+                document: Arc::clone(&document),
                 expires_at,
             });
 
@@ -664,7 +678,7 @@ impl OidcProvider {
     where
         S: OAuthStateStore,
     {
-        let discovery = self.discover().await?;
+        let discovery = self.discover_cached().await?;
         ensure_no_reserved_authorization_parameters(&discovery.authorization_endpoint)?;
         let state = generate_oauth_state();
         let nonce = generate_oidc_nonce();
@@ -839,7 +853,7 @@ impl OidcProvider {
             })?;
         }
 
-        let discovery = self.discover().await?;
+        let discovery = self.discover_cached().await?;
         let advertised = discovery
             .raw
             .get("authorization_response_iss_parameter_supported")
@@ -859,9 +873,11 @@ impl OidcProvider {
             _ => {}
         }
 
-        let token_response = self.exchange_code(code, &state).await?;
+        let token_response = self
+            .exchange_code_with_discovery(code, &state, &discovery)
+            .await?;
         let claims = self
-            .validate_id_token(&token_response.id_token, &state.nonce)
+            .validate_id_token_with_discovery(&token_response.id_token, &state.nonce, &discovery)
             .await?;
         if input.iss.as_deref().is_some_and(|iss| iss != claims.issuer) {
             return Err(AuthError::OidcCallback(
@@ -1051,13 +1067,24 @@ impl OidcProvider {
     /// Client authentication follows
     /// [`OidcProviderConfig::token_endpoint_auth_method`]. A configured
     /// [`crate::ClientJwtSigner`] mints a fresh JWT for this request only.
-    /// Only the callback path calls this, after it consumed the state.
+    #[cfg(test)]
     pub(crate) async fn exchange_code(
         &self,
         code: &str,
         state: &OAuthLoginState,
     ) -> AuthResult<OidcTokenResponse> {
         let discovery = self.discover().await?;
+        self.exchange_code_with_discovery(code, state, &discovery)
+            .await
+    }
+
+    /// Only the callback path calls this, after it consumed the state.
+    async fn exchange_code_with_discovery(
+        &self,
+        code: &str,
+        state: &OAuthLoginState,
+        discovery: &OidcDiscoveryDocument,
+    ) -> AuthResult<OidcTokenResponse> {
         let assertion_audience = match self.config.provider_kind {
             OidcProviderKind::MicrosoftEntra => discovery.token_endpoint.as_str(),
             OidcProviderKind::Generic => discovery.issuer.as_str(),
@@ -1142,38 +1169,60 @@ impl OidcProvider {
         id_token: &str,
         expected_nonce: &str,
     ) -> AuthResult<ValidatedOidcClaims> {
-        let discovery = self.discover().await?;
+        let discovery = self.discover_cached().await?;
+        self.validate_id_token_with_discovery(id_token, expected_nonce, &discovery)
+            .await
+    }
+
+    async fn validate_id_token_with_discovery(
+        &self,
+        id_token: &str,
+        expected_nonce: &str,
+        discovery: &OidcDiscoveryDocument,
+    ) -> AuthResult<ValidatedOidcClaims> {
         let header = decode_header(id_token).map_err(|_| {
             AuthError::OidcTokenValidation("ID token header is invalid".to_string())
         })?;
-        let kid = header.kid.clone().ok_or_else(|| {
+        let kid = header.kid.as_deref().ok_or_else(|| {
             AuthError::OidcTokenValidation("ID token header is missing kid".to_string())
         })?;
-        let allowed_algorithms = self.config.id_token_algorithms()?;
 
-        if !allowed_algorithms.contains(&header.alg) {
+        if !self.allowed_id_token_algs.contains(&header.alg) {
             return Err(AuthError::OidcTokenValidation(format!(
                 "ID token alg {:?} is not allowed",
                 header.alg
             )));
         }
 
-        let (jwk, key_issuer) = match self.jwk_for_kid(&kid, false).await? {
-            Some(key) => key,
-            None if self.allow_forced_jwks_refresh()? => self
-                .jwk_for_kid(&kid, true)
-                .await?
-                .ok_or_else(|| AuthError::OidcTokenValidation("unknown key ID".to_string()))?,
-            None => return Err(AuthError::OidcTokenValidation("unknown key ID".to_string())),
+        let jwks = self.jwks_with_uri(&discovery.jwks_uri, false).await?;
+        let jwks = if jwks.keys.contains_key(kid) {
+            jwks
+        } else if let Some(refresh_guard) = self.try_begin_forced_jwks_refresh()? {
+            match self.jwks_with_uri(&discovery.jwks_uri, true).await {
+                Ok(refreshed) => {
+                    refresh_guard.record_success(self.clock.now());
+                    refreshed
+                }
+                Err(error) => {
+                    refresh_guard.record_failure(self.clock.now());
+                    return Err(error);
+                }
+            }
+        } else {
+            return Err(AuthError::OidcTokenValidation("unknown key ID".to_string()));
         };
 
-        validate_jwk_for_header(&jwk, header.alg)?;
+        let entry = jwks
+            .keys
+            .get(kid)
+            .ok_or_else(|| AuthError::OidcTokenValidation("unknown key ID".to_string()))?;
 
-        let decoding_key = DecodingKey::from_jwk(&jwk).map_err(|_| {
+        validate_cached_jwk_for_header(entry, header.alg)?;
+
+        let decoding_key = entry.decoding_key.as_deref().ok_or_else(|| {
             AuthError::OidcTokenValidation("ID token verification key is invalid".to_string())
         })?;
         let mut validation = Validation::new(header.alg);
-        validation.algorithms = allowed_algorithms;
         validation.set_audience(std::slice::from_ref(&self.config.client_id));
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub", "iat"]);
         // `exp` and `nbf` are checked in `validate_claims` against the
@@ -1181,7 +1230,7 @@ impl OidcProvider {
         validation.validate_exp = false;
         validation.validate_nbf = false;
 
-        let token_data = decode::<RawOidcIdTokenClaims>(id_token, &decoding_key, &validation)
+        let token_data = decode::<RawOidcIdTokenClaims>(id_token, decoding_key, &validation)
             .map_err(|_| {
                 AuthError::OidcTokenValidation(
                     "ID token signature, time, or claim types are invalid".to_string(),
@@ -1191,25 +1240,16 @@ impl OidcProvider {
         self.validate_claims(
             token_data.claims,
             expected_nonce,
-            &discovery,
-            key_issuer.as_deref(),
+            discovery,
+            entry.issuer.as_deref(),
         )
     }
 
-    async fn jwk_for_kid(
+    async fn jwks_with_uri(
         &self,
-        kid: &str,
+        jwks_uri: &str,
         force_refresh: bool,
-    ) -> AuthResult<Option<(Jwk, Option<String>)>> {
-        let jwks = self.jwks(force_refresh).await?;
-        Ok(jwks
-            .jwks
-            .find(kid)
-            .cloned()
-            .map(|jwk| (jwk, jwks.key_issuers.get(kid).cloned())))
-    }
-
-    async fn jwks(&self, force_refresh: bool) -> AuthResult<CachedJwks> {
+    ) -> AuthResult<Arc<CachedJwks>> {
         let now = self.clock.now();
         if !force_refresh
             && let Some(cache) = self
@@ -1218,67 +1258,94 @@ impl OidcProvider {
                 .map_err(|_| AuthError::OidcDiscovery("JWKS cache lock poisoned".to_string()))?
                 .as_ref()
                 .cloned()
+            && cache.jwks_uri == jwks_uri
             && cache.expires_at > now
         {
             return Ok(cache);
         }
 
-        let discovery = self.discover().await?;
-        let raw = self
-            .http_client
-            .get_json(&discovery.jwks_uri)
-            .await
-            .map_err(|_| AuthError::OidcDiscovery("provider JWKS request failed".to_string()))?;
-        let key_issuers = jwks_key_issuers(&raw);
+        let raw =
+            self.http_client.get_json(jwks_uri).await.map_err(|_| {
+                AuthError::OidcDiscovery("provider JWKS request failed".to_string())
+            })?;
+        let mut key_issuers = jwks_key_issuers(&raw);
         let jwks: JwkSet = serde_json::from_value(raw).map_err(|_| {
             AuthError::OidcDiscovery("provider JWKS response was invalid".to_string())
         })?;
+        let mut keys = HashMap::with_capacity(jwks.keys.len());
+        for jwk in jwks.keys {
+            let Some(kid) = jwk.common.key_id.clone() else {
+                continue;
+            };
+            if let Entry::Vacant(slot) = keys.entry(kid) {
+                let issuer = key_issuers.remove(slot.key());
+                let decoding_key = DecodingKey::from_jwk(&jwk).ok().map(Arc::new);
+                slot.insert(CachedJwkEntry {
+                    public_key_use: jwk.common.public_key_use,
+                    key_operations: jwk.common.key_operations,
+                    key_algorithm: jwk.common.key_algorithm.map(|alg| alg.to_string()),
+                    decoding_key,
+                    issuer,
+                });
+            }
+        }
         let expires_at = now
             .checked_add(self.config.jwks_cache_ttl)
             .ok_or_else(|| AuthError::OidcDiscovery("JWKS cache expiry overflowed".to_string()))?;
-        let cache = CachedJwks {
-            jwks,
-            key_issuers,
+        let cache = Arc::new(CachedJwks {
+            jwks_uri: jwks_uri.to_string(),
+            keys,
             expires_at,
-        };
+        });
 
         *self
             .jwks_cache
             .lock()
             .map_err(|_| AuthError::OidcDiscovery("JWKS cache lock poisoned".to_string()))? =
-            Some(cache.clone());
+            Some(Arc::clone(&cache));
 
         Ok(cache)
     }
 
-    fn allow_forced_jwks_refresh(&self) -> AuthResult<bool> {
-        if self.config.jwks_forced_refresh_cooldown == time::Duration::ZERO {
-            return Ok(true);
-        }
-
+    fn try_begin_forced_jwks_refresh(&self) -> AuthResult<Option<ForcedJwksRefreshGuard<'_>>> {
         let now = self.clock.now();
-        let mut last_refresh = self.last_forced_jwks_refresh.lock().map_err(|_| {
+        let mut state = self.forced_jwks_refresh.lock().map_err(|_| {
             AuthError::OidcDiscovery("forced JWKS refresh lock poisoned".to_string())
         })?;
-
-        let allowed = match *last_refresh {
-            Some(last) => {
-                let next = last
+        if state.in_flight {
+            return Ok(None);
+        }
+        if self.config.jwks_forced_refresh_cooldown > time::Duration::ZERO {
+            if let Some(last_succeeded) = state.last_succeeded {
+                let next = last_succeeded
                     .checked_add(self.config.jwks_forced_refresh_cooldown)
                     .ok_or_else(|| {
                         AuthError::OidcDiscovery(
                             "forced JWKS refresh time arithmetic overflowed".to_string(),
                         )
                     })?;
-                now >= next
+                if now < next {
+                    return Ok(None);
+                }
             }
-            None => true,
-        };
-        if allowed {
-            *last_refresh = Some(now);
+            if let Some(last_failed) = state.last_failed {
+                let failure_backoff = FORCED_JWKS_REFRESH_FAILURE_BACKOFF
+                    .min(self.config.jwks_forced_refresh_cooldown);
+                let next = last_failed.checked_add(failure_backoff).ok_or_else(|| {
+                    AuthError::OidcDiscovery(
+                        "forced JWKS refresh time arithmetic overflowed".to_string(),
+                    )
+                })?;
+                if now < next {
+                    return Ok(None);
+                }
+            }
         }
-
-        Ok(allowed)
+        state.in_flight = true;
+        Ok(Some(ForcedJwksRefreshGuard {
+            state: &self.forced_jwks_refresh,
+            completed: false,
+        }))
     }
 
     fn validate_claims(
@@ -1619,22 +1686,70 @@ impl OidcProvider {
 
 #[derive(Clone)]
 struct CachedDiscovery {
-    document: OidcDiscoveryDocument,
+    document: Arc<OidcDiscoveryDocument>,
     expires_at: OffsetDateTime,
 }
 
-#[derive(Clone)]
-struct CachedJwks {
-    jwks: JwkSet,
+struct CachedJwkEntry {
+    public_key_use: Option<PublicKeyUse>,
+    key_operations: Option<Vec<KeyOperations>>,
+    key_algorithm: Option<String>,
+    decoding_key: Option<Arc<DecodingKey>>,
     /// Per-key `issuer` metadata (Microsoft Entra), keyed by the first key
     /// with each `kid`, matching [`JwkSet::find`].
-    key_issuers: HashMap<String, String>,
+    issuer: Option<String>,
+}
+
+struct CachedJwks {
+    jwks_uri: String,
+    keys: HashMap<String, CachedJwkEntry>,
     expires_at: OffsetDateTime,
+}
+
+#[derive(Default)]
+struct ForcedJwksRefreshState {
+    in_flight: bool,
+    last_succeeded: Option<OffsetDateTime>,
+    last_failed: Option<OffsetDateTime>,
+}
+
+struct ForcedJwksRefreshGuard<'a> {
+    state: &'a Mutex<ForcedJwksRefreshState>,
+    completed: bool,
+}
+
+impl ForcedJwksRefreshGuard<'_> {
+    fn record_success(mut self, now: OffsetDateTime) {
+        self.completed = true;
+        if let Ok(mut state) = self.state.lock() {
+            state.in_flight = false;
+            state.last_succeeded = Some(now);
+            state.last_failed = None;
+        }
+    }
+
+    fn record_failure(mut self, now: OffsetDateTime) {
+        self.completed = true;
+        if let Ok(mut state) = self.state.lock() {
+            state.in_flight = false;
+            state.last_failed = Some(now);
+        }
+    }
+}
+
+impl Drop for ForcedJwksRefreshGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.in_flight = false;
+        }
+    }
 }
 
 fn jwks_key_issuers(raw: &JsonValue) -> HashMap<String, String> {
     let mut issuers = HashMap::new();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for key in raw
         .get("keys")
         .and_then(JsonValue::as_array)
@@ -1644,7 +1759,7 @@ fn jwks_key_issuers(raw: &JsonValue) -> HashMap<String, String> {
         let Some(kid) = key.get("kid").and_then(JsonValue::as_str) else {
             continue;
         };
-        if !seen.insert(kid.to_string()) {
+        if !seen.insert(kid) {
             continue;
         }
         if let Some(issuer) = key.get("issuer").and_then(JsonValue::as_str) {
@@ -1728,7 +1843,7 @@ pub fn generate_oidc_nonce() -> String {
 /// Hashes an OAuth state value for storage.
 pub fn hash_oauth_state(state: &str) -> String {
     let digest = Sha256::digest(state.as_bytes());
-    encode_hex(digest)
+    crate::util::encode_hex(digest)
 }
 
 /// Selects the stable external subject used for account linking.
@@ -1756,8 +1871,8 @@ pub fn stable_external_subject(
     }
 }
 
-fn validate_jwk_for_header(jwk: &Jwk, alg: Algorithm) -> AuthResult<()> {
-    if let Some(public_key_use) = &jwk.common.public_key_use
+fn validate_cached_jwk_for_header(entry: &CachedJwkEntry, alg: Algorithm) -> AuthResult<()> {
+    if let Some(public_key_use) = &entry.public_key_use
         && public_key_use != &PublicKeyUse::Signature
     {
         return Err(AuthError::OidcTokenValidation(
@@ -1765,7 +1880,7 @@ fn validate_jwk_for_header(jwk: &Jwk, alg: Algorithm) -> AuthResult<()> {
         ));
     }
 
-    if let Some(key_operations) = &jwk.common.key_operations
+    if let Some(key_operations) = &entry.key_operations
         && !key_operations.iter().any(|op| op == &KeyOperations::Verify)
     {
         return Err(AuthError::OidcTokenValidation(
@@ -1773,17 +1888,33 @@ fn validate_jwk_for_header(jwk: &Jwk, alg: Algorithm) -> AuthResult<()> {
         ));
     }
 
-    if let Some(key_algorithm) = &jwk.common.key_algorithm {
-        let key_alg = key_algorithm.to_string();
-        let token_alg = format!("{alg:?}");
-        if key_alg != token_alg {
-            return Err(AuthError::OidcTokenValidation(
-                "JWK alg does not match ID token header alg".to_string(),
-            ));
-        }
+    if let Some(key_alg) = &entry.key_algorithm
+        && !algorithm_matches(key_alg, alg)
+    {
+        return Err(AuthError::OidcTokenValidation(
+            "JWK alg does not match ID token header alg".to_string(),
+        ));
     }
 
     Ok(())
+}
+
+fn algorithm_matches(key_alg: &str, alg: Algorithm) -> bool {
+    match alg {
+        Algorithm::HS256 => key_alg == "HS256",
+        Algorithm::HS384 => key_alg == "HS384",
+        Algorithm::HS512 => key_alg == "HS512",
+        Algorithm::ES256 => key_alg == "ES256",
+        Algorithm::ES384 => key_alg == "ES384",
+        Algorithm::RS256 => key_alg == "RS256",
+        Algorithm::RS384 => key_alg == "RS384",
+        Algorithm::RS512 => key_alg == "RS512",
+        Algorithm::PS256 => key_alg == "PS256",
+        Algorithm::PS384 => key_alg == "PS384",
+        Algorithm::PS512 => key_alg == "PS512",
+        Algorithm::EdDSA => key_alg == "EdDSA",
+        _ => key_alg == format!("{alg:?}"),
+    }
 }
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -2099,13 +2230,4 @@ pub(crate) fn append_query(base_url: &str, params: &[(String, String)]) -> Strin
         .collect::<Vec<_>>()
         .join("&");
     format!("{base_url}{separator}{query}")
-}
-
-fn encode_hex(bytes: impl AsRef<[u8]>) -> String {
-    let bytes = bytes.as_ref();
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
-    }
-    out
 }

@@ -221,22 +221,24 @@ where
             None,
             &metadata,
         );
-        self.reject_if_rate_limited(policy, &client_keys).await?;
+        let client_permit = self.reject_if_rate_limited(policy, &client_keys).await?;
 
         let verified = match self.authenticate_password_reset_token(token) {
             Ok(verified) => verified,
             Err(err) => {
-                self.record_rate_limit_attempt(policy, &client_keys).await?;
+                self.record_rate_limit_attempt_with_permit(policy, client_permit)
+                    .await?;
                 return Err(err);
             }
         };
-        let rate_limit_keys = self.rate_limit_keys(
+        let principal_keys = self.principal_rate_limit_keys(
             AuthRateLimitFlow::PasswordResetTokenConsumption,
-            Some(&verified.user_id),
-            &metadata,
+            &verified.user_id,
         );
+        let mut rate_limit_permit = self.reject_if_rate_limited(policy, &principal_keys).await?;
+        rate_limit_permit.extend(client_permit);
         let reservation = self
-            .reserve_credential_attempt(policy, &rate_limit_keys)
+            .reserve_credential_attempt_with_permit(policy, rate_limit_permit)
             .await?;
 
         let now = self.session_clock.now();

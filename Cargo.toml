@@ -37,3 +37,7 @@ zeroize = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+
+[[bench]]
+name = "auth_benchmarks"
+harness = false

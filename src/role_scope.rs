@@ -4,7 +4,7 @@
 //! caching, and policy names. This module supplies a bounded wire model and a
 //! deterministic expansion boundary shared by issuers and resource servers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -148,21 +148,35 @@ impl RoleScopeCatalogue {
         &self,
         mut options: HierarchicalScopeOptions,
     ) -> HierarchicalScopeOptions {
-        for scope in self
-            .scopes
-            .iter()
-            .filter(|definition| definition.exact_only)
-            .map(|definition| &definition.scope)
-        {
-            if !options.exact_only_scopes.contains(scope) {
-                options.exact_only_scopes.push(scope.clone());
-            }
-        }
-        for pattern in &self.exact_only_scope_patterns {
-            if !options.exact_only_scope_patterns.contains(pattern) {
-                options.exact_only_scope_patterns.push(pattern.clone());
-            }
-        }
+        let new_scopes: Vec<String> = {
+            let mut seen: HashSet<&str> = options
+                .exact_only_scopes
+                .iter()
+                .map(String::as_str)
+                .collect();
+            self.scopes
+                .iter()
+                .filter(|definition| {
+                    definition.exact_only && seen.insert(definition.scope.as_str())
+                })
+                .map(|definition| definition.scope.clone())
+                .collect()
+        };
+        options.exact_only_scopes.extend(new_scopes);
+
+        let new_patterns: Vec<String> = {
+            let mut seen: HashSet<&str> = options
+                .exact_only_scope_patterns
+                .iter()
+                .map(String::as_str)
+                .collect();
+            self.exact_only_scope_patterns
+                .iter()
+                .filter(|pattern| seen.insert(pattern.as_str()))
+                .cloned()
+                .collect()
+        };
+        options.exact_only_scope_patterns.extend(new_patterns);
         options
     }
 
@@ -191,7 +205,7 @@ impl RoleScopeCatalogue {
             return invalid("catalogue has too many exact-only patterns");
         }
 
-        let mut registered_scopes = BTreeSet::new();
+        let mut registered_scopes = HashSet::with_capacity(self.scopes.len());
         for definition in &self.scopes {
             validate_value(&definition.scope)?;
             if !registered_scopes.insert(definition.scope.as_str()) {
@@ -199,7 +213,7 @@ impl RoleScopeCatalogue {
             }
         }
 
-        let mut role_ids = BTreeSet::new();
+        let mut role_ids = HashSet::with_capacity(self.roles.len());
         for role in &self.roles {
             validate_value(&role.id)?;
             validate_display_name(&role.name)?;
@@ -209,7 +223,7 @@ impl RoleScopeCatalogue {
             if role.scopes.len() > MAX_ROLE_SCOPE_CATALOGUE_SCOPES_PER_ROLE {
                 return invalid("role has too many scope references");
             }
-            let mut role_scopes = BTreeSet::new();
+            let mut role_scopes = HashSet::with_capacity(role.scopes.len());
             for scope in &role.scopes {
                 validate_value(scope)?;
                 if !registered_scopes.contains(scope.as_str()) {
@@ -221,7 +235,7 @@ impl RoleScopeCatalogue {
             }
         }
 
-        let mut patterns = BTreeSet::new();
+        let mut patterns = HashSet::with_capacity(self.exact_only_scope_patterns.len());
         for pattern in &self.exact_only_scope_patterns {
             validate_value(pattern)?;
             if !patterns.insert(pattern.as_str()) {
@@ -477,7 +491,6 @@ impl RoleScopeCatalogueClaims {
         options: RoleScopeCatalogueValidationOptions,
     ) -> Result<(), RoleScopeCatalogueError> {
         envelope.validate_structure()?;
-        self.catalogue.validate()?;
         if expected_issuer.trim().is_empty()
             || expected_audience.trim().is_empty()
             || expected_issuer.chars().any(char::is_control)
@@ -571,18 +584,19 @@ pub trait RoleScopeExpansionProvider: Send + Sync + fmt::Debug {
 #[derive(Clone)]
 pub struct StaticRoleScopeExpansion {
     version: String,
-    role_scopes: Arc<BTreeMap<String, Arc<[String]>>>,
+    role_scopes: Arc<HashMap<String, Arc<[String]>>>,
 }
 
 impl StaticRoleScopeExpansion {
     /// Builds deterministic expansion state from a verified catalogue.
     pub fn new(catalogue: &RoleScopeCatalogue) -> Result<Self, RoleScopeExpansionError> {
         catalogue.validate()?;
-        let role_scopes = catalogue
-            .roles
-            .iter()
-            .map(|role| (role.id.clone(), Arc::from(role.scopes.clone())))
-            .collect();
+        let mut role_scopes = HashMap::with_capacity(catalogue.roles.len());
+        for role in &catalogue.roles {
+            let mut scopes = role.scopes.clone();
+            scopes.sort_unstable();
+            role_scopes.insert(role.id.clone(), Arc::<[String]>::from(scopes));
+        }
         Ok(Self {
             version: catalogue.version.clone(),
             role_scopes: Arc::new(role_scopes),
@@ -605,19 +619,33 @@ impl RoleScopeExpansionProvider for StaticRoleScopeExpansion {
         &self,
         roles: &[String],
     ) -> Result<RoleScopeExpansion, RoleScopeExpansionError> {
-        let scopes = roles
-            .iter()
-            .map(|role| {
-                self.role_scopes
-                    .get(role)
-                    .ok_or_else(|| RoleScopeExpansionError::UnknownRole(role.clone()))
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flat_map(|scopes| scopes.iter().cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let scopes = match roles {
+            [] => Vec::new(),
+            [role] => self
+                .role_scopes
+                .get(role)
+                .ok_or_else(|| RoleScopeExpansionError::UnknownRole(role.clone()))?
+                .to_vec(),
+            _ => {
+                let mut total = 0usize;
+                let mut resolved = Vec::with_capacity(roles.len());
+                for role in roles {
+                    let scopes = self
+                        .role_scopes
+                        .get(role)
+                        .ok_or_else(|| RoleScopeExpansionError::UnknownRole(role.clone()))?;
+                    total += scopes.len();
+                    resolved.push(scopes.as_ref());
+                }
+                let mut merged: Vec<&str> = Vec::with_capacity(total);
+                for scopes in resolved {
+                    merged.extend(scopes.iter().map(String::as_str));
+                }
+                merged.sort_unstable();
+                merged.dedup();
+                merged.into_iter().map(str::to_owned).collect()
+            }
+        };
         Ok(RoleScopeExpansion {
             catalogue_version: self.version.clone(),
             scopes,
@@ -630,13 +658,27 @@ pub fn effective_scopes(
     direct_scopes: impl IntoIterator<Item = impl Into<String>>,
     expansion: &RoleScopeExpansion,
 ) -> Vec<String> {
-    direct_scopes
-        .into_iter()
-        .map(Into::into)
-        .chain(expansion.scopes.iter().cloned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    let mut scopes: Vec<String> = direct_scopes.into_iter().map(Into::into).collect();
+    if scopes.is_empty() {
+        scopes.clone_from(&expansion.scopes);
+        scopes.sort_unstable();
+        scopes.dedup();
+        return scopes;
+    }
+    scopes.sort_unstable();
+    scopes.dedup();
+    let direct_len = scopes.len();
+    scopes.reserve(expansion.scopes.len());
+    for scope in &expansion.scopes {
+        if scopes[..direct_len].binary_search(scope).is_err() {
+            scopes.push(scope.clone());
+        }
+    }
+    if scopes.len() > direct_len {
+        scopes.sort_unstable();
+        scopes.dedup();
+    }
+    scopes
 }
 
 fn validate_value(value: &str) -> Result<(), RoleScopeCatalogueError> {
