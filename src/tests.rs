@@ -12,6 +12,7 @@ mod channel;
 mod claims_and_status;
 mod clock_unification;
 mod combined;
+mod config_validation;
 mod confirmation;
 mod consumer_refresh_store;
 mod consumer_store;

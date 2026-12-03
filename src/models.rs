@@ -978,6 +978,7 @@ impl PurposeTokenIssueRequest {
 
 /// Purpose-token validation requirements.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PurposeTokenValidation {
     /// Required purpose claim.
     pub purpose: String,
@@ -1157,6 +1158,7 @@ impl StoredLoginChallenge {
 
 /// Options for a one-time login challenge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LoginChallengeOptions {
     /// Numeric code length, 6 to 12 digits.
     pub code_length: usize,
@@ -1335,6 +1337,7 @@ impl fmt::Debug for TotpProvisioning {
 
 /// TOTP generation and validation options.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct TotpOptions {
     /// Number of digits in generated codes, 6 to 8.
     pub digits: u32,

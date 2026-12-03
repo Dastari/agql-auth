@@ -504,7 +504,7 @@ impl OidcProvider {
         http_client: Arc<dyn OidcHttpClient>,
         clock: Arc<dyn Clock>,
     ) -> AuthResult<Self> {
-        config.validate()?;
+        config.validate_at(clock.now())?;
         if config.token_endpoint_auth_method == TokenEndpointAuthMethod::ClientSecretBasic
             && !http_client.supports_request_headers()
         {

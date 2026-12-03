@@ -200,7 +200,8 @@ where
     where
         S: AuthRateLimitStore + 'static,
     {
-        config.validate()?;
+        let session_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        config.validate_settings_at(session_clock.now())?;
         let jwt_keys = JwtKeyMaterial::from_config(&config)?;
         let argon2 = config.password_hashing.argon2()?;
         let dummy_password_hash = dummy_password_hash(&config.password_hashing, &argon2)?;
@@ -218,7 +219,7 @@ where
             active_user_session_resolver: None,
             additional_token_roles_provider: None,
             refresh_grant_authority: None,
-            session_clock: Arc::new(SystemClock),
+            session_clock,
             refresh_reuse_grace: None,
             refresh_reuse_grace_observer: None,
             fixed_delegation_audience: None,
@@ -3020,7 +3021,7 @@ const RESERVED_PURPOSE_TOKEN_CLAIMS: &[&str] = &[
     "typ", "jti", "sub", "sid", "scopes", "purpose", "iss", "aud", "exp", "iat", "nbf",
 ];
 
-struct JwtKeyMaterial {
+pub(crate) struct JwtKeyMaterial {
     encoding_key: EncodingKey,
     decoding_key: DecodingKey,
     validation: Validation,
@@ -3031,7 +3032,7 @@ struct JwtKeyMaterial {
 }
 
 impl JwtKeyMaterial {
-    fn from_config(config: &AuthConfig) -> AuthResult<Self> {
+    pub(crate) fn from_config(config: &AuthConfig) -> AuthResult<Self> {
         let signing = effective_signing_config(config);
         let algorithm = signing.algorithm();
         let mut previous_decoding_keys = Vec::new();
@@ -3176,7 +3177,6 @@ fn validate_rs256_key_pair(
 ) -> AuthResult<()> {
     let probe = json!({
         "sub": "agql-auth-key-validation",
-        "exp": OffsetDateTime::now_utc().unix_timestamp() + 60,
     });
     let token = encode(&Header::new(Algorithm::RS256), &probe, encoding_key).map_err(|_| {
         AuthError::InvalidConfiguration("invalid RS256 private key PEM".to_string())

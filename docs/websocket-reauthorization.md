@@ -54,9 +54,16 @@ Use `ReauthorizationPolicy` to derive the next check deadline from token expiry:
 ```rust
 use agql_auth::{AccessTokenMetadata, ReauthorizationPolicy};
 
-let policy = ReauthorizationPolicy::default(); // fail-closed
+let policy = ReauthorizationPolicy::default(); // fail-closed; 10s min, 1m max, 0.5 fraction
 let deadline = policy.next_deadline(now, &user.token_claims, connection_started_at);
 ```
+
+`next_deadline` schedules the periodic check at `remaining * lifetime_fraction`,
+clamped to `[min_interval, max_interval]`, and always caps the result at
+`metadata.expires_at` and `connection_started_at + max_connection_ttl` so a
+connection never outlives its token or configured connection lifetime.
+`min_interval` prevents tight polling loops near expiry without ever extending a
+deadline past `expires_at`.
 
 ## Failure Modes
 
@@ -95,7 +102,8 @@ for immediate fail-closed status/current-grant checks and the
 [0.20 migration](../MIGRATION.md#0192-to-0200-current-authority-and-sensitive-operations)
 for refresh provenance, stored role ceilings, and mandatory host/OIDC authority.
 
-Invalid or overflowing schedule durations and non-finite lifetime fractions
-produce an immediate deadline. This avoids a panic or an indefinitely postponed
-check; it does not convert periodic reauthorization into an immediate revocation
-guarantee for sensitive operations.
+Invalid or overflowing schedule durations (including `min_interval > max_interval`),
+non-finite or non-positive (`<= 0.0`) lifetime fractions, and missing or elapsed
+`metadata.expires_at` values produce an immediate deadline (`now`). This avoids a
+panic or an indefinitely postponed check; it does not convert periodic
+reauthorization into an immediate revocation guarantee for sensitive operations.

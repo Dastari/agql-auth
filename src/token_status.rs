@@ -65,11 +65,21 @@ impl TokenStatusChecker for AlwaysActiveTokenStatus {
 /// Policy for periodic reauthorization of long-lived connections.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReauthorizationPolicy {
-    /// Minimum interval between reauthorization checks.
+    /// Minimum interval between periodic reauthorization checks.
+    ///
+    /// Floors the [`Self::lifetime_fraction`] schedule so checks do not shrink
+    /// into a tight loop near token expiry. Never extends a deadline past
+    /// `metadata.expires_at` or [`Self::max_connection_ttl`].
     pub min_interval: Duration,
+    /// Maximum interval between periodic reauthorization checks.
+    ///
+    /// Must be positive and at least [`Self::min_interval`].
+    pub max_interval: Duration,
     /// Fraction of remaining token lifetime after which reauthorization is due.
     ///
-    /// For example `0.5` reauthorizes halfway to expiry. Clamped to `(0, 1]`.
+    /// For example `0.5` reauthorizes halfway to expiry. Must be finite and
+    /// strictly positive (`> 0.0`); values above `1.0` are clamped to `1.0`.
+    /// Non-finite or non-positive values fail closed by returning `now`.
     pub lifetime_fraction: f64,
     /// Absolute maximum connection lifetime without reauthorization.
     pub max_connection_ttl: Option<Duration>,
@@ -80,7 +90,8 @@ pub struct ReauthorizationPolicy {
 impl Default for ReauthorizationPolicy {
     fn default() -> Self {
         Self {
-            min_interval: Duration::minutes(1),
+            min_interval: Duration::seconds(10),
+            max_interval: Duration::minutes(1),
             lifetime_fraction: 0.5,
             max_connection_ttl: None,
             failure_mode: StatusCheckFailureMode::FailClosed,
@@ -89,54 +100,80 @@ impl Default for ReauthorizationPolicy {
 }
 
 impl ReauthorizationPolicy {
-    /// Computes the next reauthorization deadline from token metadata and now.
+    /// Computes the next reauthorization deadline from token metadata and `now`.
+    ///
+    /// The periodic cadence is `remaining * lifetime_fraction`, clamped to
+    /// `[min_interval, max_interval]`, and then hard-capped by
+    /// `metadata.expires_at` and `connection_started_at + max_connection_ttl`
+    /// so a connection never outlives its token or connection limit.
+    ///
+    /// Fails closed by returning `now` when the policy is invalid, arithmetic
+    /// overflows, `metadata.expires_at` is absent or already elapsed, or the
+    /// connection has already reached `max_connection_ttl`.
     pub fn next_deadline(
         &self,
         now: OffsetDateTime,
         metadata: &AccessTokenMetadata,
         connection_started_at: OffsetDateTime,
     ) -> OffsetDateTime {
-        // Invalid/unrepresentable scheduling configuration must force an
+        // Invalid or unrepresentable scheduling configuration must force an
         // immediate check, never panic or postpone authorization indefinitely.
         if self.min_interval <= Duration::ZERO
+            || self.max_interval <= Duration::ZERO
+            || self.min_interval > self.max_interval
             || !self.lifetime_fraction.is_finite()
+            || self.lifetime_fraction <= 0.0
             || self
                 .max_connection_ttl
                 .is_some_and(|ttl| ttl <= Duration::ZERO)
         {
             return now;
         }
-        let Some(mut deadline) = now.checked_add(self.min_interval) else {
+        let Some(min_deadline) = now.checked_add(self.min_interval) else {
             return now;
         };
-
-        if let Some(expires_at) = metadata.expires_at {
-            let remaining = expires_at - now;
-            if remaining > Duration::ZERO {
-                let fraction = self.lifetime_fraction.clamp(0.01, 1.0);
-                let fraction_secs = (remaining.whole_seconds() as f64 * fraction).ceil() as i64;
-                let Some(candidate) = now.checked_add(Duration::seconds(fraction_secs.max(1)))
-                else {
-                    return now;
-                };
-                if candidate < deadline {
-                    deadline = candidate;
-                }
-                if expires_at < deadline {
-                    deadline = expires_at;
-                }
-            } else {
-                deadline = now;
-            }
+        let Some(max_deadline) = now.checked_add(self.max_interval) else {
+            return now;
+        };
+        let connection_deadline = match self.max_connection_ttl {
+            Some(max_ttl) => match connection_started_at.checked_add(max_ttl) {
+                Some(deadline) => Some(deadline),
+                None => return now,
+            },
+            None => None,
+        };
+        let Some(expires_at) = metadata.expires_at else {
+            return now;
+        };
+        let remaining = expires_at - now;
+        if remaining <= Duration::ZERO {
+            return now;
         }
 
-        if let Some(max_ttl) = self.max_connection_ttl {
-            let Some(max_deadline) = connection_started_at.checked_add(max_ttl) else {
+        let fraction = self.lifetime_fraction.min(1.0);
+        let target_secs = (remaining.as_seconds_f64() * fraction).ceil();
+        let candidate = if !target_secs.is_finite() || target_secs <= 0.0 {
+            return now;
+        } else if target_secs >= self.max_interval.as_seconds_f64() {
+            max_deadline
+        } else {
+            let Some(deadline) = now.checked_add(Duration::seconds(target_secs as i64)) else {
                 return now;
             };
-            if max_deadline < deadline {
-                deadline = max_deadline;
-            }
+            deadline
+        };
+
+        let mut deadline = candidate.clamp(min_deadline, max_deadline);
+        if expires_at < deadline {
+            deadline = expires_at;
+        }
+        if let Some(connection_deadline) = connection_deadline
+            && connection_deadline < deadline
+        {
+            deadline = connection_deadline;
+        }
+        if deadline < now {
+            deadline = now;
         }
 
         deadline

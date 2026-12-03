@@ -302,7 +302,8 @@ fn rotating_jwks_supports_unknown_kid_cooldown_and_replace() {
 fn reauthorization_deadline_uses_token_expiry_and_policy() {
     let now = OffsetDateTime::now_utc();
     let policy = ReauthorizationPolicy {
-        min_interval: Duration::minutes(1),
+        min_interval: Duration::seconds(10),
+        max_interval: Duration::minutes(1),
         lifetime_fraction: 0.5,
         max_connection_ttl: Some(Duration::hours(1)),
         failure_mode: StatusCheckFailureMode::FailClosed,
@@ -312,8 +313,20 @@ fn reauthorization_deadline_uses_token_expiry_and_policy() {
         ..AccessTokenMetadata::default()
     };
     let deadline = policy.next_deadline(now, &metadata, now);
-    assert!(deadline >= now + Duration::minutes(1));
-    assert!(deadline <= now + Duration::minutes(5) + Duration::seconds(1));
+    assert_eq!(deadline, now + Duration::minutes(1));
+
+    // When max_interval is wider than remaining * lifetime_fraction, the fraction governs.
+    let wider_policy = ReauthorizationPolicy {
+        min_interval: Duration::seconds(10),
+        max_interval: Duration::minutes(10),
+        lifetime_fraction: 0.5,
+        max_connection_ttl: Some(Duration::hours(1)),
+        failure_mode: StatusCheckFailureMode::FailClosed,
+    };
+    assert_eq!(
+        wider_policy.next_deadline(now, &metadata, now),
+        now + Duration::minutes(5)
+    );
 }
 
 #[tokio::test]

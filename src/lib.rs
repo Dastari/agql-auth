@@ -169,10 +169,11 @@ pub use combined::{AccessTokenAuth, CombinedAuth};
 pub use config::{
     AccessTokenScopeClaimFormat, AuthConfig, AuthRateLimitConfig, AuthRateLimitPolicy,
     ClientMetadata, DEFAULT_MAX_PASSWORD_BYTES, DEFAULT_MAX_SESSION_LIFETIME, JwtSigningConfig,
-    JwtVerificationKey, LegacyScopeClaims, MAX_PASSWORD_BYTES_LIMIT,
-    MAX_PREVIOUS_VERIFICATION_KEYS, MicrosoftEntraConfig, MicrosoftEntraTenant,
-    OAuthBrowserBinding, OAuthResponseMode, OidcProviderConfig, OidcProviderKind,
-    PasswordHashingConfig,
+    JwtVerificationKey, LegacyScopeClaims, MAX_OIDC_CACHE_TTL, MAX_OIDC_CLOCK_SKEW,
+    MAX_OIDC_JWKS_FORCED_REFRESH_COOLDOWN, MAX_PASSWORD_BYTES_LIMIT,
+    MAX_PREVIOUS_VERIFICATION_KEYS, MAX_RATE_LIMIT_DURATION, MicrosoftEntraConfig,
+    MicrosoftEntraTenant, OAuthBrowserBinding, OAuthResponseMode, OidcProviderConfig,
+    OidcProviderKind, PasswordHashingConfig,
 };
 pub use decision::{
     AuthorizationDecision, AuthorizationDecisionHook, AuthorizationInvocation,
