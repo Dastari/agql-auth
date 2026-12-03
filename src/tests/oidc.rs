@@ -409,6 +409,27 @@ fn stable_identity_key_prefers_microsoft_tid_and_oid() {
         stable_external_subject(&OidcProviderKind::Generic, ISSUER, SUBJECT, None, None),
         format!("{ISSUER}:{SUBJECT}")
     );
+
+    assert_eq!(
+        stable_external_subject(
+            &OidcProviderKind::MicrosoftEntra,
+            ISSUER,
+            SUBJECT,
+            Some(TENANT_ID),
+            Some("")
+        ),
+        format!("{ISSUER}:{SUBJECT}")
+    );
+    assert_eq!(
+        stable_external_subject(
+            &OidcProviderKind::MicrosoftEntra,
+            ISSUER,
+            SUBJECT,
+            Some(" "),
+            Some(OBJECT_ID)
+        ),
+        format!("{ISSUER}:{SUBJECT}")
+    );
 }
 
 #[tokio::test]
@@ -1884,6 +1905,334 @@ async fn callback_and_token_endpoint_errors_do_not_echo_provider_input() {
     assert!(!displayed.contains("secret-client-value"));
     assert!(!displayed.contains("secret-token-value"));
     assert!(!displayed.contains("secret-code"));
+}
+
+#[tokio::test]
+async fn id_token_rejects_empty_oversized_and_malformed_sub_tid_and_oid() {
+    for bad_sub in [
+        "",
+        "   ",
+        "\t",
+        "sub\nline",
+        "sub\u{0000}nul",
+        &"s".repeat(crate::MAX_OAUTH2_SUBJECT_LENGTH + 1),
+    ] {
+        let result = run_generic_validation_case(|claims, _| {
+            claims["sub"] = json!(bad_sub);
+        })
+        .await;
+        assert!(
+            matches!(result, Err(AuthError::OidcTokenValidation(_))),
+            "sub {bad_sub:?} was accepted"
+        );
+    }
+
+    for bad_tid in [
+        "",
+        " ",
+        ".",
+        "..",
+        "tid/slash",
+        "tid?query",
+        "tid#frag",
+        "tid{brace}",
+        "tid:colon",
+        "tid space",
+        "tid\nline",
+        &"t".repeat(crate::MAX_OAUTH2_SUBJECT_LENGTH + 1),
+    ] {
+        let result = run_generic_validation_case(|claims, _| {
+            claims["tid"] = json!(bad_tid);
+        })
+        .await;
+        assert!(
+            matches!(result, Err(AuthError::OidcTokenValidation(_))),
+            "tid {bad_tid:?} was accepted"
+        );
+    }
+
+    for bad_oid in [
+        "",
+        " ",
+        "oid space",
+        "oid\nline",
+        "oid\u{0000}nul",
+        &"o".repeat(crate::MAX_OAUTH2_SUBJECT_LENGTH + 1),
+    ] {
+        let result = run_validation_case(|claims, _| {
+            claims["oid"] = json!(bad_oid);
+        })
+        .await;
+        assert!(
+            matches!(result, Err(AuthError::OidcTokenValidation(_))),
+            "oid {bad_oid:?} was accepted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn issuer_pattern_never_matches_literal_placeholder_or_invalid_tid() {
+    let client = MockOidcHttpClient::new();
+    let mut config = OidcProviderConfig::new("generic", DISCOVERY_URL, CLIENT_ID, REDIRECT_URI);
+    config.allowed_issuers = vec!["https://login.microsoftonline.com/{tenantid}/v2.0".to_string()];
+    let provider = OidcProvider::new(config, Arc::new(client.clone())).unwrap();
+    let store = MemoryOAuthStateStore::default();
+
+    // Literal `{tenantid}` in `iss` without `tid` must fail.
+    let req = provider.create_authorization_request(&store).await.unwrap();
+    let mut claims = valid_claims(&req.nonce);
+    claims["iss"] = json!("https://login.microsoftonline.com/{tenantid}/v2.0");
+    claims.as_object_mut().unwrap().remove("tid");
+    client.set_token_response(signed_id_token(claims, "rsa01"));
+    assert!(matches!(
+        provider
+            .handle_callback(&store, callback_with_code(&req, "auth-code"))
+            .await,
+        Err(AuthError::OidcTokenValidation(_))
+    ));
+
+    // Literal `{tenantid}` in `iss` with a valid `tid` or `tid = "{tenantid}"` must also fail.
+    for tid in [TENANT_ID, "{tenantid}", "{tid}", "a/b", "a?b#c"] {
+        let req = provider.create_authorization_request(&store).await.unwrap();
+        let mut claims = valid_claims(&req.nonce);
+        claims["iss"] = json!("https://login.microsoftonline.com/{tenantid}/v2.0");
+        claims["tid"] = json!(tid);
+        client.set_token_response(signed_id_token(claims, "rsa01"));
+        assert!(
+            matches!(
+                provider
+                    .handle_callback(&store, callback_with_code(&req, "auth-code"))
+                    .await,
+                Err(AuthError::OidcTokenValidation(_))
+            ),
+            "literal placeholder matched with tid={tid:?}"
+        );
+    }
+
+    // `{tid}` placeholder works for valid tenant IDs, while mixed/multiple placeholders are rejected.
+    let mut tid_config = OidcProviderConfig::new("generic", DISCOVERY_URL, CLIENT_ID, REDIRECT_URI);
+    tid_config.allowed_issuers = vec!["https://login.microsoftonline.com/{tid}/v2.0".to_string()];
+    let tid_provider = OidcProvider::new(tid_config, Arc::new(client.clone())).unwrap();
+    let req = tid_provider
+        .create_authorization_request(&store)
+        .await
+        .unwrap();
+    client.set_token_response(signed_id_token(valid_claims(&req.nonce), "rsa01"));
+    tid_provider
+        .handle_callback(&store, callback_with_code(&req, "auth-code"))
+        .await
+        .unwrap();
+
+    let mut multi_config =
+        OidcProviderConfig::new("generic", DISCOVERY_URL, CLIENT_ID, REDIRECT_URI);
+    multi_config.allowed_issuers =
+        vec!["https://login.microsoftonline.com/{tenantid}/{tid}".to_string()];
+    let multi_provider = OidcProvider::new(multi_config, Arc::new(client.clone())).unwrap();
+    let req = multi_provider
+        .create_authorization_request(&store)
+        .await
+        .unwrap();
+    let mut claims = valid_claims(&req.nonce);
+    claims["iss"] = json!(format!(
+        "https://login.microsoftonline.com/{TENANT_ID}/{TENANT_ID}"
+    ));
+    client.set_token_response(signed_id_token(claims, "rsa01"));
+    assert!(matches!(
+        multi_provider
+            .handle_callback(&store, callback_with_code(&req, "auth-code"))
+            .await,
+        Err(AuthError::OidcTokenValidation(_))
+    ));
+}
+
+#[tokio::test]
+async fn empty_code_or_state_does_not_consume_oidc_oauth_state() {
+    let (provider, client) = provider_and_client();
+    let store = MemoryOAuthStateStore::default();
+    let request = provider.create_authorization_request(&store).await.unwrap();
+
+    for bad_code in [None, Some(String::new())] {
+        let err = provider
+            .handle_callback(
+                &store,
+                OidcCallbackInput {
+                    code: bad_code,
+                    state: Some(request.state.clone()),
+                    iss: None,
+                    browser_binding: request.browser_binding.clone(),
+                    error: None,
+                    error_description: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::OidcCallback(_)));
+    }
+
+    for bad_state in [None, Some(String::new())] {
+        let err = provider
+            .handle_callback(
+                &store,
+                OidcCallbackInput {
+                    code: Some("auth-code".to_string()),
+                    state: bad_state,
+                    iss: None,
+                    browser_binding: request.browser_binding.clone(),
+                    error: None,
+                    error_description: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::InvalidOAuthState));
+    }
+
+    // Stored state is still intact and usable for the real callback.
+    client.set_token_response(signed_id_token(valid_claims(&request.nonce), "rsa01"));
+    provider
+        .handle_callback(&store, callback_with_code(&request, "auth-code"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn empty_acrs_is_accepted_on_standard_login_and_rejected_when_essential_acrs_requested() {
+    let standard = run_validation_case(|claims, _| {
+        claims["acrs"] = json!([]);
+    })
+    .await
+    .unwrap();
+    assert_eq!(standard.claims.acrs, Some(Vec::new()));
+
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let options = OidcAuthorizationOptions {
+        id_token_claims: vec![OidcIdTokenClaimRequest::EssentialAcrs {
+            value: "c1".to_string(),
+        }],
+        ..Default::default()
+    };
+    let essential = run_bound_case(now, options, |claims| {
+        claims["acrs"] = json!([]);
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(essential, AuthError::OidcTokenValidation(_)));
+
+    // Invalid acrs preserves internal diagnostic detail instead of swallowing it.
+    let duplicate = run_validation_case(|claims, _| {
+        claims["acrs"] = json!(["c1", "c1"]);
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(duplicate, AuthError::OidcTokenValidation(_)));
+    assert!(
+        duplicate
+            .internal_detail()
+            .is_some_and(|detail| detail.contains("duplicate")),
+        "expected diagnostic detail, got {:?}",
+        duplicate.internal_detail()
+    );
+}
+
+#[tokio::test]
+async fn default_empty_authorization_options_and_empty_stored_policy_are_rejected() {
+    let err = OidcAuthorizationOptions::default().validate().unwrap_err();
+    assert!(matches!(err, AuthError::InvalidOidcAuthorizationOptions(_)));
+
+    let (provider, client) = provider_and_client();
+    let store = MemoryOAuthStateStore::default();
+    let err = provider
+        .create_authorization_request_with_options(&store, OidcAuthorizationOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AuthError::InvalidOidcAuthorizationOptions(_)));
+    assert!(store.states.lock().unwrap().is_empty());
+
+    // A crafted empty stored policy fails validation during callback.
+    let empty_policy: OidcAuthorizationPolicy =
+        serde_json::from_value(json!({"version": 1, "prompt": []})).unwrap();
+    let request = provider.create_authorization_request(&store).await.unwrap();
+    {
+        let mut states = store.states.lock().unwrap();
+        let record = states
+            .get_mut(&("microsoft".to_string(), hash_oauth_state(&request.state)))
+            .unwrap();
+        record.authorization_policy = Some(empty_policy);
+    }
+    client.set_token_response(signed_id_token(valid_claims(&request.nonce), "rsa01"));
+    let err = provider
+        .handle_callback(&store, callback_with_code(&request, "auth-code"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AuthError::OidcTokenValidation(_)));
+}
+
+#[tokio::test]
+async fn id_token_accepts_explicit_null_roles_and_groups() {
+    let outcome = run_validation_case(|claims, _| {
+        claims["roles"] = json!(null);
+        claims["groups"] = json!(null);
+    })
+    .await
+    .unwrap();
+    assert!(outcome.claims.roles.is_empty());
+    assert!(outcome.claims.groups.is_empty());
+}
+
+#[tokio::test]
+async fn bound_authorization_clock_skew_aligns_with_validate_claims_for_subsecond_skew() {
+    let now =
+        OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap() + Duration::milliseconds(600);
+    let client = MockOidcHttpClient::new();
+    let mut config = MicrosoftEntraConfig::single_tenant(TENANT_ID, CLIENT_ID, REDIRECT_URI)
+        .into_oidc_provider_config()
+        .unwrap();
+    config.clock_skew = Duration::milliseconds(5_500);
+    let provider = OidcProvider::new_with_clock(
+        config,
+        Arc::new(client.clone()),
+        Arc::new(FixedClock::new(now)),
+    )
+    .unwrap();
+    let store = MemoryOAuthStateStore::default();
+    let options = OidcAuthorizationOptions {
+        id_token_claims: vec![OidcIdTokenClaimRequest::EssentialAuthTime],
+        ..Default::default()
+    };
+
+    // now (..000.6s) + skew (5.5s) = ..006.1s -> unix_timestamp() == ..006.
+    let request = provider
+        .create_authorization_request_with_options(&store, options.clone())
+        .await
+        .unwrap();
+    let mut claims = valid_claims(&request.nonce);
+    claims["iat"] = json!(now.unix_timestamp());
+    claims["nbf"] = json!((now - Duration::minutes(1)).unix_timestamp());
+    claims["exp"] = json!((now + Duration::minutes(10)).unix_timestamp());
+    claims["auth_time"] = json!(1_800_000_006);
+    client.set_token_response(signed_id_token(claims, "rsa01"));
+    provider
+        .handle_callback(&store, callback_with_code(&request, "auth-code"))
+        .await
+        .unwrap();
+
+    // ..007 exceeds ..006.1s and fails.
+    let request = provider
+        .create_authorization_request_with_options(&store, options)
+        .await
+        .unwrap();
+    let mut claims = valid_claims(&request.nonce);
+    claims["iat"] = json!(now.unix_timestamp());
+    claims["nbf"] = json!((now - Duration::minutes(1)).unix_timestamp());
+    claims["exp"] = json!((now + Duration::minutes(10)).unix_timestamp());
+    claims["auth_time"] = json!(1_800_000_007);
+    client.set_token_response(signed_id_token(claims, "rsa01"));
+    assert!(matches!(
+        provider
+            .handle_callback(&store, callback_with_code(&request, "auth-code"))
+            .await,
+        Err(AuthError::OidcTokenValidation(_))
+    ));
 }
 
 async fn run_validation_case(

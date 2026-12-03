@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 
 use crate::{
     AccessTokenGrantKind, ActorIdentity, AuthError, AuthPrincipal, AuthResult, AuthUser,
-    ExactOperationBinding, MfaState,
+    ExactOperationBinding, ExactScopeMatch, MfaAcceptance, MfaState, ScopeMatch, SessionAssurance,
 };
 
 /// Maximum UTF-8 byte length of an authoritative session/security version.
@@ -29,8 +29,9 @@ pub enum PrincipalReferenceKind {
 /// its [`PrincipalReference`].
 ///
 /// It records what the delegated token carried, not current authority:
-/// [`ResolvedPrincipal::new`] intersects the resolved parent's grants with it,
-/// so a resolved delegation never gains a grant the token did not have.
+/// [`ResolvedPrincipal::new`] intersects the resolved parent's grants and
+/// assurance with it, so a resolved delegation never gains a grant, MFA
+/// satisfaction, AMR/ACR, or assurance context the token did not have.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DelegationGrantCeiling {
     /// Roles the delegated token carried.
@@ -43,9 +44,33 @@ pub struct DelegationGrantCeiling {
     #[serde(default)]
     pub authorization_roles: Vec<String>,
     /// `auth_time` of the delegated token. The parent's assurance is kept only
-    /// while it still describes this authentication.
+    /// while it is present, equals this timestamp, and stays within the
+    /// persisted MFA/AMR/ACR/context ceiling below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_time: Option<i64>,
+    /// Whether the delegated token carried satisfied MFA at issuance.
+    ///
+    /// Older persisted references without this field deserialize as `false`
+    /// and fail closed with no inherited MFA satisfaction.
+    #[serde(default)]
+    pub mfa_satisfied: bool,
+    /// Authentication method references (`amr`) carried by the delegated token.
+    ///
+    /// Older persisted references without this field deserialize as `None`
+    /// and fail closed with no inherited AMR or [`SessionAssurance`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amr: Option<Vec<String>>,
+    /// Authentication context class reference (`acr`) carried by the delegated token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acr: Option<String>,
+    /// Host/provider assurance context (`SessionAssurance::context`) carried
+    /// by the delegated token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance_context: Option<String>,
+    /// Optional actor authentication method references (`actor.amr`) carried
+    /// by the delegated token.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actor_amr: Vec<String>,
 }
 
 /// Serializable, non-secret reference to an authenticated principal.
@@ -79,6 +104,9 @@ pub struct PrincipalReference {
     /// Tenant binding when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
+    /// Organization identifier when distinct from tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<String>,
     /// Audience binding when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
@@ -122,6 +150,20 @@ impl PrincipalReference {
                         && self.session_family_id == current.session_family_id
                         && self.session_version == current.session_version
                         && self.tenant_id == current.tenant_id
+                        && self.organization_id == current.organization_id
+                        && current.actor_subject.is_none()
+                        && current
+                            .resource_type
+                            .as_ref()
+                            .is_none_or(|rt| self.resource_type.as_ref() == Some(rt))
+                        && current
+                            .resource_id
+                            .as_ref()
+                            .is_none_or(|rid| self.resource_id.as_ref() == Some(rid))
+                        && current
+                            .operation
+                            .as_ref()
+                            .is_none_or(|op| self.operation.as_ref() == Some(op))
                         && !matches!(
                             current.grant_kind,
                             Some(
@@ -153,6 +195,7 @@ impl PrincipalReference {
                         .is_none_or(|version| current.session_version.as_ref() == Some(version))
                     && self.tenant_id == current.tenant_id
                     && self.audience == current.audience
+                    && self.organization_id == current.organization_id
                     && self.resource_type == current.resource_type
                     && self.resource_id == current.resource_id
                     && self.actor_subject == current.actor_subject
@@ -193,6 +236,7 @@ impl AuthPrincipal {
                     grant_kind: metadata.grant_kind,
                     session_version: metadata.session_version.clone(),
                     tenant_id: metadata.tenant_id.clone(),
+                    organization_id: metadata.organization_id.clone(),
                     audience: metadata.audience.clone(),
                     resource_type: metadata.resource_type.clone(),
                     resource_id: metadata.resource_id.clone(),
@@ -201,11 +245,58 @@ impl AuthPrincipal {
                     correlation_id: metadata.correlation_id.clone(),
                     operation: metadata.operation.clone(),
                     grant_ceiling: user.is_session_bound_delegation().then(|| {
+                        let assurance = user.session.assurance.as_ref();
+                        let auth_time = match (
+                            metadata.auth_time,
+                            assurance.map(SessionAssurance::auth_time),
+                        ) {
+                            (Some(claim_at), Some(assurance_at)) => {
+                                (claim_at == assurance_at).then_some(claim_at)
+                            }
+                            (Some(claim_at), None) => Some(claim_at),
+                            (None, _) => None,
+                        };
+                        let mfa_satisfied = match assurance {
+                            Some(a) => {
+                                user.session.mfa.satisfied && a.mfa == MfaAcceptance::Satisfied
+                            }
+                            None => user.session.mfa.satisfied,
+                        };
+                        let amr = match (&metadata.amr, assurance) {
+                            (Some(claim_amr), Some(a)) => Some(
+                                claim_amr
+                                    .iter()
+                                    .filter(|method| a.methods.contains(method))
+                                    .cloned()
+                                    .collect(),
+                            ),
+                            (Some(claim_amr), None) => Some(claim_amr.clone()),
+                            (None, Some(a)) => Some(a.methods.clone()),
+                            (None, None) => None,
+                        };
+                        let acr = match (&metadata.acr, assurance.and_then(|a| a.acr.as_ref())) {
+                            (Some(claim_acr), Some(assurance_acr)) => {
+                                (claim_acr == assurance_acr).then(|| claim_acr.clone())
+                            }
+                            (Some(claim_acr), None) => Some(claim_acr.clone()),
+                            (None, Some(assurance_acr)) => Some(assurance_acr.clone()),
+                            (None, None) => None,
+                        };
+                        let assurance_context = assurance.and_then(|a| a.context.clone());
                         DelegationGrantCeiling {
                             roles: user.roles.clone(),
                             scopes: user.scopes.clone(),
                             authorization_roles: metadata.authorization_roles.clone(),
-                            auth_time: metadata.auth_time,
+                            auth_time,
+                            mfa_satisfied,
+                            amr,
+                            acr,
+                            assurance_context,
+                            actor_amr: metadata
+                                .actor
+                                .as_ref()
+                                .map(|actor| actor.amr.clone())
+                                .unwrap_or_default(),
                         }
                     }),
                 }
@@ -221,6 +312,7 @@ impl AuthPrincipal {
                 grant_kind: None,
                 session_version: None,
                 tenant_id: None,
+                organization_id: None,
                 audience: token.audience.clone(),
                 resource_type: token.resource_type.clone(),
                 resource_id: token.resource_id.clone(),
@@ -249,37 +341,64 @@ pub struct ResolvedPrincipal {
 }
 
 impl ResolvedPrincipal {
-    /// Creates a resolved principal after verifying immutable identity and
-    /// resource bindings.
+    /// Creates a resolved principal after verifying immutable identity,
+    /// resource bindings, and expiry using [`ExactScopeMatch`].
+    ///
+    /// For hierarchical scope matching during delegation resolution, use
+    /// [`Self::new_with_scope_matcher`].
     ///
     /// # Errors
     ///
     /// Returns [`AuthError::Forbidden`] when the host resolved a different
-    /// principal or binding than the requested reference.
+    /// principal or binding than the requested reference, or when a delegation
+    /// is missing a ceiling, session version, or session family, or resolves
+    /// against an actor-bearing parent. Returns [`AuthError::AccessTokenExpired`]
+    /// (or [`AuthError::ApiTokenExpired`] for API tokens) when the resolved
+    /// principal or delegation reference has expired or carries no expiry.
     ///
     /// For a session-bound delegation the host resolves the underlying
-    /// authoritative user session; subject, session, family, tenant, and
-    /// session version must match exactly, and the reference must carry its
+    /// authoritative user session; subject, session, family, tenant,
+    /// organization, and session version must match exactly, the parent must
+    /// not carry an `actor` claim, and the reference must carry its
     /// [`DelegationGrantCeiling`] (references persisted before 0.27 do not and
     /// are refused). [`Self::principal`] is then a delegated view of that
     /// parent, never more than the delegated token had:
     ///
-    /// - roles, scopes and authorization roles are the parent's current values
-    ///   intersected exactly with the ceiling;
-    /// - the reference's token ID, audience, actor, resource, operation and
-    ///   correlation replace the parent's, and the grant kind stays
+    /// - roles and authorization roles are the ceiling's values retained only
+    ///   while the parent still holds them, and scopes are the ceiling's values
+    ///   retained only while the parent satisfies them under the scope matcher;
+    /// - the reference's token ID, audience, actor (including persisted
+    ///   `actor_amr`), resource, operation and correlation replace the
+    ///   parent's, parent `cnf` is cleared, and the grant kind stays
     ///   [`AccessTokenGrantKind::SessionBoundDelegation`];
     /// - expiry is the earlier of the delegated token's and the parent's; a
-    ///   reference that has expired at `resolved_at`, or carries no expiry, is
-    ///   refused with [`AuthError::AccessTokenExpired`];
-    /// - the parent's assurance is kept only while its `auth_time` equals the
-    ///   delegated token's, and custom additional claims are dropped.
+    ///   reference or parent that has expired at `resolved_at`, or carries no
+    ///   expiry, is refused with [`AuthError::AccessTokenExpired`];
+    /// - the parent's assurance is kept only when `ceiling.auth_time` and
+    ///   `ceiling.amr` are present, match the parent's authentication, and are
+    ///   narrowed to the ceiling's MFA/AMR/ACR/context bounds; custom
+    ///   additional claims are dropped.
     ///
     /// The operation must still enforce the delegation bindings.
     pub fn new(
         reference: PrincipalReference,
         principal: AuthPrincipal,
         resolved_at: OffsetDateTime,
+    ) -> AuthResult<Self> {
+        Self::new_with_scope_matcher(reference, principal, resolved_at, &ExactScopeMatch)
+    }
+
+    /// Creates a resolved principal like [`Self::new`], intersecting delegated
+    /// scopes against the parent's current scopes using `scope_matcher`.
+    ///
+    /// Use this when the host authorizes scopes with a hierarchical matcher
+    /// (such as [`crate::HierarchicalScopeMatch`]) so a parent holding
+    /// `records.*` retains a delegated `records.read` scope without widening it.
+    pub fn new_with_scope_matcher(
+        reference: PrincipalReference,
+        principal: AuthPrincipal,
+        resolved_at: OffsetDateTime,
+        scope_matcher: &dyn ScopeMatch,
     ) -> AuthResult<Self> {
         if !reference.matches(&principal) {
             return Err(AuthError::Forbidden);
@@ -290,21 +409,47 @@ impl ResolvedPrincipal {
             else {
                 return Err(AuthError::Forbidden);
             };
-            // A delegation is bounded by its own expiry; without one it never
-            // resolves, and the parent session's lifetime is not inherited.
+            if parent.token_claims.actor.is_some()
+                || reference.session_version.as_ref().is_none_or(|version| {
+                    version.trim().is_empty() || version.len() > MAX_SESSION_VERSION_LENGTH
+                })
+                || reference
+                    .session_family_id
+                    .as_ref()
+                    .is_none_or(|family| family.trim().is_empty())
+            {
+                return Err(AuthError::Forbidden);
+            }
+            // Both the delegation reference and the parent session must have
+            // live deadlines; without one neither resolves.
             if reference
                 .expires_at
                 .is_none_or(|expiry| expiry <= resolved_at)
+                || parent
+                    .token_claims
+                    .expires_at
+                    .is_none_or(|expiry| expiry <= resolved_at)
             {
                 return Err(AuthError::AccessTokenExpired);
             }
-            let delegated = AuthPrincipal::User(delegated_view(&reference, ceiling, parent));
+            let delegated =
+                AuthPrincipal::User(delegated_view(&reference, ceiling, parent, scope_matcher));
             return Ok(Self {
                 reference,
                 principal: delegated,
                 resolved_at,
                 current_session_authority: false,
                 delegation_parent: Some(principal),
+            });
+        }
+
+        if principal
+            .expires_at()
+            .is_none_or(|expiry| expiry <= resolved_at)
+        {
+            return Err(match principal {
+                AuthPrincipal::User(_) => AuthError::AccessTokenExpired,
+                AuthPrincipal::ApiToken(_) => AuthError::ApiTokenExpired,
             });
         }
 
@@ -325,10 +470,10 @@ impl ResolvedPrincipal {
     /// checks that exact original token through [`crate::TokenStatusChecker`].
     /// The current session need not have the access token's jti, correlation or
     /// expiry. Neither principal is rewritten. Subject, session, family, tenant,
-    /// audience, resource, actor, operation and any accepted session version
-    /// must match; both grant kinds must explicitly be ordinary user sessions.
-    /// A current security version and distinct, live current expiry are
-    /// mandatory.
+    /// audience, organization, resource, actor, operation and any accepted
+    /// session version must match; both grant kinds must explicitly be ordinary
+    /// user sessions. A current security version and distinct, live current
+    /// expiry are mandatory.
     ///
     /// # Errors
     ///
@@ -384,7 +529,12 @@ impl ResolvedPrincipal {
                 // Both paths still require independent original-token status.
                 reference.matches(self.delegation_parent.as_ref().unwrap_or(self.principal()))
             } else {
-                self.principal().reference() == *reference
+                let mut current = self.principal().reference();
+                // Current authoritative expiry may have been tightened (or differ)
+                // relative to the accepted credential; sensitive revalidation
+                // clamps the returned expiry to `min(accepted, current)`.
+                current.expires_at = reference.expires_at;
+                current == *reference
             }
     }
 
@@ -412,27 +562,54 @@ impl ResolvedPrincipal {
     }
 }
 
+/// Clears all authentication-time, AMR, ACR, structured assurance, and MFA
+/// fields on a user principal.
+pub(crate) fn clear_user_assurance(user: &mut AuthUser) {
+    user.token_claims.auth_time = None;
+    user.token_claims.amr = None;
+    user.token_claims.acr = None;
+    user.session.assurance = None;
+    user.session.mfa = MfaState::default();
+}
+
 /// Projects a resolved parent session onto a delegation reference.
 fn delegated_view(
     reference: &PrincipalReference,
     ceiling: &DelegationGrantCeiling,
     parent: &AuthUser,
+    scope_matcher: &dyn ScopeMatch,
 ) -> AuthUser {
     let mut user = parent.clone();
-    user.roles.retain(|role| ceiling.roles.contains(role));
-    user.scopes.retain(|scope| ceiling.scopes.contains(scope));
+    user.roles = ceiling
+        .roles
+        .iter()
+        .filter(|role| parent.roles.contains(role))
+        .cloned()
+        .collect();
+    user.scopes = ceiling
+        .scopes
+        .iter()
+        .filter(|scope| scope_matcher.has_scope(&parent.scopes, scope))
+        .cloned()
+        .collect();
     let claims = &mut user.token_claims;
-    claims
+    claims.authorization_roles = ceiling
         .authorization_roles
-        .retain(|role| ceiling.authorization_roles.contains(role));
+        .iter()
+        .filter(|role| parent.token_claims.authorization_roles.contains(role))
+        .cloned()
+        .collect();
     claims.jti = reference.token_id.clone();
     claims.audience = reference.audience.clone();
     claims.grant_kind = Some(AccessTokenGrantKind::SessionBoundDelegation);
     claims.session_version = reference.session_version.clone();
     claims.actor = reference.actor_subject.clone().map(|sub| ActorIdentity {
         sub,
-        amr: Vec::new(),
+        amr: ceiling.actor_amr.clone(),
     });
+    // Never leak the parent session's confirmation (`cnf`) binding onto a
+    // delegated view; `PrincipalReference` does not carry delegation `cnf`.
+    claims.cnf = None;
     claims.resource_type = reference.resource_type.clone();
     claims.resource_id = reference.resource_id.clone();
     claims.correlation_id = reference.correlation_id.clone();
@@ -443,14 +620,81 @@ fn delegated_view(
             .map_or(delegated, |parent| delegated.min(parent))
     });
     claims.additional.clear();
-    if claims.auth_time != ceiling.auth_time {
-        claims.auth_time = None;
-        claims.amr = None;
-        claims.acr = None;
-        user.session.assurance = None;
-        user.session.mfa = MfaState::default();
-    }
+    reconcile_delegated_assurance(&mut user, ceiling);
     user
+}
+
+fn reconcile_delegated_assurance(user: &mut AuthUser, ceiling: &DelegationGrantCeiling) {
+    let Some(expected_auth_time) = ceiling.auth_time else {
+        clear_user_assurance(user);
+        return;
+    };
+    let Some(ceiling_amr) = ceiling.amr.as_ref() else {
+        // Older persisted ceilings without AMR/assurance ceiling fields fail
+        // closed with no inherited MFA or assurance.
+        clear_user_assurance(user);
+        return;
+    };
+    if user.token_claims.auth_time != Some(expected_auth_time) {
+        clear_user_assurance(user);
+        return;
+    }
+
+    let narrowed_claim_amr: Option<Vec<String>> =
+        user.token_claims.amr.as_ref().map(|parent_amr| {
+            parent_amr
+                .iter()
+                .filter(|method| ceiling_amr.contains(method))
+                .cloned()
+                .collect()
+        });
+    let narrowed_claim_acr = if ceiling.acr.is_some() && user.token_claims.acr == ceiling.acr {
+        ceiling.acr.clone()
+    } else {
+        None
+    };
+
+    if let Some(mut parent_assurance) = user.session.assurance.take() {
+        let valid = parent_assurance.validate().is_ok()
+            && parent_assurance.auth_time() == expected_auth_time
+            && parent_assurance.context == ceiling.assurance_context;
+        if !valid {
+            clear_user_assurance(user);
+            return;
+        }
+        parent_assurance.methods.retain(|method| {
+            ceiling_amr.contains(method)
+                && narrowed_claim_amr
+                    .as_ref()
+                    .is_none_or(|claim_amr| claim_amr.contains(method))
+        });
+        parent_assurance.acr = if ceiling.acr.is_some() && parent_assurance.acr == ceiling.acr {
+            narrowed_claim_acr
+        } else {
+            None
+        };
+        let mfa_ok = ceiling.mfa_satisfied
+            && parent_assurance.mfa == MfaAcceptance::Satisfied
+            && user.session.mfa.satisfied;
+        if mfa_ok {
+            parent_assurance.mfa = MfaAcceptance::Satisfied;
+            user.session.mfa = parent_assurance.mfa_state();
+        } else {
+            parent_assurance.mfa = MfaAcceptance::Unsatisfied;
+            user.session.mfa = MfaState::default();
+        }
+        user.token_claims.amr = Some(parent_assurance.methods.clone());
+        user.token_claims.acr = parent_assurance.acr.clone();
+        user.session.assurance = Some(parent_assurance);
+    } else {
+        user.token_claims.amr = narrowed_claim_amr;
+        user.token_claims.acr = narrowed_claim_acr;
+        if !ceiling.mfa_satisfied || !user.session.mfa.satisfied {
+            user.session.mfa = MfaState::default();
+        } else {
+            user.session.mfa.methods.clear();
+        }
+    }
 }
 
 /// Host implementation that resolves current principal authority from a safe
@@ -461,7 +705,9 @@ pub trait CurrentPrincipalResolver: Send + Sync {
     /// token/session status.
     ///
     /// Implementations must fail closed on store/status errors and construct
-    /// the result with [`ResolvedPrincipal::new`].
+    /// the result with [`ResolvedPrincipal::new`] (or
+    /// [`ResolvedPrincipal::new_with_scope_matcher`] when hierarchical scopes
+    /// are enabled).
     async fn resolve(&self, reference: &PrincipalReference) -> AuthResult<ResolvedPrincipal>;
 }
 
@@ -485,9 +731,10 @@ pub struct VerifiedActiveUserSession {
 impl VerifiedActiveUserSession {
     /// Creates a verified snapshot from one authoritative active-session read.
     ///
-    /// Returns an error when identity, session, family, tenant, version, or
-    /// lifetime does not match the requested reference. Revoked sessions must
-    /// be rejected by the resolver before constructing this value.
+    /// Returns an error when identity, session, family, tenant, organization,
+    /// grant kind, actor state, version, or lifetime does not match the
+    /// requested reference or ordinary-session invariants. Revoked sessions
+    /// must be rejected by the resolver before constructing this value.
     pub fn from_authoritative_record(
         reference: PrincipalReference,
         mut user: AuthUser,
@@ -496,7 +743,19 @@ impl VerifiedActiveUserSession {
         idle_expires_at: Option<OffsetDateTime>,
         verified_at: OffsetDateTime,
     ) -> AuthResult<Self> {
-        if reference.kind != PrincipalReferenceKind::UserSession {
+        if reference.kind != PrincipalReferenceKind::UserSession
+            || reference.grant_kind == Some(AccessTokenGrantKind::Sessionless)
+        {
+            return Err(AuthError::Forbidden);
+        }
+        if user.require_session_management_eligible().is_err()
+            || user.user_id.trim().is_empty()
+            || user
+                .token_claims
+                .session_family_id
+                .as_ref()
+                .is_none_or(|family| family.trim().is_empty())
+        {
             return Err(AuthError::Forbidden);
         }
         let session_version = session_version.into();
@@ -504,6 +763,14 @@ impl VerifiedActiveUserSession {
             return Err(AuthError::InvalidConfiguration(
                 "authoritative session version is invalid".to_string(),
             ));
+        }
+        if user
+            .token_claims
+            .session_version
+            .as_ref()
+            .is_some_and(|existing| existing != &session_version)
+        {
+            return Err(AuthError::Forbidden);
         }
         if reference
             .session_version
@@ -517,6 +784,7 @@ impl VerifiedActiveUserSession {
             || reference.session_id != current.session_id
             || reference.session_family_id != current.session_family_id
             || reference.tenant_id != current.tenant_id
+            || reference.organization_id != current.organization_id
         {
             return Err(AuthError::Forbidden);
         }
@@ -526,8 +794,22 @@ impl VerifiedActiveUserSession {
         if effective_expires_at <= verified_at {
             return Err(AuthError::AccessTokenExpired);
         }
+        if user
+            .token_claims
+            .expires_at
+            .is_some_and(|token_exp| token_exp <= verified_at)
+        {
+            return Err(AuthError::AccessTokenExpired);
+        }
 
         user.token_claims.session_version = Some(session_version.clone());
+        user.token_claims.expires_at = Some(
+            user.token_claims
+                .expires_at
+                .map_or(effective_expires_at, |token_exp| {
+                    token_exp.min(effective_expires_at)
+                }),
+        );
         Ok(Self {
             reference,
             user,

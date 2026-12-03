@@ -283,6 +283,15 @@ impl OidcAuthorizationPolicy {
         if !self.acr_values.is_empty() && !self.essential_acr_values.is_empty() {
             return invalid("stored policy combines voluntary and essential acr requests");
         }
+        if self.prompt.is_empty()
+            && self.max_age_seconds.is_none()
+            && self.acr_values.is_empty()
+            && !self.essential_auth_time
+            && self.essential_acr_values.is_empty()
+            && self.essential_acrs_value.is_none()
+        {
+            return invalid("stored authorization policy must specify at least one requirement");
+        }
         let _ = self.claims_parameter()?;
         Ok(())
     }
@@ -292,6 +301,13 @@ impl TryFrom<&OidcAuthorizationOptions> for OidcAuthorizationPolicy {
     type Error = AuthError;
 
     fn try_from(options: &OidcAuthorizationOptions) -> Result<Self, Self::Error> {
+        if options.prompt.is_empty()
+            && options.max_age.is_none()
+            && options.acr_values.is_empty()
+            && options.id_token_claims.is_empty()
+        {
+            return invalid("authorization options must specify at least one requirement");
+        }
         if options.prompt.len() > MAX_OIDC_AUTHORIZATION_VALUES {
             return invalid("too many prompt values");
         }
@@ -424,8 +440,14 @@ impl OidcAuthorizationOutcome {
 }
 
 pub(crate) fn validate_acrs(values: &[String]) -> AuthResult<()> {
-    validate_values("acrs", values, true)
-        .map_err(|error| AuthError::OidcTokenValidation(error.to_string()))
+    validate_values("acrs", values, false).map_err(|error| {
+        AuthError::OidcTokenValidation(
+            error
+                .internal_detail()
+                .unwrap_or("invalid acrs claim")
+                .to_string(),
+        )
+    })
 }
 
 fn validate_values(label: &str, values: &[String], require_nonempty: bool) -> AuthResult<()> {

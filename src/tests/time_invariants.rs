@@ -115,9 +115,17 @@ async fn impossible_expiries_fail_before_credential_storage() {
 #[test]
 fn invalid_or_overflowing_reauthorization_schedule_requires_an_immediate_check() {
     let now = OffsetDateTime::UNIX_EPOCH;
+    let valid_metadata = AccessTokenMetadata {
+        expires_at: Some(now + Duration::minutes(10)),
+        ..AccessTokenMetadata::default()
+    };
     for policy in [
         ReauthorizationPolicy {
             min_interval: Duration::MAX,
+            ..Default::default()
+        },
+        ReauthorizationPolicy {
+            max_interval: Duration::MAX,
             ..Default::default()
         },
         ReauthorizationPolicy {
@@ -125,7 +133,24 @@ fn invalid_or_overflowing_reauthorization_schedule_requires_an_immediate_check()
             ..Default::default()
         },
         ReauthorizationPolicy {
+            max_interval: Duration::seconds(-1),
+            ..Default::default()
+        },
+        ReauthorizationPolicy {
+            min_interval: Duration::minutes(2),
+            max_interval: Duration::minutes(1),
+            ..Default::default()
+        },
+        ReauthorizationPolicy {
             lifetime_fraction: f64::NAN,
+            ..Default::default()
+        },
+        ReauthorizationPolicy {
+            lifetime_fraction: 0.0,
+            ..Default::default()
+        },
+        ReauthorizationPolicy {
+            lifetime_fraction: -0.5,
             ..Default::default()
         },
         ReauthorizationPolicy {
@@ -137,11 +162,13 @@ fn invalid_or_overflowing_reauthorization_schedule_requires_an_immediate_check()
             ..Default::default()
         },
     ] {
-        assert_eq!(
-            policy.next_deadline(now, &AccessTokenMetadata::default(), now),
-            now
-        );
+        assert_eq!(policy.next_deadline(now, &valid_metadata, now), now);
     }
+    // Missing expires_at fails closed even with an otherwise valid policy.
+    assert_eq!(
+        ReauthorizationPolicy::default().next_deadline(now, &AccessTokenMetadata::default(), now),
+        now
+    );
     assert!(crate::util::checked_jwt_expiry(now, Duration::nanoseconds(1), "fixture").is_err());
     // Fractional TTLs remain valid when they cross into a future JWT second.
     let late_in_second = now + Duration::milliseconds(900);

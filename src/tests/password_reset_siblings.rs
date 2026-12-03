@@ -22,14 +22,11 @@ fn signed_reset_token(user_id: &str, token_id: Uuid, typ: Option<&str>) -> Strin
 }
 
 async fn record(store: &MemoryPasswordResetStore, user_id: &str, token_id: Uuid) {
-    store
-        .insert_password_reset_token(
-            token_id,
-            user_id,
-            OffsetDateTime::now_utc() + Duration::minutes(10),
-        )
-        .await
-        .unwrap();
+    store.insert_raw(
+        token_id,
+        user_id,
+        OffsetDateTime::now_utc() + Duration::minutes(10),
+    );
 }
 
 #[tokio::test]

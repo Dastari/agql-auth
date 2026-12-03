@@ -172,8 +172,11 @@ pub fn channel_identity_from_ctx_opt<'a>(ctx: &'a Context<'_>) -> Option<&'a Cha
 /// Top-level GraphQL field selected by a request.
 ///
 /// `schema_field` is the real schema field name. `response_key` is the response
-/// object key, which may be an alias. Passing response keys lets the helper
-/// sanitize only the auth payload fields that produced session data.
+/// object key, which may be an alias. Passing a non-empty `response_key` on
+/// every selected issuing field lets [`graphql_refresh_cookie_directive`]
+/// restrict issuing-entry inspection and heuristic token wiping to those
+/// entries; omitting `response_key` on any issuing field falls back to
+/// scanning all top-level entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphqlTopLevelField {
     /// Real schema field name selected by the operation.
@@ -280,46 +283,140 @@ impl std::fmt::Debug for GraphqlRefreshCookieDirective {
 /// refresh token from the response body.
 ///
 /// This helper uses selected schema field names rather than GraphQL operation
-/// names. When a selected field includes `response_key`, only that response
-/// entry is inspected. Without response keys, every top-level entry is
-/// inspected once an issuing schema field was selected.
+/// names. When every selected issuing field includes a non-empty
+/// `response_key`, only those response entries are treated as issuing entries.
+/// If any selected issuing field omits `response_key` (or provides a blank
+/// one), every top-level entry in `response.data` is scanned as a fail-closed
+/// fallback so aliased batch mutations cannot bypass sanitization.
 ///
-/// `Set` is returned for the first issuing entry whose `session` object holds
-/// both a non-empty refresh token and its expiry, also when other fields of the
-/// response failed. `Clear` is returned only for a response without errors.
+/// Top-level fields are evaluated in `selected_fields` order, matching
+/// GraphQL's sequential root mutation execution:
 ///
-/// Whenever an issuing field was selected, sanitizing runs on the whole body,
-/// whatever its shape: in the issuing entries, at any depth, every value under
-/// the refresh-token field name and every string shaped like a token issued by
-/// [`crate::AuthService`] is blanked, and every copy of a token found anywhere
-/// in the response is blanked. Client aliases therefore cannot carry the token
-/// past it. To keep tokens out of the body by construction, do not expose the
-/// refresh token in the schema and set the cookie from the resolver instead,
-/// for example with `async_graphql::Context::insert_http_header`.
+/// - A selected issuing field updates the directive to `Set` when its
+///   corresponding response entry contains a `session` object with both a
+///   non-empty (non-whitespace) refresh token and a non-empty (non-whitespace)
+///   expiry, also when other fields of the response failed.
+/// - A selected clearing field updates the directive to `Clear` only when
+///   `response.errors` is empty.
+///
+/// The last effective action in `selected_fields` order wins: for example,
+/// `login` followed by `logout` returns `Clear` on an error-free response
+/// (while still sanitizing `login`'s refresh token), whereas `logout` followed
+/// by `login` returns `Set`.
+///
+/// Whenever any issuing field was selected, sanitizing runs regardless of the
+/// final directive or response shape: in the issuing entries (or all top-level
+/// entries when any issuing field lacks a non-empty `response_key`), at any
+/// depth, every value under the configured refresh-token field name and every
+/// string shaped like a token issued by [`crate::AuthService`] (64-character
+/// non-hex ASCII base64url) is blanked, and every exact copy of a found
+/// refresh token anywhere in the response is blanked. Client aliases therefore
+/// cannot carry the token past it. Provide a non-empty `response_key` on every
+/// issuing [`GraphqlTopLevelField`] to confine heuristic shape-wiping to
+/// issuing entries and avoid affecting unrelated opaque values in sibling
+/// top-level entries. To keep tokens out of the body by construction and avoid
+/// heuristic wiping altogether, do not expose the refresh token in the schema
+/// and set the cookie from the resolver instead, for example with
+/// `async_graphql::Context::insert_http_header`.
 pub fn graphql_refresh_cookie_directive(
     response: &mut async_graphql::Response,
     selected_fields: &[GraphqlTopLevelField],
     config: &GraphqlRefreshCookieConfig,
 ) -> Option<GraphqlRefreshCookieDirective> {
-    if selected_fields_match(selected_fields, &config.issuing_fields) {
-        let directive = find_refresh_cookie_set_directive(&response.data, selected_fields, config);
-        if config.sanitize_response {
-            // In place, so response keys keep their selection order.
-            sanitize_refresh_tokens(&mut response.data, selected_fields, config);
+    let Some(scope) = issuing_scope(selected_fields, &config.issuing_fields) else {
+        return (response.errors.is_empty()
+            && selected_fields_match(selected_fields, &config.clearing_fields))
+        .then_some(GraphqlRefreshCookieDirective::Clear);
+    };
+
+    let allow_clear = response.errors.is_empty();
+
+    let GqlValue::Object(object) = &mut response.data else {
+        // Fail closed: a non-object body cannot be inspected and is not returned.
+        if config.sanitize_response && !matches!(response.data, GqlValue::Null) {
+            response.data = GqlValue::Null;
         }
-        if directive.is_some() {
-            return directive;
-        }
+        return (allow_clear && selected_fields_match(selected_fields, &config.clearing_fields))
+            .then_some(GraphqlRefreshCookieDirective::Clear);
+    };
+
+    let directive = resolve_directive_in_order(object, selected_fields, config, allow_clear);
+
+    if config.sanitize_response {
+        // In place, so response keys keep their selection order.
+        sanitize_refresh_tokens(object, &scope, config);
     }
 
-    (response.errors.is_empty() && selected_fields_match(selected_fields, &config.clearing_fields))
-        .then_some(GraphqlRefreshCookieDirective::Clear)
+    directive
+}
+
+enum IssuingScope<'a> {
+    /// Every matched issuing field supplied a non-empty response key.
+    Explicit(Vec<&'a str>),
+    /// At least one matched issuing field omitted a response key (or gave a blank one).
+    AllTopLevel,
+}
+
+enum PendingDirective<'a> {
+    Set {
+        refresh_token: &'a str,
+        refresh_token_expires_at: &'a str,
+    },
+    Clear,
+}
+
+fn matches_field_name(schema_field: &str, field_names: &[String]) -> bool {
+    field_names.iter().any(|name| name == schema_field)
 }
 
 fn selected_fields_match(selected_fields: &[GraphqlTopLevelField], field_names: &[String]) -> bool {
     selected_fields
         .iter()
-        .any(|field| field_names.iter().any(|name| name == &field.schema_field))
+        .any(|field| matches_field_name(&field.schema_field, field_names))
+}
+
+fn non_empty_response_key(field: &GraphqlTopLevelField) -> Option<&str> {
+    field
+        .response_key
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())
+}
+
+/// Resolves whether issuing entries can be narrowed to explicit response keys.
+///
+/// Only returns [`IssuingScope::Explicit`] when every matched issuing field
+/// carries a non-empty `response_key`; otherwise returns
+/// [`IssuingScope::AllTopLevel`] so aliased batch mutations are never skipped.
+fn issuing_scope<'a>(
+    selected_fields: &'a [GraphqlTopLevelField],
+    issuing_fields: &[String],
+) -> Option<IssuingScope<'a>> {
+    let mut matched = false;
+    let mut all_explicit = true;
+    let mut keys = Vec::new();
+
+    for field in selected_fields {
+        if !matches_field_name(&field.schema_field, issuing_fields) {
+            continue;
+        }
+        matched = true;
+        if let Some(key) = non_empty_response_key(field) {
+            if all_explicit && !keys.contains(&key) {
+                keys.push(key);
+            }
+        } else {
+            all_explicit = false;
+            keys.clear();
+        }
+    }
+
+    if !matched {
+        None
+    } else if all_explicit {
+        Some(IssuingScope::Explicit(keys))
+    } else {
+        Some(IssuingScope::AllTopLevel)
+    }
 }
 
 /// The raw refresh token at the configured `session.refreshToken` path.
@@ -332,6 +429,20 @@ fn canonical_refresh_token<'a>(
         &config.refresh_token_field,
     )?)
     .filter(|token| !token.trim().is_empty())
+}
+
+/// The raw refresh token and non-empty expiry at the configured `session` path.
+fn set_directive_parts<'a>(
+    entry: &'a GqlValue,
+    config: &GraphqlRefreshCookieConfig,
+) -> Option<(&'a str, &'a str)> {
+    let session = gql_get(entry, &config.session_field)?;
+    let refresh_token = gql_string(gql_get(session, &config.refresh_token_field)?)
+        .filter(|token| !token.trim().is_empty())?;
+    let refresh_token_expires_at =
+        gql_string(gql_get(session, &config.refresh_token_expires_at_field)?)
+            .filter(|expires_at| !expires_at.trim().is_empty())?;
+    Some((refresh_token, refresh_token_expires_at))
 }
 
 fn gql_get<'a>(value: &'a GqlValue, key: &str) -> Option<&'a GqlValue> {
@@ -348,76 +459,159 @@ fn gql_string(value: &GqlValue) -> Option<&str> {
     }
 }
 
-fn find_refresh_cookie_set_directive(
-    data: &GqlValue,
+fn resolve_directive_in_order(
+    object: &async_graphql::indexmap::IndexMap<async_graphql::Name, GqlValue>,
     selected_fields: &[GraphqlTopLevelField],
     config: &GraphqlRefreshCookieConfig,
+    allow_clear: bool,
 ) -> Option<GraphqlRefreshCookieDirective> {
-    candidate_response_entries(data, selected_fields, &config.issuing_fields).find_map(|entry| {
-        let refresh_token = canonical_refresh_token(entry, config)?;
-        let refresh_token_expires_at = gql_string(gql_get(
-            gql_get(entry, &config.session_field)?,
-            &config.refresh_token_expires_at_field,
-        )?)?;
-        Some(GraphqlRefreshCookieDirective::Set {
+    let mut pending = None;
+
+    for field in selected_fields {
+        let is_issuing = matches_field_name(&field.schema_field, &config.issuing_fields);
+        let is_clearing = matches_field_name(&field.schema_field, &config.clearing_fields);
+
+        let mut issued = false;
+        if is_issuing {
+            let parts = if let Some(key) = non_empty_response_key(field) {
+                object
+                    .get(key)
+                    .and_then(|entry| set_directive_parts(entry, config))
+            } else {
+                unkeyed_set_directive_parts(object, selected_fields, config)
+            };
+            if let Some((refresh_token, refresh_token_expires_at)) = parts {
+                pending = Some(PendingDirective::Set {
+                    refresh_token,
+                    refresh_token_expires_at,
+                });
+                issued = true;
+            }
+        }
+
+        if !issued && is_clearing && allow_clear {
+            pending = Some(PendingDirective::Clear);
+        }
+    }
+
+    pending.map(|directive| match directive {
+        PendingDirective::Set {
+            refresh_token,
+            refresh_token_expires_at,
+        } => GraphqlRefreshCookieDirective::Set {
             refresh_token: refresh_token.to_string(),
             refresh_token_expires_at: refresh_token_expires_at.to_string(),
-        })
+        },
+        PendingDirective::Clear => GraphqlRefreshCookieDirective::Clear,
     })
 }
 
-fn sanitize_refresh_tokens(
-    data: &mut GqlValue,
+fn unkeyed_set_directive_parts<'a>(
+    object: &'a async_graphql::indexmap::IndexMap<async_graphql::Name, GqlValue>,
     selected_fields: &[GraphqlTopLevelField],
     config: &GraphqlRefreshCookieConfig,
-) {
-    let found: Vec<String> =
-        candidate_response_entries(data, selected_fields, &config.issuing_fields)
-            .filter_map(|entry| canonical_refresh_token(entry, config))
-            .map(str::to_owned)
-            .collect();
-
-    let GqlValue::Object(object) = data else {
-        // Fail closed: a non-object body cannot be inspected and is not returned.
-        if !matches!(data, GqlValue::Null) {
-            *data = GqlValue::Null;
+) -> Option<(&'a str, &'a str)> {
+    let mut found = None;
+    for (key, entry) in object {
+        let claimed_by_explicit_field = selected_fields
+            .iter()
+            .filter_map(non_empty_response_key)
+            .any(|explicit| explicit == key.as_str());
+        if claimed_by_explicit_field {
+            continue;
         }
-        return;
-    };
-    let response_keys = issuing_response_keys(object, selected_fields, &config.issuing_fields);
-    for (key, entry) in object.iter_mut() {
-        if response_keys.is_empty() || response_keys.contains(&key.as_str()) {
-            sanitize_issuing_entry(entry, config);
+        if let Some(parts) = set_directive_parts(entry, config) {
+            found = Some(parts);
         }
     }
-    if !found.is_empty() {
-        blank_copies(data, &found);
+    found
+}
+
+fn sanitize_refresh_tokens(
+    object: &mut async_graphql::indexmap::IndexMap<async_graphql::Name, GqlValue>,
+    scope: &IssuingScope<'_>,
+    config: &GraphqlRefreshCookieConfig,
+) {
+    let mut found = Vec::new();
+    match scope {
+        IssuingScope::Explicit(keys) => {
+            for key in keys {
+                if let Some(token) = object
+                    .get(*key)
+                    .and_then(|entry| canonical_refresh_token(entry, config))
+                {
+                    push_unique_token(&mut found, token);
+                }
+            }
+            for (key, entry) in object.iter_mut() {
+                if keys.contains(&key.as_str()) {
+                    sanitize_issuing_entry(entry, config, &mut found);
+                }
+            }
+            if !found.is_empty() {
+                for (key, entry) in object.iter_mut() {
+                    if !keys.contains(&key.as_str()) {
+                        blank_copies(entry, &found);
+                    }
+                }
+            }
+        }
+        IssuingScope::AllTopLevel => {
+            for entry in object.values() {
+                if let Some(token) = canonical_refresh_token(entry, config) {
+                    push_unique_token(&mut found, token);
+                }
+            }
+            for entry in object.values_mut() {
+                sanitize_issuing_entry(entry, config, &mut found);
+            }
+        }
     }
 }
 
-/// Blanks token-carrying values at any depth of an issuing entry.
-fn sanitize_issuing_entry(value: &mut GqlValue, config: &GraphqlRefreshCookieConfig) {
+fn push_unique_token(found: &mut Vec<String>, token: &str) {
+    if !found.iter().any(|existing| existing == token) {
+        found.push(token.to_owned());
+    }
+}
+
+/// Blanks token-carrying values at any depth of an issuing entry in one pass.
+fn sanitize_issuing_entry(
+    value: &mut GqlValue,
+    config: &GraphqlRefreshCookieConfig,
+    found: &mut Vec<String>,
+) {
     match value {
         GqlValue::Object(object) => {
             for (key, child) in object.iter_mut() {
                 if key.as_str() == config.refresh_token_field && !matches!(child, GqlValue::Null) {
+                    if let GqlValue::String(text) = child
+                        && !text.trim().is_empty()
+                    {
+                        push_unique_token(found, text);
+                    }
                     *child = GqlValue::String(String::new());
                 } else {
-                    sanitize_issuing_entry(child, config);
+                    sanitize_issuing_entry(child, config, found);
                 }
             }
         }
         GqlValue::List(items) => {
             for item in items {
-                sanitize_issuing_entry(item, config);
+                sanitize_issuing_entry(item, config, found);
             }
         }
-        GqlValue::String(text) if crate::util::is_opaque_token_shape(text) => text.clear(),
+        GqlValue::String(text)
+            if crate::util::is_opaque_token_shape(text)
+                || found.iter().any(|token| token == text) =>
+        {
+            text.clear();
+        }
         _ => {}
     }
 }
 
-/// Blanks every string equal to a found token, anywhere in the body.
+/// Blanks every string equal to a found token in a non-issuing entry.
 fn blank_copies(value: &mut GqlValue, tokens: &[String]) {
     match value {
         GqlValue::Object(object) => {
@@ -433,53 +627,4 @@ fn blank_copies(value: &mut GqlValue, tokens: &[String]) {
         GqlValue::String(text) if tokens.iter().any(|token| token == text) => text.clear(),
         _ => {}
     }
-}
-
-/// Response keys of the selected issuing fields: the explicit response key,
-/// or the schema field name when the response contains it. Empty means the
-/// issuing entries cannot be told apart, and every top-level entry is treated
-/// as one.
-fn issuing_response_keys<'a>(
-    object: &async_graphql::indexmap::IndexMap<async_graphql::Name, GqlValue>,
-    selected_fields: &'a [GraphqlTopLevelField],
-    field_names: &[String],
-) -> Vec<&'a str> {
-    let explicit = selected_response_keys(selected_fields, field_names);
-    if !explicit.is_empty() {
-        return explicit;
-    }
-    selected_fields
-        .iter()
-        .filter(|field| field_names.iter().any(|name| name == &field.schema_field))
-        .map(|field| field.schema_field.as_str())
-        .filter(|key| object.contains_key(*key))
-        .collect()
-}
-
-fn candidate_response_entries<'a>(
-    data: &'a GqlValue,
-    selected_fields: &'a [GraphqlTopLevelField],
-    field_names: &[String],
-) -> Box<dyn Iterator<Item = &'a GqlValue> + 'a> {
-    let GqlValue::Object(object) = data else {
-        return Box::new(std::iter::empty());
-    };
-
-    let response_keys = issuing_response_keys(object, selected_fields, field_names);
-    if response_keys.is_empty() {
-        Box::new(object.values())
-    } else {
-        Box::new(response_keys.into_iter().filter_map(|key| object.get(key)))
-    }
-}
-
-fn selected_response_keys<'a>(
-    selected_fields: &'a [GraphqlTopLevelField],
-    field_names: &[String],
-) -> Vec<&'a str> {
-    selected_fields
-        .iter()
-        .filter(|field| field_names.iter().any(|name| name == &field.schema_field))
-        .filter_map(|field| field.response_key.as_deref())
-        .collect()
 }

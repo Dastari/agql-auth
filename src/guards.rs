@@ -490,7 +490,10 @@ impl Guard for RequireChannelScheme {
 }
 
 fn user_from_ctx(ctx: &Context<'_>, allow_delegated: bool) -> GraphqlResult<AuthUser> {
-    let user = crate::auth_user_from_ctx_strict(ctx)?;
+    let user = match crate::principal_from_ctx_strict(ctx)? {
+        AuthPrincipal::User(user) => user,
+        AuthPrincipal::ApiToken(_) => return Err(AuthError::Forbidden.extend()),
+    };
     if !allow_delegated && user.token_claims.is_delegated() {
         return Err(AuthError::Forbidden.extend());
     }

@@ -29,9 +29,11 @@ with multiple systems increases blast radius.
 `AuthConfig::with_hs256_secret(secret)` is equivalent and can be used when the
 signing mode should be explicit.
 
-`AuthConfig.jwt_secret` remains public for source compatibility, but it is now a
-legacy mirror. `AuthConfig.jwt_signing` is authoritative; use
-`set_jwt_signing` instead of mutating `jwt_secret` directly.
+`AuthConfig.jwt_signing` is the single authoritative signing configuration; use
+`AuthConfig::with_hs256_secret`, `AuthConfig::with_rs256_pem`, or
+`AuthConfig::set_jwt_signing` to configure or replace signing key material.
+Dropping `AuthConfig` or `JwtSigningConfig` zeroizes the HS256 secret or RS256
+private key PEM.
 
 ## RS256
 

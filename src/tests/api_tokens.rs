@@ -197,3 +197,208 @@ async fn api_token_service_can_inject_principal_for_graphql_guards() {
         "svc-inventory"
     );
 }
+
+#[tokio::test]
+async fn issuing_api_token_validates_and_deduplicates_scopes_and_fields() {
+    let store = MemoryApiTokenStore::default();
+    let service = ApiTokenService::new(Arc::new(store.clone()));
+
+    // Valid duplicate scopes are deduplicated in first-seen order.
+    let dedup_req = ApiTokenIssueRequest::new(
+        "inventory sync",
+        "svc-inventory",
+        ApiTokenPrincipalKind::service(),
+        Duration::days(1),
+    )
+    .with_scopes(["service.write", "service.read", "service.write"]);
+    let issued = service.issue_token(dedup_req).await.unwrap();
+    assert_eq!(issued.scopes, vec!["service.write", "service.read"]);
+    let stored = store.get_by_raw_token(&issued.token).unwrap();
+    assert_eq!(stored.scopes, vec!["service.write", "service.read"]);
+
+    // Invalid scope values are rejected.
+    for bad_scope in [
+        "",
+        " ",
+        "service read",
+        "service\tread",
+        "service\nread",
+        "service\"read",
+        "service\\read",
+        "servíce.read",
+    ] {
+        let req = ApiTokenIssueRequest::new(
+            "inventory sync",
+            "svc-inventory",
+            ApiTokenPrincipalKind::service(),
+            Duration::days(1),
+        )
+        .with_scopes([bad_scope]);
+        assert!(
+            matches!(
+                service.issue_token(req).await,
+                Err(AuthError::InvalidConfiguration(_))
+            ),
+            "scope {bad_scope:?} should be rejected"
+        );
+    }
+
+    // Over-long scope and too many scopes are rejected.
+    let too_long_scope = "a".repeat(MAX_ACCESS_TOKEN_SCOPE_LENGTH + 1);
+    assert!(matches!(
+        service
+            .issue_token(
+                ApiTokenIssueRequest::new(
+                    "inventory sync",
+                    "svc-inventory",
+                    ApiTokenPrincipalKind::service(),
+                    Duration::days(1),
+                )
+                .with_scopes([too_long_scope]),
+            )
+            .await,
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+    let too_many_scopes: Vec<String> = (0..=MAX_ACCESS_TOKEN_SCOPES)
+        .map(|i| format!("s{i}"))
+        .collect();
+    assert!(matches!(
+        service
+            .issue_token(
+                ApiTokenIssueRequest::new(
+                    "inventory sync",
+                    "svc-inventory",
+                    ApiTokenPrincipalKind::service(),
+                    Duration::days(1),
+                )
+                .with_scopes(too_many_scopes),
+            )
+            .await,
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+
+    // Control characters and surrounding whitespace in display_name, subject, and principal_kind are rejected.
+    for bad in ["", "  ", " leading", "trailing ", "bad\nval", "bad\0val"] {
+        let bad_name = ApiTokenIssueRequest::new(
+            bad,
+            "svc-inventory",
+            ApiTokenPrincipalKind::service(),
+            Duration::days(1),
+        );
+        let bad_subject = ApiTokenIssueRequest::new(
+            "inventory sync",
+            bad,
+            ApiTokenPrincipalKind::service(),
+            Duration::days(1),
+        );
+        let bad_kind = ApiTokenIssueRequest::new(
+            "inventory sync",
+            "svc-inventory",
+            ApiTokenPrincipalKind::new(bad),
+            Duration::days(1),
+        );
+        for req in [bad_name, bad_subject, bad_kind] {
+            assert!(
+                matches!(
+                    service.issue_token(req).await,
+                    Err(AuthError::InvalidConfiguration(_))
+                ),
+                "field value {bad:?} should be rejected"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn api_token_service_inject_http_auth_uses_configured_scope_matcher() {
+    let store = MemoryApiTokenStore::default();
+    let req_with_wildcard = ApiTokenIssueRequest::new(
+        "wildcard service",
+        "svc-wildcard",
+        ApiTokenPrincipalKind::service(),
+        Duration::days(1),
+    )
+    .with_scopes(["service.*"]);
+    let exact_service = ApiTokenService::new(Arc::new(store.clone()));
+    let issued = exact_service.issue_token(req_with_wildcard).await.unwrap();
+    let schema = Schema::build(PrincipalQuery, EmptyMutation, EmptySubscription).finish();
+
+    // Default ExactScopeMatch denies wildcard grant for `service.write`.
+    let exact_req = exact_service
+        .inject_http_auth(
+            Request::new("{ principalSubject }"),
+            Some(&format!("Bearer {}", issued.token)),
+            metadata(),
+        )
+        .await
+        .unwrap();
+    let exact_res = schema.execute(exact_req).await;
+    assert_eq!(exact_res.errors.len(), 1);
+    assert_eq!(
+        exact_res.errors[0].extensions.as_ref().unwrap().get("code"),
+        Some(&async_graphql::Value::from("FORBIDDEN"))
+    );
+
+    // Configured HierarchicalScopeMatch injects AuthRuntime and allows `service.*` -> `service.write`.
+    let hierarchical_service = ApiTokenService::new(Arc::new(store))
+        .with_scope_matcher(Arc::new(HierarchicalScopeMatch::with_defaults()));
+    let hier_req = hierarchical_service
+        .inject_http_auth(
+            Request::new("{ principalSubject }"),
+            Some(&format!("Bearer {}", issued.token)),
+            metadata(),
+        )
+        .await
+        .unwrap();
+    let hier_res = schema.execute(hier_req).await;
+    assert!(hier_res.errors.is_empty(), "{:?}", hier_res.errors);
+    assert_eq!(
+        hier_res.data.into_json().unwrap()["principalSubject"],
+        "svc-wildcard"
+    );
+}
+
+#[tokio::test]
+async fn authenticate_token_samples_clock_once() {
+    #[derive(Debug)]
+    struct SteppingClock {
+        base: OffsetDateTime,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Clock for SteppingClock {
+        fn now(&self) -> OffsetDateTime {
+            let step = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.base + Duration::seconds(10 * step as i64)
+        }
+    }
+
+    let store = MemoryApiTokenStore::default();
+    let base = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
+    let issuer =
+        ApiTokenService::new(Arc::new(store.clone())).with_clock(Arc::new(FixedClock::new(base)));
+    let issued = issuer
+        .issue_token(ApiTokenIssueRequest::new(
+            "short token",
+            "svc-short",
+            ApiTokenPrincipalKind::service(),
+            Duration::seconds(5),
+        ))
+        .await
+        .unwrap();
+
+    let clock = Arc::new(SteppingClock {
+        base: base + Duration::seconds(2),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let auth_service = ApiTokenService::new(Arc::new(store.clone())).with_clock(clock.clone());
+    auth_service
+        .authenticate_token(&issued.token, metadata())
+        .await
+        .unwrap();
+
+    assert_eq!(clock.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let stored = store.get_by_raw_token(&issued.token).unwrap();
+    assert_eq!(stored.last_used_at, Some(base + Duration::seconds(2)));
+    assert!(stored.last_used_at.unwrap() < stored.expires_at);
+}
