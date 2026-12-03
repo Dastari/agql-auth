@@ -4,9 +4,10 @@ use serde::Serialize;
 use serde_json::{Value as JsonValue, json};
 use time::OffsetDateTime;
 
+#[cfg(feature = "password")]
+use super::stored_user;
 use super::{
-    MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata, stored_user,
-    test_auth_service,
+    MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata, test_auth_service,
 };
 use crate::*;
 
@@ -261,6 +262,7 @@ fn legacy_access_tokens_without_scopes_decode_to_empty_scopes() {
     assert!(decoded.scopes.is_empty());
 }
 
+#[cfg(feature = "password")]
 #[tokio::test]
 async fn scope_helpers_support_exact_matches_only() {
     let user_store = MemoryUserStore::default();

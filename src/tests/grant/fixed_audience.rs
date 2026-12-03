@@ -7,8 +7,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::Value as JsonValue;
 
+use super::super::TEST_HS256_SECRET;
 use super::super::jwt_signing::{RSA_PRIVATE_KEY_A, RSA_PRIVATE_KEY_B, RSA_PUBLIC_KEY_B};
-use super::super::{TEST_HS256_SECRET, metadata};
+#[cfg(feature = "password")]
+use super::super::metadata;
 use super::*;
 
 const NORMAL: &str = "agql-auth-clients";
@@ -282,34 +284,39 @@ async fn facade_shares_the_exact_signer_keys_and_abuse_state_of_its_owner() {
     );
 
     // A lockout recorded through the owner is the state the facade's owner reads.
-    for _ in 0..2 {
+    #[cfg(feature = "password")]
+    {
+        for _ in 0..2 {
+            assert!(matches!(
+                owner.login("nobody", "wrong-password", metadata()).await,
+                Err(AuthError::InvalidCredentials)
+            ));
+        }
         assert!(matches!(
             owner.login("nobody", "wrong-password", metadata()).await,
-            Err(AuthError::InvalidCredentials)
+            Err(AuthError::AuthLocked { .. })
+        ));
+        let keys = shared.rate_limit_keys(
+            AuthRateLimitFlow::PasswordLogin,
+            Some("nobody"),
+            &metadata(),
+        );
+        assert!(
+            rate_store
+                .find_auth_rate_limit_state(&keys[0])
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(matches!(
+            shared
+                .reject_if_rate_limited(&shared.config.rate_limits.credential, &keys)
+                .await,
+            Err(AuthError::AuthLocked { .. })
         ));
     }
-    assert!(matches!(
-        owner.login("nobody", "wrong-password", metadata()).await,
-        Err(AuthError::AuthLocked { .. })
-    ));
-    let keys = shared.rate_limit_keys(
-        AuthRateLimitFlow::PasswordLogin,
-        Some("nobody"),
-        &metadata(),
-    );
-    assert!(
-        rate_store
-            .find_auth_rate_limit_state(&keys[0])
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(matches!(
-        shared
-            .reject_if_rate_limited(&shared.config.rate_limits.credential, &keys)
-            .await,
-        Err(AuthError::AuthLocked { .. })
-    ));
+    #[cfg(not(feature = "password"))]
+    let _ = &rate_store;
 }
 
 #[test]

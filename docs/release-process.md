@@ -44,12 +44,20 @@ lanes and the protected release gate when maintaining workflows, following
    `scripts/check-package-release-policy.sh`,
    `python3 -m unittest discover -s scripts -p 'test_*.py'`, and
    `cargo fmt --all -- --check`.
-4. Run `cargo clippy --locked --all-targets -- -D warnings`,
-   `cargo test --locked`, and `RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps`.
-   The crate has no Cargo features and `scripts/release.py` refuses to release
-   one, so a separate `--no-default-features` lane would repeat the default
-   lane. Adding a feature requires restoring an explicit validation matrix.
-   Never substitute `--all-features`. Run `cargo audit` (cargo-audit 0.22.2);
+4. Run the explicit Cargo feature validation matrix (never substitute `--all-features`):
+   - `cargo clippy --locked --no-default-features --all-targets -- -D warnings`,
+     `cargo test --locked --no-default-features`, and
+     `RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-default-features --no-deps`.
+   - For each optional feature in `graphql`, `password`, `totp`, `oidc`, `oauth2`,
+     and `api-tokens`:
+     `cargo clippy --locked --no-default-features --features <feature> --all-targets -- -D warnings`
+     and `cargo test --locked --no-default-features --features <feature>`.
+   - Default features: `cargo clippy --locked --all-targets -- -D warnings`,
+     `cargo test --locked`, and `RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps`.
+   `scripts/release.py` verifies that declared Cargo features match this matrix
+   and that `async-graphql` remains optional with `default-features = false`.
+   Adding or changing a feature requires updating `scripts/release.py` and the
+   explicit CI lanes together. Run `cargo audit` (cargo-audit 0.22.2);
    any ignored advisory needs a disposition in
    [dependency advisories](dependency-advisories.md).
 5. Run `cargo semver-checks --baseline-rev "$(python3 scripts/release.py baseline)"

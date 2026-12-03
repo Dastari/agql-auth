@@ -2,6 +2,7 @@
 use std::sync::{Arc, atomic::Ordering};
 
 use argon2::password_hash::PasswordHash;
+#[cfg(feature = "graphql")]
 use async_graphql::ErrorExtensions;
 use async_trait::async_trait;
 use time::{Duration, OffsetDateTime};
@@ -148,11 +149,14 @@ pub(super) async fn rejection_contract<S: AuthRateLimitStore + 'static>(store: A
             .unwrap_err();
         assert!(matches!(blocked, AuthError::AuthThrottled { .. }));
         assert_eq!(blocked.public_code(), "RATE_LIMITED");
-        let gql = blocked.extend();
-        assert_eq!(
-            gql.extensions.unwrap().get("retryAfterSeconds"),
-            Some(&async_graphql::Value::from(10))
-        );
+        #[cfg(feature = "graphql")]
+        {
+            let gql = blocked.extend();
+            assert_eq!(
+                gql.extensions.unwrap().get("retryAfterSeconds"),
+                Some(&async_graphql::Value::from(10))
+            );
+        }
         assert_attempts(&*store, &keys, 2).await;
         assert_eq!(auth.password_work.lock().unwrap().len(), 2);
         clock.advance_seconds(10);
@@ -170,6 +174,7 @@ pub(super) async fn rejection_contract<S: AuthRateLimitStore + 'static>(store: A
             .unwrap_err();
         assert!(matches!(locked, AuthError::AuthLocked { .. }));
         assert_eq!(locked.public_code(), "RATE_LIMITED");
+        #[cfg(feature = "graphql")]
         assert_eq!(
             locked.extend().extensions.unwrap().get("retryAfterSeconds"),
             Some(&async_graphql::Value::from(300))
@@ -710,12 +715,15 @@ async fn rejection_store_errors_are_safe_and_issue_no_authority() {
             .unwrap_err();
         assert_eq!(error.public_code(), "AUTH_SERVICE_UNAVAILABLE");
         assert_eq!(error.public_message(), "authentication service unavailable");
-        let graphql = error.extend();
-        assert_eq!(graphql.message, error.public_message());
-        assert_eq!(
-            graphql.extensions.unwrap().get("code"),
-            Some(&async_graphql::Value::from("AUTH_SERVICE_UNAVAILABLE"))
-        );
+        #[cfg(feature = "graphql")]
+        {
+            let graphql = error.extend();
+            assert_eq!(graphql.message, error.public_message());
+            assert_eq!(
+                graphql.extensions.unwrap().get("code"),
+                Some(&async_graphql::Value::from("AUTH_SERVICE_UNAVAILABLE"))
+            );
+        }
         assert!(
             error
                 .internal_detail()
@@ -752,12 +760,16 @@ async fn disabled_work_and_public_error_are_preserved_without_rate_limits() {
             .await
             .unwrap_err();
         assert_eq!(error.public_code(), code);
-        let graphql = error.extend();
-        assert_eq!(graphql.message, message);
-        assert_eq!(
-            graphql.extensions.unwrap().get("code"),
-            Some(&async_graphql::Value::from(code))
-        );
+        assert_eq!(error.public_message(), message);
+        #[cfg(feature = "graphql")]
+        {
+            let graphql = error.extend();
+            assert_eq!(graphql.message, message);
+            assert_eq!(
+                graphql.extensions.unwrap().get("code"),
+                Some(&async_graphql::Value::from(code))
+            );
+        }
     }
     assert_eq!(auth.password_work.lock().unwrap().len(), 2);
     assert_no_authority(&auth, &refresh);

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+#[cfg(feature = "graphql")]
 use async_graphql::{EmptyMutation, EmptySubscription, Object, Request, Schema};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::{Value as JsonValue, json};
@@ -7,7 +8,9 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::jwt_signing::{RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A};
-use super::{MemoryApiTokenStore, MemoryRefreshTokenStore, MemoryUserStore, metadata};
+#[cfg(all(feature = "graphql", feature = "api-tokens"))]
+use super::{MemoryApiTokenStore, metadata};
+use super::{MemoryRefreshTokenStore, MemoryUserStore};
 use crate::*;
 
 const THUMBPRINT: &str = "bwcK0esc3ACC3DB2Y5_lESsXE8o9ltc05O89jdN-dg2";
@@ -157,6 +160,7 @@ fn confirmation_is_checked_whenever_material_is_presented() {
     );
 }
 
+#[cfg(feature = "graphql")]
 #[tokio::test]
 async fn injection_with_confirmation_checks_the_binding() {
     let validator = validator(ClaimRequirements::tenant_jti_and_cnf());
@@ -219,8 +223,10 @@ fn metadata_confirmation_check_is_exact() {
     assert!(!debug.contains(THUMBPRINT));
 }
 
+#[cfg(feature = "graphql")]
 struct Query;
 
+#[cfg(feature = "graphql")]
 #[Object]
 impl Query {
     #[graphql(guard = "RequireAuth::new()")]
@@ -229,8 +235,10 @@ impl Query {
     }
 }
 
+#[cfg(feature = "graphql")]
 struct DelegatedQuery;
 
+#[cfg(feature = "graphql")]
 #[Object]
 impl DelegatedQuery {
     #[graphql(guard = "RequireScope::new(\"orders.read\").allow_delegated()")]
@@ -255,6 +263,7 @@ impl DelegatedQuery {
 }
 
 // a guard may explicitly admit delegated tokens.
+#[cfg(feature = "graphql")]
 #[tokio::test]
 async fn guards_admit_delegated_tokens_only_when_opted_in() {
     let schema = Schema::build(DelegatedQuery, EmptyMutation, EmptySubscription).finish();
@@ -306,82 +315,85 @@ async fn cnf_bound_token_cannot_downgrade_to_plain_bearer_when_require_cnf_is_fa
         validator.authenticate_bearer(&bound_bearer),
         Err(AuthError::InvalidAccessToken)
     ));
-    assert!(matches!(
-        validator.inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer)),
-        Err(AuthError::InvalidAccessToken)
-    ));
-    assert!(matches!(
-        validator.inject_http_auth_with_confirmation(
-            Request::new("{ ok }"),
-            Some(&bound_bearer),
-            None,
-        ),
-        Err(AuthError::InvalidAccessToken)
-    ));
-    assert!(matches!(
-        validator
-            .authenticate_connection_init_value(&json!({ "Authorization": bound_bearer }), &[]),
-        Err(AuthError::InvalidAccessToken)
-    ));
-    assert!(matches!(
-        validator.authenticate_connection_init_value_with_confirmation(
-            &json!({ "Authorization": bound_bearer }),
-            &[],
-            None,
-        ),
-        Err(AuthError::InvalidAccessToken)
-    ));
-    assert!(matches!(
-        validator.authenticate_connection_init_value_with_confirmation(
-            &json!({ "WsAuth": bound_bearer }),
-            &["WsAuth"],
-            None,
-        ),
-        Err(AuthError::InvalidAccessToken)
-    ));
-
-    // Confirmation-aware paths succeed with matching material and fail on mismatch.
-    assert_eq!(
-        validator
-            .authenticate_connection_init_value_with_confirmation(
+    #[cfg(feature = "graphql")]
+    {
+        assert!(matches!(
+            validator.inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer)),
+            Err(AuthError::InvalidAccessToken)
+        ));
+        assert!(matches!(
+            validator.inject_http_auth_with_confirmation(
+                Request::new("{ ok }"),
+                Some(&bound_bearer),
+                None,
+            ),
+            Err(AuthError::InvalidAccessToken)
+        ));
+        assert!(matches!(
+            validator
+                .authenticate_connection_init_value(&json!({ "Authorization": bound_bearer }), &[]),
+            Err(AuthError::InvalidAccessToken)
+        ));
+        assert!(matches!(
+            validator.authenticate_connection_init_value_with_confirmation(
                 &json!({ "Authorization": bound_bearer }),
                 &[],
-                Some(&presented),
-            )
-            .unwrap()
-            .user_id,
-        "user-1"
-    );
-    assert_eq!(
-        validator
-            .authenticate_connection_init_value_with_confirmation(
+                None,
+            ),
+            Err(AuthError::InvalidAccessToken)
+        ));
+        assert!(matches!(
+            validator.authenticate_connection_init_value_with_confirmation(
                 &json!({ "WsAuth": bound_bearer }),
                 &["WsAuth"],
-                Some(&presented),
-            )
-            .unwrap()
-            .user_id,
-        "user-1"
-    );
-    assert!(matches!(
-        validator.authenticate_connection_init_value_with_confirmation(
-            &json!({ "Authorization": bound_bearer }),
-            &[],
-            Some(&PresentedConfirmation::certificate_thumbprint("wrong")),
-        ),
-        Err(AuthError::InvalidAccessToken)
-    ));
-    assert_eq!(
-        validator
-            .authenticate_connection_init_value_with_confirmation(
-                &json!({ "Authorization": format!("Bearer {unbound}") }),
-                &[],
                 None,
-            )
-            .unwrap()
-            .user_id,
-        "user-1"
-    );
+            ),
+            Err(AuthError::InvalidAccessToken)
+        ));
+
+        // Confirmation-aware paths succeed with matching material and fail on mismatch.
+        assert_eq!(
+            validator
+                .authenticate_connection_init_value_with_confirmation(
+                    &json!({ "Authorization": bound_bearer }),
+                    &[],
+                    Some(&presented),
+                )
+                .unwrap()
+                .user_id,
+            "user-1"
+        );
+        assert_eq!(
+            validator
+                .authenticate_connection_init_value_with_confirmation(
+                    &json!({ "WsAuth": bound_bearer }),
+                    &["WsAuth"],
+                    Some(&presented),
+                )
+                .unwrap()
+                .user_id,
+            "user-1"
+        );
+        assert!(matches!(
+            validator.authenticate_connection_init_value_with_confirmation(
+                &json!({ "Authorization": bound_bearer }),
+                &[],
+                Some(&PresentedConfirmation::certificate_thumbprint("wrong")),
+            ),
+            Err(AuthError::InvalidAccessToken)
+        ));
+        assert_eq!(
+            validator
+                .authenticate_connection_init_value_with_confirmation(
+                    &json!({ "Authorization": format!("Bearer {unbound}") }),
+                    &[],
+                    None,
+                )
+                .unwrap()
+                .user_id,
+            "user-1"
+        );
+    }
 
     // Direct ClaimRequirements validation also refuses `cnf` without presentation.
     let bound_metadata = AccessTokenMetadata {
@@ -424,18 +436,25 @@ async fn auth_service_and_combined_auth_enforce_cnf_with_confirmation_paths() {
         auth.authenticate_bearer(&bound_bearer),
         Err(AuthError::InvalidAccessToken)
     ));
-    assert!(matches!(
-        auth.inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer)),
-        Err(AuthError::InvalidAccessToken)
-    ));
-    assert!(matches!(
-        auth.inject_http_auth_with_confirmation(Request::new("{ ok }"), Some(&bound_bearer), None),
-        Err(AuthError::InvalidAccessToken)
-    ));
-    assert!(matches!(
-        auth.authenticate_connection_init_value(&json!({ "Authorization": bound_bearer }), &[]),
-        Err(AuthError::InvalidAccessToken)
-    ));
+    #[cfg(feature = "graphql")]
+    {
+        assert!(matches!(
+            auth.inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer)),
+            Err(AuthError::InvalidAccessToken)
+        ));
+        assert!(matches!(
+            auth.inject_http_auth_with_confirmation(
+                Request::new("{ ok }"),
+                Some(&bound_bearer),
+                None,
+            ),
+            Err(AuthError::InvalidAccessToken)
+        ));
+        assert!(matches!(
+            auth.authenticate_connection_init_value(&json!({ "Authorization": bound_bearer }), &[]),
+            Err(AuthError::InvalidAccessToken)
+        ));
+    }
 
     // AuthService confirmation-aware paths verify matching proof and reject mismatches.
     assert_eq!(
@@ -454,106 +473,112 @@ async fn auth_service_and_combined_auth_enforce_cnf_with_confirmation_paths() {
         auth.authenticate_bearer_with_confirmation(&bound_bearer, &wrong),
         Err(AuthError::InvalidAccessToken)
     ));
-    let schema = Schema::build(Query, EmptyMutation, EmptySubscription).finish();
-    let injected = auth
-        .inject_http_auth_with_confirmation(
-            Request::new("{ ok }"),
-            Some(&bound_bearer),
-            Some(&presented),
-        )
-        .unwrap();
-    let response = schema.execute(injected).await;
-    assert!(response.errors.is_empty(), "{:?}", response.errors);
-    assert!(
-        auth.authenticate_connection_init_value_with_confirmation(
-            &json!({ "Authorization": bound_bearer }),
-            &[],
-            Some(&presented),
-        )
-        .is_ok()
-    );
-
-    // CombinedAuth works with both AccessTokenValidator and AuthService via AccessTokenAuth.
-    let api_tokens = ApiTokenService::new(Arc::new(MemoryApiTokenStore::default()));
-    let validator = validator(ClaimRequirements::none());
-    let combined_validator = CombinedAuth::new(&validator, &api_tokens);
-    let combined_service = CombinedAuth::new(&auth, &api_tokens);
-
-    for (combined_name, result) in [
-        (
-            "validator plain",
-            combined_validator
-                .inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer), metadata())
-                .await,
-        ),
-        (
-            "validator none",
-            combined_validator
-                .inject_http_auth_with_confirmation(
-                    Request::new("{ ok }"),
-                    Some(&bound_bearer),
-                    metadata(),
-                    None,
-                )
-                .await,
-        ),
-        (
-            "validator wrong",
-            combined_validator
-                .inject_http_auth_with_confirmation(
-                    Request::new("{ ok }"),
-                    Some(&bound_bearer),
-                    metadata(),
-                    Some(&wrong),
-                )
-                .await,
-        ),
-        (
-            "service plain",
-            combined_service
-                .inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer), metadata())
-                .await,
-        ),
-        (
-            "service none",
-            combined_service
-                .inject_http_auth_with_confirmation(
-                    Request::new("{ ok }"),
-                    Some(&bound_bearer),
-                    metadata(),
-                    None,
-                )
-                .await,
-        ),
-    ] {
-        assert!(
-            matches!(result, Err(AuthError::InvalidAccessToken)),
-            "{combined_name} must reject unconfirmed cnf token"
-        );
-    }
-
-    for request in [
-        combined_validator
+    #[cfg(feature = "graphql")]
+    {
+        let schema = Schema::build(Query, EmptyMutation, EmptySubscription).finish();
+        let injected = auth
             .inject_http_auth_with_confirmation(
                 Request::new("{ ok }"),
                 Some(&bound_bearer),
-                metadata(),
                 Some(&presented),
             )
-            .await
-            .unwrap(),
-        combined_service
-            .inject_http_auth_with_confirmation(
-                Request::new("{ ok }"),
-                Some(&bound_bearer),
-                metadata(),
-                Some(&presented),
-            )
-            .await
-            .unwrap(),
-    ] {
-        let response = schema.execute(request).await;
+            .unwrap();
+        let response = schema.execute(injected).await;
         assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert!(
+            auth.authenticate_connection_init_value_with_confirmation(
+                &json!({ "Authorization": bound_bearer }),
+                &[],
+                Some(&presented),
+            )
+            .is_ok()
+        );
+
+        // CombinedAuth works with both AccessTokenValidator and AuthService via AccessTokenAuth.
+        #[cfg(feature = "api-tokens")]
+        {
+            let api_tokens = ApiTokenService::new(Arc::new(MemoryApiTokenStore::default()));
+            let validator = validator(ClaimRequirements::none());
+            let combined_validator = CombinedAuth::new(&validator, &api_tokens);
+            let combined_service = CombinedAuth::new(&auth, &api_tokens);
+
+            for (combined_name, result) in [
+                (
+                    "validator plain",
+                    combined_validator
+                        .inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer), metadata())
+                        .await,
+                ),
+                (
+                    "validator none",
+                    combined_validator
+                        .inject_http_auth_with_confirmation(
+                            Request::new("{ ok }"),
+                            Some(&bound_bearer),
+                            metadata(),
+                            None,
+                        )
+                        .await,
+                ),
+                (
+                    "validator wrong",
+                    combined_validator
+                        .inject_http_auth_with_confirmation(
+                            Request::new("{ ok }"),
+                            Some(&bound_bearer),
+                            metadata(),
+                            Some(&wrong),
+                        )
+                        .await,
+                ),
+                (
+                    "service plain",
+                    combined_service
+                        .inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer), metadata())
+                        .await,
+                ),
+                (
+                    "service none",
+                    combined_service
+                        .inject_http_auth_with_confirmation(
+                            Request::new("{ ok }"),
+                            Some(&bound_bearer),
+                            metadata(),
+                            None,
+                        )
+                        .await,
+                ),
+            ] {
+                assert!(
+                    matches!(result, Err(AuthError::InvalidAccessToken)),
+                    "{combined_name} must reject unconfirmed cnf token"
+                );
+            }
+
+            for request in [
+                combined_validator
+                    .inject_http_auth_with_confirmation(
+                        Request::new("{ ok }"),
+                        Some(&bound_bearer),
+                        metadata(),
+                        Some(&presented),
+                    )
+                    .await
+                    .unwrap(),
+                combined_service
+                    .inject_http_auth_with_confirmation(
+                        Request::new("{ ok }"),
+                        Some(&bound_bearer),
+                        metadata(),
+                        Some(&presented),
+                    )
+                    .await
+                    .unwrap(),
+            ] {
+                let response = schema.execute(request).await;
+                assert!(response.errors.is_empty(), "{:?}", response.errors);
+            }
+        }
     }
 }
 

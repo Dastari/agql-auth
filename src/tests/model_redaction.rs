@@ -19,27 +19,30 @@ fn now() -> OffsetDateTime {
 
 #[test]
 fn stored_credential_records_redact_hashes_in_debug() {
-    let api = StoredApiToken {
-        id: Uuid::new_v4(),
-        token_hash: SECRET.into(),
-        display_name: "display".into(),
-        subject: "svc".into(),
-        principal_kind: ApiTokenPrincipalKind::service(),
-        scopes: vec!["scope.read".into()],
-        audience: Some("api".into()),
-        resource_type: None,
-        resource_id: None,
-        created_at: now(),
-        expires_at: now() + Duration::days(1),
-        last_used_at: None,
-        revoked_at: None,
-        user_agent: None,
-        ip_address: None,
-    };
-    let rendered = format!("{api:?}");
-    assert!(rendered.contains("scope.read") && rendered.contains("svc"));
-    assert_redacted(rendered);
-    assert_redacted(format!("{api:#?}"));
+    #[cfg(feature = "api-tokens")]
+    {
+        let api = StoredApiToken {
+            id: Uuid::new_v4(),
+            token_hash: SECRET.into(),
+            display_name: "display".into(),
+            subject: "svc".into(),
+            principal_kind: ApiTokenPrincipalKind::service(),
+            scopes: vec!["scope.read".into()],
+            audience: Some("api".into()),
+            resource_type: None,
+            resource_id: None,
+            created_at: now(),
+            expires_at: now() + Duration::days(1),
+            last_used_at: None,
+            revoked_at: None,
+            user_agent: None,
+            ip_address: None,
+        };
+        let rendered = format!("{api:?}");
+        assert!(rendered.contains("scope.read") && rendered.contains("svc"));
+        assert_redacted(rendered);
+        assert_redacted(format!("{api:#?}"));
+    }
 
     let user = StoredUser {
         id: "user-1".into(),
@@ -104,17 +107,20 @@ fn issued_one_time_values_redact_plaintext_in_debug() {
     };
     assert_redacted(format!("{issued:?}"));
 
-    let directive = GraphqlRefreshCookieDirective::Set {
-        refresh_token: SECRET.into(),
-        refresh_token_expires_at: "2030-01-01T00:00:00Z".into(),
-    };
-    let rendered = format!("{directive:?}");
-    assert!(rendered.contains("2030-01-01T00:00:00Z"));
-    assert_redacted(rendered);
-    assert_eq!(
-        format!("{:?}", GraphqlRefreshCookieDirective::Clear),
-        "Clear"
-    );
+    #[cfg(feature = "graphql")]
+    {
+        let directive = GraphqlRefreshCookieDirective::Set {
+            refresh_token: SECRET.into(),
+            refresh_token_expires_at: "2030-01-01T00:00:00Z".into(),
+        };
+        let rendered = format!("{directive:?}");
+        assert!(rendered.contains("2030-01-01T00:00:00Z"));
+        assert_redacted(rendered);
+        assert_eq!(
+            format!("{:?}", GraphqlRefreshCookieDirective::Clear),
+            "Clear"
+        );
+    }
 }
 
 #[test]
@@ -154,6 +160,7 @@ fn already_redacted_secret_carriers_stay_redacted() {
             expires_at: now(),
         }
     ));
+    #[cfg(feature = "api-tokens")]
     assert_redacted(format!(
         "{:?}",
         IssuedApiToken {
@@ -184,6 +191,7 @@ fn already_redacted_secret_carriers_stay_redacted() {
             expires_at: now(),
         }
     ));
+    #[cfg(feature = "totp")]
     assert_redacted(format!(
         "{:?}",
         TotpSecret {
@@ -191,6 +199,7 @@ fn already_redacted_secret_carriers_stay_redacted() {
             base32_secret: SECRET.into(),
         }
     ));
+    #[cfg(feature = "totp")]
     assert_redacted(format!(
         "{:?}",
         TotpProvisioning {

@@ -1,5 +1,5 @@
-//! Token-endpoint client authentication shared by [`crate::OidcProvider`] and
-//! [`crate::OAuth2Provider`].
+//! Token-endpoint client authentication shared by `OidcProvider` and
+//! `OAuth2Provider`.
 
 use std::fmt;
 use std::sync::Arc;
@@ -119,8 +119,8 @@ pub struct ClientJwtClaims {
     pub subject: String,
     /// `aud` claim. `None` uses the provider default: for `private_key_jwt`
     /// the authorization server's issuer identifier (the validated discovery
-    /// issuer of a generic [`crate::OidcProvider`], or
-    /// [`crate::OAuth2ProviderConfig::issuer`] when set), and otherwise the
+    /// issuer of a generic `OidcProvider`, or `OAuth2ProviderConfig::issuer`
+    /// when set), and otherwise the
     /// token endpoint URL. Microsoft Entra providers use the token endpoint,
     /// as Microsoft documents. Sign in with Apple requires
     /// `https://appleid.apple.com`.

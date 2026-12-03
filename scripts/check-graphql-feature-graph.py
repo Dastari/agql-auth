@@ -36,5 +36,10 @@ else:
 auth = [p for p in reachable if packages[p]["name"] == "agql-auth"]
 assert len(auth) == 1, "expected one Auth source identity"
 edge = [d for d in packages[auth[0]]["dependencies"] if d["name"] == "async-graphql"]
-assert len(edge) == 1 and not edge[0]["uses_default_features"] and not edge[0]["features"], edge
+assert (
+    len(edge) == 1
+    and edge[0]["optional"]
+    and not edge[0]["uses_default_features"]
+    and not edge[0]["features"]
+), edge
 print(f"{args.lane}: {len(reachable)} activated packages; async-graphql features={sorted(features)}; Auth contributes no defaults/named features")

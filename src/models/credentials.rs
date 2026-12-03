@@ -401,7 +401,8 @@ impl LoginChallengeOptions {
 
 /// Principal and delivery channel a login-challenge verification requires.
 ///
-/// Pass this to [`crate::AuthService::verify_login_challenge_for`] when the
+/// Pass this to `AuthService::verify_login_challenge_for` (available with the
+/// `password` feature) when the
 /// host already knows who is completing the challenge, such as a second factor
 /// after a password or a step-up for the current session, or when the flow
 /// accepts only one delivery channel. Values are compared exactly with the
@@ -457,6 +458,7 @@ impl LoginChallengeExpectation {
     }
 
     /// Returns whether a stored challenge satisfies every set value.
+    #[cfg(feature = "password")]
     pub(crate) fn matches(&self, challenge: &StoredLoginChallenge) -> bool {
         self.principal
             .as_ref()
@@ -528,6 +530,7 @@ pub struct VerifiedLoginChallenge {
 }
 
 /// Generated TOTP secret.
+#[cfg(feature = "totp")]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TotpSecret {
@@ -537,6 +540,7 @@ pub struct TotpSecret {
     pub base32_secret: String,
 }
 
+#[cfg(feature = "totp")]
 impl TotpSecret {
     /// Creates a TOTP secret from raw bytes and their base32 encoding.
     pub fn new(raw_secret: Vec<u8>, base32_secret: impl Into<String>) -> Self {
@@ -552,6 +556,7 @@ impl TotpSecret {
     }
 }
 
+#[cfg(feature = "totp")]
 impl fmt::Debug for TotpSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TotpSecret")
@@ -561,6 +566,7 @@ impl fmt::Debug for TotpSecret {
     }
 }
 
+#[cfg(feature = "totp")]
 impl Drop for TotpSecret {
     fn drop(&mut self) {
         self.zeroize_secrets();
@@ -568,6 +574,7 @@ impl Drop for TotpSecret {
 }
 
 /// TOTP provisioning details for authenticator apps.
+#[cfg(feature = "totp")]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TotpProvisioning {
@@ -581,6 +588,7 @@ pub struct TotpProvisioning {
     pub uri: String,
 }
 
+#[cfg(feature = "totp")]
 impl fmt::Debug for TotpProvisioning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TotpProvisioning")
@@ -592,6 +600,7 @@ impl fmt::Debug for TotpProvisioning {
     }
 }
 
+#[cfg(feature = "totp")]
 impl TotpProvisioning {
     pub(crate) fn zeroize_secrets(&mut self) {
         self.secret.zeroize();
@@ -599,6 +608,7 @@ impl TotpProvisioning {
     }
 }
 
+#[cfg(feature = "totp")]
 impl Drop for TotpProvisioning {
     fn drop(&mut self) {
         self.zeroize_secrets();
@@ -606,6 +616,7 @@ impl Drop for TotpProvisioning {
 }
 
 /// TOTP generation and validation options.
+#[cfg(feature = "totp")]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -618,6 +629,7 @@ pub struct TotpOptions {
     pub allowed_skew: u64,
 }
 
+#[cfg(feature = "totp")]
 impl Default for TotpOptions {
     fn default() -> Self {
         Self {
@@ -628,6 +640,7 @@ impl Default for TotpOptions {
     }
 }
 
+#[cfg(feature = "totp")]
 impl TotpOptions {
     /// Creates default TOTP options (6 digits, 30-second period, skew of 1 step).
     pub fn new() -> Self {

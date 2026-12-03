@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+#[cfg(feature = "graphql")]
 use async_graphql::{Context, EmptyMutation, EmptySubscription, Object, Request, Schema};
 use time::{Duration, OffsetDateTime};
 
@@ -7,8 +8,10 @@ use super::{MemoryApiTokenStore, metadata};
 use crate::util::hash_api_token;
 use crate::*;
 
+#[cfg(feature = "graphql")]
 struct PrincipalQuery;
 
+#[cfg(feature = "graphql")]
 #[Object]
 impl PrincipalQuery {
     #[graphql(guard = "RequirePrincipalScope::new(\"service.write\")")]
@@ -173,6 +176,7 @@ async fn auth_principal_helpers_support_user_and_api_token_principals() {
     assert!(principal.as_user().is_none());
 }
 
+#[cfg(feature = "graphql")]
 #[tokio::test]
 async fn api_token_service_can_inject_principal_for_graphql_guards() {
     let store = MemoryApiTokenStore::default();
@@ -309,6 +313,7 @@ async fn issuing_api_token_validates_and_deduplicates_scopes_and_fields() {
     }
 }
 
+#[cfg(feature = "graphql")]
 #[tokio::test]
 async fn api_token_service_inject_http_auth_uses_configured_scope_matcher() {
     let store = MemoryApiTokenStore::default();

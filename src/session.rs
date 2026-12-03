@@ -18,7 +18,7 @@ pub enum AuthMethod {
     Oidc,
     /// Microsoft Entra ID OIDC login flow.
     MicrosoftOidc,
-    /// OAuth 2.0 userinfo login flow ([`crate::OAuth2Provider`]).
+    /// OAuth 2.0 userinfo login flow (`OAuth2Provider`, requires the `oauth2` feature).
     OAuth2,
 }
 

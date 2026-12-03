@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+#[cfg(feature = "graphql")]
 use async_graphql::{Context, EmptyMutation, EmptySubscription, Object, Request, Schema};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::{Value as JsonValue, json};
@@ -37,6 +38,7 @@ fn validator_current_time_tracks_its_injected_validation_clock() {
     }
 }
 
+#[cfg(feature = "graphql")]
 struct ValidatorQuery;
 
 #[test]
@@ -58,6 +60,7 @@ fn validator_rejects_unrepresentable_time_claims_without_panicking() {
     }
 }
 
+#[cfg(feature = "graphql")]
 #[Object]
 impl ValidatorQuery {
     async fn auth_subject(&self, ctx: &Context<'_>) -> String {
@@ -206,6 +209,7 @@ async fn hs256_validator_requires_explicit_acceptance() {
     assert_eq!(decoded.user_id, "user-1");
 }
 
+#[cfg(feature = "graphql")]
 #[tokio::test]
 async fn validator_injects_auth_runtime_and_rejects_bad_tokens() {
     let auth = auth_service(rs256_config());
@@ -282,6 +286,7 @@ async fn validator_supports_static_jwks_json() {
     assert_eq!(decoded.user_id, "user-1");
 }
 
+#[cfg(feature = "graphql")]
 #[tokio::test]
 async fn validator_authenticates_connection_init_authorization_keys() {
     let auth = auth_service(rs256_config());

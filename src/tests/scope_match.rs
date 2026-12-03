@@ -1,5 +1,7 @@
+#[cfg(feature = "graphql")]
 use std::sync::Arc;
 
+#[cfg(feature = "graphql")]
 use async_graphql::{EmptyMutation, EmptySubscription, Object, Request, Schema};
 
 use crate::*;
@@ -461,6 +463,7 @@ fn partial_segment_wildcard_exact_only_pattern_does_not_emit_warning() {
     assert!(matcher.validation_warnings().is_empty());
 }
 
+#[cfg(feature = "graphql")]
 #[tokio::test]
 async fn graphql_guards_use_runtime_matcher_when_present() {
     let schema = Schema::build(MatcherQuery, EmptyMutation, EmptySubscription).finish();
@@ -494,8 +497,10 @@ async fn graphql_guards_use_runtime_matcher_when_present() {
     );
 }
 
+#[cfg(feature = "graphql")]
 struct MatcherQuery;
 
+#[cfg(feature = "graphql")]
 #[Object]
 impl MatcherQuery {
     #[graphql(guard = "RequireScope::new(\"orders.items.read\")")]

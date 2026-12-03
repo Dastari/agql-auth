@@ -2,19 +2,24 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::thread;
 
+#[cfg(all(feature = "graphql", feature = "password"))]
 use async_graphql::{Context, EmptyMutation, EmptySubscription, Object, Request, Schema};
-use serde_json::{Value as JsonValue, json};
+#[cfg(feature = "graphql")]
+use serde_json::Value as JsonValue;
+use serde_json::json;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::token_decode::AccessTokenClaims;
-use crate::util::{
-    dedupe_stable, encode_hex, extract_connection_init_token, strip_bearer_prefix_with_mode,
-};
+#[cfg(feature = "graphql")]
+use crate::util::extract_connection_init_token;
+use crate::util::{dedupe_stable, encode_hex, strip_bearer_prefix_with_mode};
 use crate::*;
 
 use super::validator::rs256_config;
-use super::{MemoryRefreshTokenStore, MemoryUserStore, metadata, stored_user, test_auth_service};
+use super::{MemoryRefreshTokenStore, MemoryUserStore};
+#[cfg(all(feature = "graphql", feature = "password"))]
+use super::{metadata, stored_user, test_auth_service};
 
 fn rs256_jwks_json() -> String {
     AuthService::new(
@@ -197,8 +202,10 @@ fn auth_principal_is_boxed_and_principal_ref_matches_owned() {
     assert_eq!(api_ref.to_owned_principal(), api_principal);
 }
 
+#[cfg(all(feature = "graphql", feature = "password"))]
 struct PrincipalRefQuery;
 
+#[cfg(all(feature = "graphql", feature = "password"))]
 #[Object]
 impl PrincipalRefQuery {
     #[graphql(guard = "RequirePrincipal::new()")]
@@ -252,6 +259,7 @@ impl PrincipalRefQuery {
     }
 }
 
+#[cfg(all(feature = "graphql", feature = "password"))]
 #[tokio::test]
 async fn principal_ref_helpers_static_guards_and_auth_service_injection_work() {
     let schema = Schema::build(PrincipalRefQuery, EmptyMutation, EmptySubscription).finish();
@@ -590,8 +598,11 @@ fn bearer_strip_and_connection_init_token_borrow_without_whitespace() {
         Err(AuthError::InvalidBearerToken)
     ));
 
-    let payload: JsonValue = json!({ "authorization": "Bearer abc.def.ghi" });
-    let extracted = extract_connection_init_token(&payload, BearerParseMode::RequireBearer)
-        .expect("should extract borrowed token");
-    assert_eq!(extracted, "abc.def.ghi");
+    #[cfg(feature = "graphql")]
+    {
+        let payload: JsonValue = json!({ "authorization": "Bearer abc.def.ghi" });
+        let extracted = extract_connection_init_token(&payload, BearerParseMode::RequireBearer)
+            .expect("should extract borrowed token");
+        assert_eq!(extracted, "abc.def.ghi");
+    }
 }

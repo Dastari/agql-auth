@@ -1,5 +1,26 @@
 # Migration Guide
 
+## Optional Cargo features (#69)
+
+`agql-auth` now defines six additive, optional Cargo features — `graphql`,
+`password`, `totp`, `oidc`, `oauth2`, and `api-tokens` — all enabled in
+`default` so existing hosts require zero `Cargo.toml` changes.
+
+Minimal consumers (such as stateless JWT resource servers or `graphql-orm`
+routers) can opt into `default-features = false` and enable only the subsystems
+they need:
+
+```toml
+# Stateless JWT resource server without async-graphql, Argon2, TOTP, or OIDC/OAuth2:
+agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.27.1", default-features = false }
+
+# GraphQL resource server (guards + strict context extractors + JWT validation):
+agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.27.1", default-features = false, features = ["graphql"] }
+```
+
+Enabling `graphql` continues to depend on `async-graphql` with
+`default-features = false` and zero named features.
+
 ## Unreleased (post-0.27.0): public API ergonomics and SemVer hygiene (#68)
 
 This release marks error, channel, configuration, and model types

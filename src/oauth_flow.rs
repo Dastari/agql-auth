@@ -20,7 +20,6 @@ use crate::client_auth::{
 };
 use crate::config::{ClientMetadata, OAuthBrowserBinding, OAuthResponseMode};
 use crate::models::{AuthPayload, ExternalIdentity, OAuthCallbackInput, OAuthLoginState};
-use crate::oidc::ProvisionedExternalUser;
 use crate::oidc_authorization::OidcAuthorizationPolicy;
 use crate::service::{AuthService, SessionIssueRequest};
 use crate::session::{AuthMethod, SessionContext};
@@ -61,12 +60,48 @@ const QUERY_ENCODE_SET: &AsciiSet = &CONTROLS
 
 pub(crate) const ACCEPT_JSON: (&str, &str) = ("Accept", "application/json");
 
+/// Longest accepted provider subject, in bytes.
+pub const MAX_OAUTH2_SUBJECT_LENGTH: usize = 255;
+
+/// Longest kept profile email, in bytes. Longer values are treated as absent
+/// (also for OIDC `email`).
+pub const MAX_OAUTH2_EMAIL_LENGTH: usize = 320;
+
+/// Longest kept profile display name, in bytes. Longer values are treated as
+/// absent (also for OIDC `name` and `preferred_username`).
+pub const MAX_OAUTH2_NAME_LENGTH: usize = 512;
+
+/// Local user resolution returned by an external user provisioner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionedExternalUser {
+    /// Local user ID.
+    pub user_id: String,
+    /// Local roles for the issued session.
+    pub roles: Vec<String>,
+    /// Local scopes for the issued session.
+    pub scopes: Vec<String>,
+    /// Whether to link this external identity when no link exists yet.
+    pub link_external_identity: bool,
+}
+
+impl ProvisionedExternalUser {
+    /// Creates a provisioned external-user result that links by default.
+    pub fn new(user_id: impl Into<String>, roles: Vec<String>, scopes: Vec<String>) -> Self {
+        Self {
+            user_id: user_id.into(),
+            roles,
+            scopes,
+            link_external_identity: true,
+        }
+    }
+}
+
 /// Longest accepted OAuth state lifetime (one hour) for
-/// [`crate::OidcProviderConfig::state_ttl`] and [`crate::OAuth2ProviderConfig::state_ttl`].
+/// `OidcProviderConfig::state_ttl` and `OAuth2ProviderConfig::state_ttl`.
 pub const MAX_OAUTH_STATE_TTL_SECONDS: i64 = 3_600;
 
 #[async_trait]
-/// Minimal HTTP abstraction used by [`crate::OidcProvider`] and [`crate::OAuth2Provider`].
+/// Minimal HTTP abstraction used by `OidcProvider` and `OAuth2Provider`.
 ///
 /// Host applications implement this with their preferred HTTP client. Every
 /// method must request JSON (`Accept: application/json`), return `Err` for a
@@ -179,6 +214,7 @@ pub fn generate_oauth_state() -> String {
 }
 
 /// Generates a random OIDC nonce value.
+#[cfg(feature = "oidc")]
 pub fn generate_oidc_nonce() -> String {
     generate_urlsafe_secret()
 }
@@ -241,14 +277,18 @@ pub(crate) async fn create_and_store_oauth_state<S: OAuthStateStore>(
 
 #[derive(Clone, Copy)]
 pub(crate) enum CallbackFlowKind {
+    #[cfg(feature = "oidc")]
     Oidc,
+    #[cfg(feature = "oauth2")]
     OAuth2,
 }
 
 impl CallbackFlowKind {
     fn callback_error(self, message: &str) -> AuthError {
         match self {
+            #[cfg(feature = "oidc")]
             Self::Oidc => AuthError::OidcCallback(message.to_string()),
+            #[cfg(feature = "oauth2")]
             Self::OAuth2 => AuthError::OAuthCallback(message.to_string()),
         }
     }
@@ -310,11 +350,13 @@ pub(crate) async fn consume_and_validate_callback_state<S: OAuthStateStore + ?Si
     }
 
     match flow {
+        #[cfg(feature = "oidc")]
         CallbackFlowKind::Oidc => {
             if state.nonce.is_empty() {
                 return Err(AuthError::InvalidOAuthState);
             }
         }
+        #[cfg(feature = "oauth2")]
         CallbackFlowKind::OAuth2 => {
             if !state.nonce.is_empty()
                 || state.authorization_policy.is_some()
@@ -647,6 +689,7 @@ pub(crate) fn is_secure_endpoint_url(value: &str) -> bool {
 
 /// Whether `value` is an absolute `https://` endpoint URL without user
 /// information, fragments, backslashes, whitespace or control characters.
+#[cfg(feature = "oidc")]
 pub(crate) fn is_https_endpoint_url(value: &str) -> bool {
     classify_secure_endpoint_url(value) == Some(EndpointScheme::Https)
 }

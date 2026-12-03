@@ -1,6 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+#[cfg(feature = "graphql")]
 use async_graphql::Request;
 use async_trait::async_trait;
 use time::Duration;
@@ -8,8 +9,12 @@ use uuid::Uuid;
 
 use crate::clock::{Clock, SystemClock};
 use crate::config::ClientMetadata;
-use crate::models::{ApiTokenIssueRequest, AuthPrincipal, IssuedApiToken, StoredApiToken};
-use crate::scope_match::{AuthRuntime, ExactScopeMatch, ScopeMatch};
+#[cfg(feature = "graphql")]
+use crate::models::AuthPrincipal;
+use crate::models::{ApiTokenIssueRequest, IssuedApiToken, StoredApiToken};
+#[cfg(feature = "graphql")]
+use crate::scope_match::AuthRuntime;
+use crate::scope_match::{ExactScopeMatch, ScopeMatch};
 use crate::stores::ApiTokenStore;
 use crate::token_decode::valid_scope_set;
 use crate::util::{dedupe_stable, generate_opaque_token, hash_api_token, strip_bearer_prefix};
@@ -147,7 +152,7 @@ where
     }
 
     /// Sets the request-time scope matcher injected into GraphQL request data
-    /// by [`Self::inject_http_auth`].
+    /// by `Self::inject_http_auth` (when the `graphql` feature is enabled).
     pub fn with_scope_matcher(mut self, matcher: Arc<dyn ScopeMatch>) -> Self {
         self.scope_matcher = matcher;
         self
@@ -306,6 +311,7 @@ where
     /// `async-graphql` request when a token is present.
     ///
     /// Passing `None` leaves the request unchanged.
+    #[cfg(feature = "graphql")]
     pub async fn inject_http_auth(
         &self,
         mut request: Request,

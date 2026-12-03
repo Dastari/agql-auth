@@ -2,6 +2,21 @@
 
 ## 0.27.1
 
+### Cargo features
+
+- Added six additive, optional Cargo features — `graphql`, `password`, `totp`,
+  `oidc`, `oauth2`, and `api-tokens` — all enabled in `default` for full
+  backwards compatibility while allowing minimal consumers (such as stateless
+  JWT resource servers) to opt into `default-features = false` and avoid
+  compiling `async-graphql`, `argon2`, `futures-channel`, `sha1`, `hmac`,
+  `data-encoding`, and `percent-encoding` (#69).
+- Preserved `async-graphql = { version = "7", default-features = false, optional = true }`
+  so enabling `graphql` continues to contribute zero `async-graphql` default or
+  named features (#69).
+- Updated `scripts/release.py` and `.github/workflows/ci.yml` to validate the
+  explicit feature matrix (`--no-default-features`, each individual feature,
+  and default features) (#69).
+
 ### Dependencies and security hygiene
 
 - Updated `pin-project-lite` in `Cargo.lock` (and GraphQL feature consumer

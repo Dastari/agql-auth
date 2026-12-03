@@ -1,15 +1,21 @@
 use std::sync::Arc;
 
+#[cfg(feature = "graphql")]
 use async_graphql::Request;
 
+#[cfg(feature = "graphql")]
+use crate::AuthPrincipal;
 use crate::api_tokens::ApiTokenService;
 use crate::claims::PresentedConfirmation;
+#[cfg(feature = "graphql")]
 use crate::config::ClientMetadata;
-use crate::scope_match::{AuthRuntime, ExactScopeMatch, ScopeMatch};
+#[cfg(feature = "graphql")]
+use crate::scope_match::AuthRuntime;
+use crate::scope_match::{ExactScopeMatch, ScopeMatch};
 use crate::stores::{ApiTokenStore, RefreshTokenStore, UserStore};
 use crate::token_decode::BearerParseMode;
 use crate::util::strip_bearer_prefix_with_mode;
-use crate::{AccessTokenValidator, AuthError, AuthPrincipal, AuthResult, AuthService, AuthUser};
+use crate::{AccessTokenValidator, AuthError, AuthResult, AuthService, AuthUser};
 
 /// Access-token authentication surface shared by issuers and resource servers.
 pub trait AccessTokenAuth: Send + Sync {
@@ -179,6 +185,7 @@ where
     ///
     /// User JWTs carrying a `cnf` binding always fail closed here; use
     /// [`Self::inject_http_auth_with_confirmation`].
+    #[cfg(feature = "graphql")]
     pub async fn inject_http_auth(
         &self,
         request: Request,
@@ -194,6 +201,7 @@ where
     /// or proof-of-possession key for this request.
     ///
     /// User JWTs carrying `cnf` always fail closed when `presented` is `None`.
+    #[cfg(feature = "graphql")]
     pub async fn inject_http_auth_with_confirmation(
         &self,
         request: Request,
@@ -229,6 +237,7 @@ where
     }
 }
 
+#[cfg(feature = "graphql")]
 fn inject_user(request: Request, runtime: AuthRuntime, user: AuthUser) -> Request {
     request
         .data(runtime)

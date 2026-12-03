@@ -66,33 +66,39 @@ fn service_rejects_invalid_identity_and_lifetimes_at_construction() {
 #[tokio::test]
 async fn impossible_expiries_fail_before_credential_storage() {
     let auth = test_auth_service(Default::default(), Default::default());
-    let api_store = MemoryApiTokenStore::default();
-    let api = ApiTokenService::new(Arc::new(api_store.clone()));
-    let challenge_store = MemoryLoginChallengeStore::default();
-    assert!(matches!(
-        api.issue_token(ApiTokenIssueRequest::new(
-            "fixture",
-            "fixture",
-            ApiTokenPrincipalKind::service(),
-            Duration::MAX
-        ))
-        .await,
-        Err(AuthError::InvalidConfiguration(_))
-    ));
-    assert!(matches!(
-        auth.create_login_challenge(
-            &challenge_store,
-            "synthetic@example.invalid",
-            LoginChallengeOptions {
-                ttl: Duration::MAX,
-                ..Default::default()
-            }
-        )
-        .await,
-        Err(AuthError::InvalidConfiguration(_))
-    ));
-    assert!(challenge_store.challenges.lock().unwrap().is_empty());
-    assert!(api_store.tokens_by_id.lock().unwrap().is_empty());
+    #[cfg(feature = "api-tokens")]
+    {
+        let api_store = MemoryApiTokenStore::default();
+        let api = ApiTokenService::new(Arc::new(api_store.clone()));
+        assert!(matches!(
+            api.issue_token(ApiTokenIssueRequest::new(
+                "fixture",
+                "fixture",
+                ApiTokenPrincipalKind::service(),
+                Duration::MAX
+            ))
+            .await,
+            Err(AuthError::InvalidConfiguration(_))
+        ));
+        assert!(api_store.tokens_by_id.lock().unwrap().is_empty());
+    }
+    #[cfg(feature = "password")]
+    {
+        let challenge_store = MemoryLoginChallengeStore::default();
+        assert!(matches!(
+            auth.create_login_challenge(
+                &challenge_store,
+                "synthetic@example.invalid",
+                LoginChallengeOptions {
+                    ttl: Duration::MAX,
+                    ..Default::default()
+                }
+            )
+            .await,
+            Err(AuthError::InvalidConfiguration(_))
+        ));
+        assert!(challenge_store.challenges.lock().unwrap().is_empty());
+    }
     assert!(matches!(
         auth.issue_purpose_token(PurposeTokenIssueRequest::new(
             "fixture",

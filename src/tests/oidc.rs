@@ -3,10 +3,12 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use percent_encoding::percent_decode_str;
 use serde_json::{Value as JsonValue, json};
 use time::{Duration, OffsetDateTime};
 
+pub(super) use super::provider_http::{
+    MemoryExternalIdentityStore, MemoryOAuthStateStore, query_pairs,
+};
 use super::{MemoryRefreshTokenStore, MemoryUserStore, metadata, stored_user, test_auth_service};
 use crate::*;
 
@@ -119,109 +121,6 @@ impl OAuthHttpClient for MockOidcHttpClient {
             .unwrap()
             .push((url.to_string(), form.to_vec()));
         Ok(self.post_response.lock().unwrap().clone())
-    }
-}
-
-#[derive(Clone, Default)]
-pub(super) struct MemoryOAuthStateStore {
-    pub(super) states: Arc<Mutex<HashMap<(String, String), OAuthLoginState>>>,
-}
-
-#[async_trait]
-impl OAuthStateStore for MemoryOAuthStateStore {
-    async fn insert_oauth_state(&self, state: OAuthLoginState) -> crate::AuthResult<()> {
-        self.states.lock().unwrap().insert(
-            (state.provider_name.clone(), state.state_hash.clone()),
-            state,
-        );
-        Ok(())
-    }
-
-    async fn consume_oauth_state(
-        &self,
-        provider_name: &str,
-        state_hash: &str,
-        consumed_at: OffsetDateTime,
-    ) -> crate::AuthResult<Option<OAuthLoginState>> {
-        let mut states = self.states.lock().unwrap();
-        let Some(state) = states.get_mut(&(provider_name.to_string(), state_hash.to_string()))
-        else {
-            return Ok(None);
-        };
-
-        if state.consumed_at.is_some() {
-            return Ok(None);
-        }
-
-        let original = state.clone();
-        state.consumed_at = Some(consumed_at);
-        Ok(Some(original))
-    }
-
-    async fn expire_oauth_states(
-        &self,
-        older_than: OffsetDateTime,
-        expired_at: OffsetDateTime,
-    ) -> crate::AuthResult<u64> {
-        let mut expired = 0;
-        for state in self.states.lock().unwrap().values_mut() {
-            if state.expires_at <= older_than && state.consumed_at.is_none() {
-                state.consumed_at = Some(expired_at);
-                expired += 1;
-            }
-        }
-        Ok(expired)
-    }
-}
-
-#[derive(Clone, Default)]
-pub(super) struct MemoryExternalIdentityStore {
-    pub(super) identities: Arc<Mutex<HashMap<(String, String), ExternalIdentity>>>,
-}
-
-#[async_trait]
-impl ExternalIdentityStore for MemoryExternalIdentityStore {
-    async fn find_external_identity(
-        &self,
-        provider_name: &str,
-        external_subject: &str,
-    ) -> crate::AuthResult<Option<ExternalIdentity>> {
-        Ok(self
-            .identities
-            .lock()
-            .unwrap()
-            .get(&(provider_name.to_string(), external_subject.to_string()))
-            .cloned())
-    }
-
-    async fn link_external_identity(&self, identity: ExternalIdentity) -> crate::AuthResult<()> {
-        self.identities.lock().unwrap().insert(
-            (
-                identity.provider_name.clone(),
-                identity.external_subject.clone(),
-            ),
-            identity,
-        );
-        Ok(())
-    }
-
-    async fn update_external_identity_claims_snapshot(
-        &self,
-        provider_name: &str,
-        external_subject: &str,
-        claims_snapshot: JsonValue,
-        updated_at: OffsetDateTime,
-    ) -> crate::AuthResult<()> {
-        if let Some(identity) = self
-            .identities
-            .lock()
-            .unwrap()
-            .get_mut(&(provider_name.to_string(), external_subject.to_string()))
-        {
-            identity.claims_snapshot = claims_snapshot;
-            identity.updated_at = updated_at;
-        }
-        Ok(())
     }
 }
 
@@ -2129,7 +2028,7 @@ async fn id_token_rejects_empty_oversized_and_malformed_sub_tid_and_oid() {
         "\t",
         "sub\nline",
         "sub\u{0000}nul",
-        &"s".repeat(crate::MAX_OAUTH2_SUBJECT_LENGTH + 1),
+        &"s".repeat(crate::oauth_flow::MAX_OAUTH2_SUBJECT_LENGTH + 1),
     ] {
         let result = run_generic_validation_case(|claims, _| {
             claims["sub"] = json!(bad_sub);
@@ -2153,7 +2052,7 @@ async fn id_token_rejects_empty_oversized_and_malformed_sub_tid_and_oid() {
         "tid:colon",
         "tid space",
         "tid\nline",
-        &"t".repeat(crate::MAX_OAUTH2_SUBJECT_LENGTH + 1),
+        &"t".repeat(crate::oauth_flow::MAX_OAUTH2_SUBJECT_LENGTH + 1),
     ] {
         let result = run_generic_validation_case(|claims, _| {
             claims["tid"] = json!(bad_tid);
@@ -2171,7 +2070,7 @@ async fn id_token_rejects_empty_oversized_and_malformed_sub_tid_and_oid() {
         "oid space",
         "oid\nline",
         "oid\u{0000}nul",
-        &"o".repeat(crate::MAX_OAUTH2_SUBJECT_LENGTH + 1),
+        &"o".repeat(crate::oauth_flow::MAX_OAUTH2_SUBJECT_LENGTH + 1),
     ] {
         let result = run_validation_case(|claims, _| {
             claims["oid"] = json!(bad_oid);
@@ -2515,21 +2414,6 @@ pub(super) fn callback_with_code(
 ) -> OAuthCallbackInput {
     OAuthCallbackInput::code_and_state(code, request.state.clone())
         .with_browser_binding(request.browser_binding.clone().expect("browser binding"))
-}
-
-pub(super) fn query_pairs(url: &str) -> Vec<(String, String)> {
-    url.split_once('?')
-        .map(|(_, query)| query)
-        .unwrap_or_default()
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .map(|(key, value)| {
-            (
-                percent_decode_str(key).decode_utf8_lossy().into_owned(),
-                percent_decode_str(value).decode_utf8_lossy().into_owned(),
-            )
-        })
-        .collect()
 }
 
 fn query_values<'a>(pairs: &'a [(String, String)], name: &str) -> Vec<&'a str> {

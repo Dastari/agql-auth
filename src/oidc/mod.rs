@@ -31,15 +31,14 @@ use crate::{OidcAuthorizationOptions, OidcAuthorizationOutcome, OidcAuthorizatio
 use self::discovery::{CachedDiscovery, issuer_template_matches};
 use self::jwks::{CachedJwks, ForcedJwksRefreshState};
 
-pub use self::claims::{
-    ClaimsMapper, ExternalUserProvisioner, MappedClaims, NoopClaimsMapper, ProvisionedExternalUser,
-};
+pub use self::claims::{ClaimsMapper, ExternalUserProvisioner, MappedClaims, NoopClaimsMapper};
 pub use self::discovery::OidcDiscoveryDocument;
 pub(crate) use self::entra::MICROSOFT_CONSUMER_TENANT_ID;
 pub use self::entra::{MicrosoftClaimsMapper, stable_external_subject};
 pub use crate::oauth_flow::{
-    MAX_OAUTH_STATE_TTL_SECONDS, OAuthHttpClient, PkcePair, generate_oauth_state,
-    generate_oidc_nonce, generate_pkce_pair, hash_oauth_state, pkce_s256_challenge,
+    MAX_OAUTH_STATE_TTL_SECONDS, OAuthHttpClient, PkcePair, ProvisionedExternalUser,
+    generate_oauth_state, generate_oidc_nonce, generate_pkce_pair, hash_oauth_state,
+    pkce_s256_challenge,
 };
 
 /// Result of validating an OIDC callback before local user resolution.

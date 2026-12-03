@@ -1,28 +1,41 @@
+#[cfg(feature = "oidc")]
 use std::fmt;
+#[cfg(feature = "oidc")]
 use std::str::FromStr;
 
+#[cfg(feature = "oidc")]
 use jsonwebtoken::{Algorithm, AlgorithmFamily};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "oidc")]
 use time::Duration;
 
+#[cfg(feature = "oidc")]
 use super::entra::{MICROSOFT_LOGIN_ORIGIN, MICROSOFT_TENANT_TEMPLATE, microsoft_v2_issuer};
+#[cfg(feature = "oidc")]
 use super::zeroize_secret;
+#[cfg(feature = "oidc")]
 use crate::client_auth::{
     ClientJwtSigner, TokenEndpointAuthMethod, validate_client_authentication,
 };
+#[cfg(feature = "oidc")]
 use crate::errors::AuthError;
+#[cfg(feature = "oidc")]
 use crate::oauth_flow::{is_secure_endpoint_url, is_valid_redirect_uri, validate_oauth_scopes};
 
 /// Maximum clock skew accepted by [`OidcProviderConfig::clock_skew`].
+#[cfg(feature = "oidc")]
 pub const MAX_OIDC_CLOCK_SKEW: Duration = Duration::minutes(5);
 /// Maximum cache TTL accepted by [`OidcProviderConfig::jwks_cache_ttl`] and
 /// [`OidcProviderConfig::discovery_cache_ttl`].
+#[cfg(feature = "oidc")]
 pub const MAX_OIDC_CACHE_TTL: Duration = Duration::days(7);
 /// Maximum forced-refresh cooldown accepted by
 /// [`OidcProviderConfig::jwks_forced_refresh_cooldown`].
+#[cfg(feature = "oidc")]
 pub const MAX_OIDC_JWKS_FORCED_REFRESH_COOLDOWN: Duration = Duration::hours(24);
 
 /// Built-in provider behavior for OIDC validation.
+#[cfg(feature = "oidc")]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum OidcProviderKind {
     /// Standards-based OIDC validation without Microsoft-specific tenant rules.
@@ -68,7 +81,7 @@ impl OAuthResponseMode {
 /// random `browser_binding` secret that the host stores in a cookie on the
 /// initiating browser. Only its SHA-256 hash is kept in the one-time state, and
 /// the callback must present the raw value. A callback without it, or with a
-/// different value, is refused with [`AuthError::InvalidOAuthState`] after the
+/// different value, is refused with `AuthError::InvalidOAuthState` after the
 /// state is consumed. This stops login CSRF: an attacker cannot make a victim's
 /// browser complete a flow the attacker started.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,12 +108,13 @@ impl OAuthBrowserBinding {
 /// Provider-agnostic OIDC configuration.
 ///
 /// `Debug` redacts `client_secret` and `client_jwt`.
+#[cfg(feature = "oidc")]
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct OidcProviderConfig {
     /// Stable provider name used in state and external-identity storage. It
-    /// must not be shared with an [`crate::OAuth2Provider`] or another provider.
+    /// must not be shared with an `OAuth2Provider` or another provider.
     pub provider_name: String,
     /// Provider-specific validation behavior.
     pub provider_kind: OidcProviderKind,
@@ -179,6 +193,7 @@ pub struct OidcProviderConfig {
     pub client_jwt: Option<ClientJwtSigner>,
 }
 
+#[cfg(feature = "oidc")]
 impl fmt::Debug for OidcProviderConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OidcProviderConfig")
@@ -221,12 +236,14 @@ impl fmt::Debug for OidcProviderConfig {
     }
 }
 
+#[cfg(feature = "oidc")]
 impl Drop for OidcProviderConfig {
     fn drop(&mut self) {
         zeroize_secret(&mut self.client_secret);
     }
 }
 
+#[cfg(feature = "oidc")]
 impl OidcProviderConfig {
     /// Creates a generic OIDC provider config with `openid profile email`.
     pub fn new(
@@ -647,10 +664,12 @@ impl OidcProviderConfig {
     }
 }
 
+#[cfg(feature = "oidc")]
 pub(super) fn default_rs256_algs() -> Vec<String> {
     vec!["RS256".to_string()]
 }
 
+#[cfg(feature = "oidc")]
 fn is_invalid_oidc_token_element(value: &str) -> bool {
     value.is_empty()
         || value

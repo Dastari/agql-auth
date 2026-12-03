@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
+#[cfg(feature = "graphql")]
 use async_graphql::{Data, Request};
 use jsonwebtoken::{Algorithm, Validation, decode_header};
+#[cfg(feature = "graphql")]
 use serde_json::Value as JsonValue;
 
 use crate::claims::{ClaimRequirements, PresentedConfirmation};
@@ -11,7 +13,9 @@ use crate::keys::{
     AccessTokenKeyResolver, StaticHs256Key, StaticJwksKeySet, StaticRs256Key, is_hmac,
     validate_hs256_secret,
 };
-use crate::scope_match::{AuthRuntime, ExactScopeMatch, ScopeMatch};
+#[cfg(feature = "graphql")]
+use crate::scope_match::AuthRuntime;
+use crate::scope_match::{ExactScopeMatch, ScopeMatch};
 use crate::token_decode::{
     AccessTokenDecodeConfig, BearerParseMode, PurposePolicy, access_token_claims_to_user,
     build_jwt_validation, decode_access_token_claims,
@@ -396,6 +400,7 @@ impl AccessTokenValidator {
         access_token_claims_to_user(claims)
     }
 
+    #[cfg(feature = "graphql")]
     pub(crate) fn authenticate_connection_init_data_with_confirmation(
         &self,
         value: &JsonValue,
@@ -534,6 +539,7 @@ impl AccessTokenValidator {
     /// Injects `AuthUser`, `AuthPrincipal`, and `AuthRuntime` when a token is present.
     ///
     /// Missing auth leaves the request unchanged. Invalid auth returns an error.
+    #[cfg(feature = "graphql")]
     pub fn inject_http_auth(
         &self,
         mut request: Request,
@@ -550,6 +556,7 @@ impl AccessTokenValidator {
     /// Like [`Self::inject_http_auth`], also checking the token's `cnf`
     /// binding against `presented` when the host verified a client
     /// certificate or proof-of-possession key for this request.
+    #[cfg(feature = "graphql")]
     pub fn inject_http_auth_with_confirmation(
         &self,
         mut request: Request,
@@ -574,6 +581,7 @@ impl AccessTokenValidator {
     ///
     /// Tokens carrying a `cnf` binding always fail closed here; use
     /// [`Self::authenticate_connection_init_value_with_confirmation`].
+    #[cfg(feature = "graphql")]
     pub fn authenticate_connection_init_value(
         &self,
         value: &JsonValue,
@@ -588,6 +596,7 @@ impl AccessTokenValidator {
     /// Pass `Some(&presented)` when the host verified a client certificate or
     /// proof-of-possession key for the connection, or `None` when none was
     /// presented (tokens carrying `cnf` always fail closed).
+    #[cfg(feature = "graphql")]
     pub fn authenticate_connection_init_value_with_confirmation(
         &self,
         value: &JsonValue,
@@ -623,6 +632,7 @@ impl AccessTokenValidator {
     }
 }
 
+#[cfg(feature = "graphql")]
 fn inject_user(
     request: Request,
     scope_matcher: Arc<dyn ScopeMatch>,

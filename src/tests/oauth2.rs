@@ -6,8 +6,10 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde_json::{Value as JsonValue, json};
 use time::{Duration, OffsetDateTime};
 
-use super::oidc::{MemoryOAuthStateStore, query_pairs};
-use super::provider_http::{RecordingHttpClient, bearer_token_response};
+use super::provider_http::{
+    MemoryExternalIdentityStore, MemoryOAuthStateStore, RecordingHttpClient, bearer_token_response,
+    query_pairs,
+};
 use crate::*;
 use crate::{
     CLIENT_ASSERTION_TYPE_JWT_BEARER, DEFAULT_CLIENT_JWT_ISSUED_AT_SKEW_SECONDS,
@@ -766,23 +768,26 @@ fn client_secrets_deserialize_but_never_serialize() {
     let restored: OAuth2ProviderConfig = serde_json::from_value(github).unwrap();
     assert_eq!(restored.client_secret, None);
 
-    let mut entra = MicrosoftEntraConfig::organizations("client", REDIRECT);
-    entra.client_secret = Some("entra-secret".to_string());
-    let value = serde_json::to_value(&entra).unwrap();
-    assert!(value.get("client_secret").is_none());
-    let mut with_secret = value;
-    with_secret["client_secret"] = json!("entra-secret");
-    let restored: MicrosoftEntraConfig = serde_json::from_value(with_secret).unwrap();
-    assert_eq!(restored.client_secret.as_deref(), Some("entra-secret"));
-    assert!(!format!("{restored:?}").contains("entra-secret"));
+    #[cfg(feature = "oidc")]
+    {
+        let mut entra = MicrosoftEntraConfig::organizations("client", REDIRECT);
+        entra.client_secret = Some("entra-secret".to_string());
+        let value = serde_json::to_value(&entra).unwrap();
+        assert!(value.get("client_secret").is_none());
+        let mut with_secret = value;
+        with_secret["client_secret"] = json!("entra-secret");
+        let restored: MicrosoftEntraConfig = serde_json::from_value(with_secret).unwrap();
+        assert_eq!(restored.client_secret.as_deref(), Some("entra-secret"));
+        assert!(!format!("{restored:?}").contains("entra-secret"));
 
-    let oidc = restored.into_oidc_provider_config().unwrap();
-    let value = serde_json::to_value(&oidc).unwrap();
-    assert!(value.get("client_secret").is_none());
-    let mut with_secret = value;
-    with_secret["client_secret"] = json!("entra-secret");
-    let restored: OidcProviderConfig = serde_json::from_value(with_secret).unwrap();
-    assert_eq!(restored.client_secret.as_deref(), Some("entra-secret"));
+        let oidc = restored.into_oidc_provider_config().unwrap();
+        let value = serde_json::to_value(&oidc).unwrap();
+        assert!(value.get("client_secret").is_none());
+        let mut with_secret = value;
+        with_secret["client_secret"] = json!("entra-secret");
+        let restored: OidcProviderConfig = serde_json::from_value(with_secret).unwrap();
+        assert_eq!(restored.client_secret.as_deref(), Some("entra-secret"));
+    }
 }
 
 #[tokio::test]
@@ -848,7 +853,7 @@ async fn oauth2_login_without_link_external_identity_returns_none_and_does_not_p
     let client = github_client();
     let provider = provider_with(github_config(), &client);
     let state_store = MemoryOAuthStateStore::default();
-    let identity_store = super::oidc::MemoryExternalIdentityStore::default();
+    let identity_store = MemoryExternalIdentityStore::default();
     let user_store = super::MemoryUserStore::default();
     let auth = AuthService::new(
         AuthConfig::new(super::TEST_HS256_SECRET),

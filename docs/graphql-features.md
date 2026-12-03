@@ -1,10 +1,22 @@
 # GraphQL feature selection
 
-Since 0.24.0, Auth declares:
+Since 0.24.0, Auth enables zero `async-graphql` default or named features, and
+since 0.27.1 `async-graphql` is behind the optional `graphql` feature (included
+in `default`):
 
 ```toml
-async-graphql = { version = "7", default-features = false }
+[features]
+default = ["graphql", "password", "totp", "oidc", "oauth2", "api-tokens"]
+graphql = ["dep:async-graphql"]
+
+[dependencies]
+async-graphql = { version = "7", default-features = false, optional = true }
 ```
+
+Minimal consumers that do not use GraphQL (such as stateless JWT resource
+servers) can depend on `agql-auth` with `default-features = false` to omit
+`async-graphql` entirely. GraphQL-only resource servers can select
+`default-features = false, features = ["graphql"]`.
 
 Auth needs no named async-graphql features. Its guards, context/request data,
 errors/extensions, response sanitization and static schema integration use core
@@ -36,7 +48,8 @@ playground, dynamic schema and the file-backed upload representation. It does
 not enable email validation.
 
 Use Rust 1.90.0 and the repository's bounded Cargo runner where required.
-For each standalone lane (defaults and `--no-default-features`), retain
+For the standalone crate with `graphql` enabled (default features or
+`--no-default-features --features graphql`), retain
 `cargo tree --locked -e features` and `cargo metadata --locked --format-version 1`
 output, then check the metadata with:
 

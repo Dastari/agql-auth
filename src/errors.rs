@@ -1,5 +1,6 @@
 use std::fmt;
 
+#[cfg(feature = "graphql")]
 use async_graphql::ErrorExtensions;
 
 /// Error type returned by `agql-auth` APIs.
@@ -7,10 +8,10 @@ use async_graphql::ErrorExtensions;
 /// Internal variants may carry diagnostic detail for server-side tracing.
 /// That detail is never part of `Display`: `to_string()` and a resolver's plain
 /// `?` conversion into `async_graphql::Error` yield only
-/// [`Self::public_message`]. Use [`ErrorExtensions::extend`] to also attach the
-/// stable [`Self::public_code`]. Server logs read the detail explicitly through
-/// [`Self::diagnostic`], [`Self::internal_detail`] or `Debug`, none of which
-/// may be sent to clients.
+/// [`Self::public_message`]. With the `graphql` feature enabled, use
+/// `ErrorExtensions::extend` to also attach the stable [`Self::public_code`].
+/// Server logs read the detail explicitly through [`Self::diagnostic`],
+/// [`Self::internal_detail`] or `Debug`, none of which may be sent to clients.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum AuthError {
@@ -137,7 +138,7 @@ pub enum AuthError {
     /// Password hashing or verification failed unexpectedly.
     PasswordHashing(String),
     /// A password to hash is longer than
-    /// [`crate::PasswordHashingConfig::max_password_bytes`].
+    /// `PasswordHashingConfig::max_password_bytes`.
     PasswordTooLong,
     /// Host store operation failed.
     Store(String),
@@ -413,6 +414,7 @@ impl fmt::Display for AuthErrorDiagnostic<'_> {
     }
 }
 
+#[cfg(feature = "graphql")]
 impl ErrorExtensions for AuthError {
     fn extend(&self) -> async_graphql::Error {
         async_graphql::Error::new(self.public_message()).extend_with(|_, e| {

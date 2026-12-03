@@ -121,13 +121,19 @@ jobs:
           scripts/check-package-release-policy.sh
           python3 -m unittest discover -s scripts -p 'test_*.py'
           cargo fmt --all -- --check
-      - name: Validate crate
+      - name: Validate crate feature matrix
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
           set -euo pipefail
-          # The crate has no Cargo features (scripts/release.py enforces it), so a
-          # --no-default-features lane would repeat this one.
+          # Validate explicit feature lanes rather than relying solely on --all-features.
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
+          cargo test --locked --no-default-features
+          cargo doc --locked --no-default-features --no-deps
+          for feature in graphql password totp oidc oauth2 api-tokens; do
+            cargo clippy --locked --no-default-features --features "$feature" --all-targets -- -D warnings
+            cargo test --locked --no-default-features --features "$feature"
+          done
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           cargo doc --locked --no-deps
