@@ -69,6 +69,7 @@ pub enum OAuth2EmailVerification {
 
 /// JSON pointers locating profile values in the userinfo response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct OAuth2ProfileMapping {
     /// Required stable subject. A non-empty string or an integer (normalized
@@ -119,6 +120,7 @@ pub enum OAuth2VerifiedEmailSelection {
 /// email and its verification state are kept. A failed request fails the
 /// callback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct OAuth2VerifiedEmailList {
     /// Endpoint URL, requested with the provider access token as a bearer.
@@ -157,6 +159,7 @@ impl OAuth2VerifiedEmailList {
 /// `http://` is accepted only for loopback hosts used in development and tests.
 /// `Debug` redacts `client_secret` and `client_jwt`.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct OAuth2ProviderConfig {
     /// Stable provider name used in state storage and as the identity namespace.

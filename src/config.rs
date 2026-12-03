@@ -16,6 +16,17 @@ use crate::oidc::{is_secure_endpoint_url, is_valid_redirect_uri, validate_oauth_
 
 /// Default absolute session lifetime: [`AuthConfig::max_session_lifetime`].
 pub const DEFAULT_MAX_SESSION_LIFETIME: Duration = Duration::days(90);
+/// Maximum clock skew accepted by [`OidcProviderConfig::clock_skew`].
+pub const MAX_OIDC_CLOCK_SKEW: Duration = Duration::minutes(5);
+/// Maximum cache TTL accepted by [`OidcProviderConfig::jwks_cache_ttl`] and
+/// [`OidcProviderConfig::discovery_cache_ttl`].
+pub const MAX_OIDC_CACHE_TTL: Duration = Duration::days(7);
+/// Maximum forced-refresh cooldown accepted by
+/// [`OidcProviderConfig::jwks_forced_refresh_cooldown`].
+pub const MAX_OIDC_JWKS_FORCED_REFRESH_COOLDOWN: Duration = Duration::hours(24);
+/// Maximum duration accepted for an enabled [`AuthRateLimitPolicy`] window,
+/// backoff, lockout, or state TTL.
+pub const MAX_RATE_LIMIT_DURATION: Duration = Duration::days(365);
 
 /// Runtime configuration for [`crate::AuthService`].
 ///
@@ -119,16 +130,16 @@ impl fmt::Debug for AuthConfig {
 impl AuthConfig {
     /// Creates a legacy HS256 configuration from a symmetric secret.
     ///
-    /// The secret is validated by [`crate::AuthService::new`] and must be at
-    /// least 32 bytes.
+    /// The secret is validated by [`AuthConfig::validate`] and
+    /// [`crate::AuthService::new`] and must be at least 32 bytes.
     pub fn new(jwt_secret: impl Into<String>) -> Self {
         Self::with_hs256_secret(jwt_secret)
     }
 
     /// Creates an explicit HS256 configuration from a symmetric secret.
     ///
-    /// The secret is validated by [`crate::AuthService::new`] and must be at
-    /// least 32 bytes.
+    /// The secret is validated by [`AuthConfig::validate`] and
+    /// [`crate::AuthService::new`] and must be at least 32 bytes.
     pub fn with_hs256_secret(secret: impl Into<String>) -> Self {
         Self {
             issuer: "agql-auth".to_string(),
@@ -225,15 +236,40 @@ impl AuthConfig {
         self
     }
 
-    pub(crate) fn validate(&self) -> crate::AuthResult<()> {
-        self.rate_limits.validate()?;
+    /// Validates the authentication configuration, including JWT signing and
+    /// verification keys, lifetimes, password hashing, and rate-limit policies.
+    ///
+    /// Hosts can call this at startup to fail fast before constructing
+    /// [`crate::AuthService`], without computing the service's dummy Argon2id
+    /// hash.
+    pub fn validate(&self) -> crate::AuthResult<()> {
+        self.validate_at(time::OffsetDateTime::now_utc())
+    }
+
+    pub(crate) fn validate_at(&self, now: time::OffsetDateTime) -> crate::AuthResult<()> {
+        self.validate_settings_at(now)?;
+        crate::service::JwtKeyMaterial::from_config(self)?;
+        Ok(())
+    }
+
+    pub(crate) fn validate_settings_at(&self, now: time::OffsetDateTime) -> crate::AuthResult<()> {
+        self.rate_limits.validate_at(now)?;
         self.password_hashing.argon2()?;
         if self.issuer.trim().is_empty() || self.audience.trim().is_empty() {
             return Err(AuthError::InvalidConfiguration(
                 "issuer and audience must not be empty".to_string(),
             ));
         }
-        let now = time::OffsetDateTime::now_utc();
+        if self.access_token_ttl < Duration::seconds(1) {
+            return Err(AuthError::InvalidConfiguration(
+                "access-token ttl must be at least 1 second".to_string(),
+            ));
+        }
+        if self.max_access_token_ttl < Duration::seconds(1) {
+            return Err(AuthError::InvalidConfiguration(
+                "access-token maximum ttl must be at least 1 second".to_string(),
+            ));
+        }
         crate::util::checked_expiry(now, self.access_token_ttl, "access-token ttl")?;
         crate::util::checked_expiry(now, self.max_access_token_ttl, "access-token maximum ttl")?;
         crate::util::checked_expiry(now, self.refresh_token_ttl, "refresh-token ttl")?;
@@ -243,14 +279,19 @@ impl AuthConfig {
             ));
         }
         if let Some(lifetime) = self.max_session_lifetime {
+            if lifetime < Duration::seconds(1) {
+                return Err(AuthError::InvalidConfiguration(
+                    "maximum session lifetime must be at least 1 second".to_string(),
+                ));
+            }
             crate::util::checked_expiry(now, lifetime, "maximum session lifetime")?;
         }
 
-        if self.max_session_bound_delegation_ttl <= Duration::ZERO
+        if self.max_session_bound_delegation_ttl < Duration::seconds(1)
             || self.max_session_bound_delegation_ttl > self.max_access_token_ttl
         {
             return Err(AuthError::InvalidConfiguration(
-                "session-bound delegation ttl ceiling must be positive and not exceed the access-token maximum"
+                "session-bound delegation ttl ceiling must be at least 1 second and not exceed the access-token maximum"
                     .to_string(),
             ));
         }
@@ -388,9 +429,9 @@ impl Default for AuthRateLimitConfig {
 }
 
 impl AuthRateLimitConfig {
-    pub(crate) fn validate(&self) -> crate::AuthResult<()> {
-        self.credential.validate("credential rate limit")?;
-        self.request.validate("request rate limit")
+    pub(crate) fn validate_at(&self, now: time::OffsetDateTime) -> crate::AuthResult<()> {
+        self.credential.validate_at("credential rate limit", now)?;
+        self.request.validate_at("request rate limit", now)
     }
 }
 
@@ -430,7 +471,7 @@ impl AuthRateLimitPolicy {
         }
     }
 
-    fn validate(&self, name: &str) -> crate::AuthResult<()> {
+    fn validate_at(&self, name: &str, now: time::OffsetDateTime) -> crate::AuthResult<()> {
         if !self.enabled {
             return Ok(());
         }
@@ -472,6 +513,20 @@ impl AuthRateLimitPolicy {
             return Err(AuthError::InvalidConfiguration(format!(
                 "{name} state_ttl must be greater than zero"
             )));
+        }
+
+        for (field, duration) in [
+            ("window", self.window),
+            ("base_backoff", self.base_backoff),
+            ("max_backoff", self.max_backoff),
+            ("lockout_duration", self.lockout_duration),
+            ("state_ttl", self.state_ttl),
+        ] {
+            if duration > MAX_RATE_LIMIT_DURATION || now.checked_add(duration).is_none() {
+                return Err(AuthError::InvalidConfiguration(format!(
+                    "{name} {field} exceeds the supported maximum"
+                )));
+            }
         }
 
         Ok(())
@@ -658,6 +713,7 @@ impl OAuthBrowserBinding {
 ///
 /// `Debug` redacts `client_secret` and `client_jwt`.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OidcProviderConfig {
     /// Stable provider name used in state and external-identity storage. It
     /// must not be shared with an [`crate::OAuth2Provider`] or another provider.
@@ -700,15 +756,19 @@ pub struct OidcProviderConfig {
     pub allowed_issuers: Vec<String>,
     /// Whether Microsoft consumer accounts are allowed.
     pub allow_consumer_accounts: bool,
-    /// Time to keep fetched JWKS documents in memory.
+    /// Time to keep fetched JWKS documents in memory, at most
+    /// [`MAX_OIDC_CACHE_TTL`].
     pub jwks_cache_ttl: Duration,
-    /// Time to keep fetched discovery documents in memory.
+    /// Time to keep fetched discovery documents in memory, at most
+    /// [`MAX_OIDC_CACHE_TTL`].
     pub discovery_cache_ttl: Duration,
-    /// Minimum delay between forced JWKS refreshes for unknown key IDs.
+    /// Minimum delay between forced JWKS refreshes for unknown key IDs, at most
+    /// [`MAX_OIDC_JWKS_FORCED_REFRESH_COOLDOWN`].
     pub jwks_forced_refresh_cooldown: Duration,
     /// Extra trusted audiences accepted in multi-audience ID tokens.
     pub allowed_additional_audiences: Vec<String>,
-    /// Permitted clock skew for token validation.
+    /// Permitted clock skew for token validation, at most
+    /// [`MAX_OIDC_CLOCK_SKEW`].
     pub clock_skew: Duration,
     /// Lifetime for OAuth state records, at most
     /// [`crate::MAX_OAUTH_STATE_TTL_SECONDS`].
@@ -824,6 +884,10 @@ impl OidcProviderConfig {
 
     /// Validates required provider configuration.
     pub fn validate(&self) -> crate::AuthResult<()> {
+        self.validate_at(time::OffsetDateTime::now_utc())
+    }
+
+    pub(crate) fn validate_at(&self, now: time::OffsetDateTime) -> crate::AuthResult<()> {
         if self.provider_name.trim().is_empty() {
             return Err(AuthError::InvalidConfiguration(
                 "OIDC provider_name must not be empty".to_string(),
@@ -874,42 +938,83 @@ impl OidcProviderConfig {
             ));
         }
 
-        if self.jwks_cache_ttl <= Duration::ZERO {
+        if self
+            .allowed_tenants
+            .iter()
+            .any(|tenant| is_invalid_oidc_token_element(tenant))
+        {
             return Err(AuthError::InvalidConfiguration(
-                "OIDC jwks_cache_ttl must be greater than zero".to_string(),
+                "OIDC allowed_tenants must be non-empty tokens without whitespace or control characters"
+                    .to_string(),
             ));
         }
 
-        if self.discovery_cache_ttl <= Duration::ZERO {
+        if self
+            .allowed_issuers
+            .iter()
+            .any(|issuer| is_invalid_oidc_token_element(issuer))
+        {
             return Err(AuthError::InvalidConfiguration(
-                "OIDC discovery_cache_ttl must be greater than zero".to_string(),
+                "OIDC allowed_issuers must be non-empty tokens without whitespace or control characters"
+                    .to_string(),
             ));
         }
 
-        if self.jwks_forced_refresh_cooldown < Duration::ZERO {
+        if self.jwks_cache_ttl <= Duration::ZERO
+            || self.jwks_cache_ttl > MAX_OIDC_CACHE_TTL
+            || now.checked_add(self.jwks_cache_ttl).is_none()
+        {
             return Err(AuthError::InvalidConfiguration(
-                "OIDC jwks_forced_refresh_cooldown must not be negative".to_string(),
+                "OIDC jwks_cache_ttl must be greater than zero and at most the supported maximum"
+                    .to_string(),
+            ));
+        }
+
+        if self.discovery_cache_ttl <= Duration::ZERO
+            || self.discovery_cache_ttl > MAX_OIDC_CACHE_TTL
+            || now.checked_add(self.discovery_cache_ttl).is_none()
+        {
+            return Err(AuthError::InvalidConfiguration(
+                "OIDC discovery_cache_ttl must be greater than zero and at most the supported maximum"
+                    .to_string(),
+            ));
+        }
+
+        if self.jwks_forced_refresh_cooldown < Duration::ZERO
+            || self.jwks_forced_refresh_cooldown > MAX_OIDC_JWKS_FORCED_REFRESH_COOLDOWN
+            || now.checked_add(self.jwks_forced_refresh_cooldown).is_none()
+        {
+            return Err(AuthError::InvalidConfiguration(
+                "OIDC jwks_forced_refresh_cooldown must be non-negative and at most the supported maximum"
+                    .to_string(),
             ));
         }
 
         if self
             .allowed_additional_audiences
             .iter()
-            .any(|audience| audience.trim().is_empty())
+            .any(|audience| is_invalid_oidc_token_element(audience))
         {
             return Err(AuthError::InvalidConfiguration(
-                "OIDC allowed_additional_audiences must not contain empty values".to_string(),
+                "OIDC allowed_additional_audiences must be non-empty tokens without whitespace or control characters"
+                    .to_string(),
             ));
         }
 
-        if self.clock_skew < Duration::ZERO {
+        if self.clock_skew < Duration::ZERO
+            || self.clock_skew > MAX_OIDC_CLOCK_SKEW
+            || now.checked_add(self.clock_skew).is_none()
+            || now.checked_sub(self.clock_skew).is_none()
+        {
             return Err(AuthError::InvalidConfiguration(
-                "OIDC clock_skew must not be negative".to_string(),
+                "OIDC clock_skew must be non-negative and at most the supported maximum"
+                    .to_string(),
             ));
         }
 
         if self.state_ttl <= Duration::ZERO
             || self.state_ttl > Duration::seconds(crate::MAX_OAUTH_STATE_TTL_SECONDS)
+            || now.checked_add(self.state_ttl).is_none()
         {
             return Err(AuthError::InvalidConfiguration(
                 "OIDC state_ttl must be greater than zero and at most the supported maximum"
@@ -1034,6 +1139,7 @@ impl MicrosoftEntraTenant {
 ///
 /// `Debug` redacts `client_secret`.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MicrosoftEntraConfig {
     /// Stable provider name used in state and external-identity storage.
     pub provider_name: String,
@@ -1055,20 +1161,24 @@ pub struct MicrosoftEntraConfig {
     pub requested_scopes: Vec<String>,
     /// Whether to request `offline_access`.
     pub request_offline_access: bool,
-    /// Time to keep fetched JWKS documents in memory.
+    /// Time to keep fetched JWKS documents in memory, at most
+    /// [`MAX_OIDC_CACHE_TTL`].
     pub jwks_cache_ttl: Duration,
-    /// Time to keep fetched discovery documents in memory.
+    /// Time to keep fetched discovery documents in memory, at most
+    /// [`MAX_OIDC_CACHE_TTL`].
     pub discovery_cache_ttl: Duration,
-    /// Minimum delay between forced JWKS refreshes for unknown key IDs.
+    /// Minimum delay between forced JWKS refreshes for unknown key IDs, at most
+    /// [`MAX_OIDC_JWKS_FORCED_REFRESH_COOLDOWN`].
     pub jwks_forced_refresh_cooldown: Duration,
     /// Extra trusted audiences accepted in multi-audience ID tokens.
     pub allowed_additional_audiences: Vec<String>,
-    /// Permitted clock skew for token validation.
+    /// Permitted clock skew for token validation, at most
+    /// [`MAX_OIDC_CLOCK_SKEW`].
     pub clock_skew: Duration,
     /// Lifetime for OAuth state records.
     pub state_ttl: Duration,
     /// Whether Microsoft consumer accounts are allowed.
-    pub allow_consumers: bool,
+    pub allow_consumer_accounts: bool,
 }
 
 impl fmt::Debug for MicrosoftEntraConfig {
@@ -1098,7 +1208,7 @@ impl fmt::Debug for MicrosoftEntraConfig {
             )
             .field("clock_skew", &self.clock_skew)
             .field("state_ttl", &self.state_ttl)
-            .field("allow_consumers", &self.allow_consumers)
+            .field("allow_consumer_accounts", &self.allow_consumer_accounts)
             .finish()
     }
 }
@@ -1137,7 +1247,7 @@ impl MicrosoftEntraConfig {
             allowed_additional_audiences: Vec::new(),
             clock_skew: Duration::seconds(60),
             state_ttl: Duration::minutes(10),
-            allow_consumers: false,
+            allow_consumer_accounts: false,
         }
     }
 
@@ -1155,7 +1265,7 @@ impl MicrosoftEntraConfig {
     pub fn consumers(client_id: impl Into<String>, redirect_uri: impl Into<String>) -> Self {
         let mut config =
             Self::multi_tenant(MicrosoftEntraTenant::Consumers, client_id, redirect_uri);
-        config.allow_consumers = true;
+        config.allow_consumer_accounts = true;
         config
     }
 
@@ -1184,7 +1294,7 @@ impl MicrosoftEntraConfig {
             allowed_additional_audiences: Vec::new(),
             clock_skew: Duration::seconds(60),
             state_ttl: Duration::minutes(10),
-            allow_consumers: false,
+            allow_consumer_accounts: false,
         }
     }
 
@@ -1202,7 +1312,7 @@ impl MicrosoftEntraConfig {
             ));
         }
 
-        if matches!(self.tenant, MicrosoftEntraTenant::Consumers) && !self.allow_consumers {
+        if matches!(self.tenant, MicrosoftEntraTenant::Consumers) && !self.allow_consumer_accounts {
             return Err(AuthError::InvalidConfiguration(
                 "Microsoft consumers tenant mode must be explicitly enabled".to_string(),
             ));
@@ -1231,7 +1341,7 @@ impl MicrosoftEntraConfig {
         config.client_secret = self.client_secret.take();
         config.allowed_tenants = std::mem::take(&mut self.allowed_tenants);
         config.allowed_issuers = std::mem::take(&mut self.allowed_issuers);
-        config.allow_consumer_accounts = self.allow_consumers;
+        config.allow_consumer_accounts = self.allow_consumer_accounts;
         config.requested_scopes = std::mem::take(&mut self.requested_scopes);
         config.request_offline_access = self.request_offline_access;
         config.jwks_cache_ttl = self.jwks_cache_ttl;
@@ -1251,6 +1361,13 @@ const MICROSOFT_TENANT_TEMPLATE: &str = "{tenantid}";
 
 fn microsoft_v2_issuer(tenant_id: &str) -> String {
     format!("{MICROSOFT_LOGIN_ORIGIN}{tenant_id}/v2.0")
+}
+
+fn is_invalid_oidc_token_element(value: &str) -> bool {
+    value.is_empty()
+        || value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
 }
 
 fn is_valid_entra_tenant_id(tenant_id: &str) -> bool {

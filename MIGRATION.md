@@ -1,5 +1,47 @@
 # Migration Guide
 
+## Unreleased (post-0.27.0): config validation hardening and `ReauthorizationPolicy`
+
+Breaking changes in this update:
+
+- **Strict deserialization (`#[serde(deny_unknown_fields)]`) on host configuration
+  and policy structs:** `OidcProviderConfig`, `MicrosoftEntraConfig`,
+  `OAuth2ProviderConfig`, `OAuth2ProfileMapping`, `OAuth2VerifiedEmailList`,
+  `LoginChallengeOptions`, `TotpOptions`, and `PurposeTokenValidation` now reject
+  unknown fields during deserialization instead of silently ignoring typos.
+  Remove any unrecognized keys from configuration files. External protocol inputs
+  and persisted store records are unaffected.
+- **`MicrosoftEntraConfig::allow_consumers` renamed to
+  `allow_consumer_accounts`:** Matches `OidcProviderConfig::allow_consumer_accounts`.
+  Update struct literals, field assignments, and serialized configuration files.
+- **`ReauthorizationPolicy` cadence and fail-closed fixes:**
+  - `min_interval` is now enforced as a true minimum floor (default `10s`) on the
+    `lifetime_fraction` schedule so checks do not collapse into 1-second loops near
+    expiry, while still never extending past `metadata.expires_at` or
+    `max_connection_ttl`.
+  - Added `max_interval` (default `1m`) as the maximum interval between periodic
+    checks; `min_interval > max_interval` fails closed (`now`). Update struct
+    literals to specify `max_interval` (or use `..ReauthorizationPolicy::default()`).
+  - `lifetime_fraction <= 0.0` and missing `metadata.expires_at` (`None`) now fail
+    closed by returning `now`.
+- **Stricter startup configuration validation:**
+  - `AuthConfig::validate(&self)` is now `pub` and also validates `jwt_signing`
+    and `previous_verification_keys`, allowing hosts to fail fast without
+    constructing `AuthService` or computing a dummy Argon2id hash.
+  - `AuthConfig::{access_token_ttl, max_access_token_ttl, max_session_bound_delegation_ttl}`
+    and `Some(max_session_lifetime)` now require at least 1 second
+    (`Duration::seconds(1)`).
+  - `OidcProviderConfig::clock_skew` is capped at `MAX_OIDC_CLOCK_SKEW` (5 minutes);
+    `jwks_cache_ttl` and `discovery_cache_ttl` are capped at `MAX_OIDC_CACHE_TTL`
+    (7 days); `jwks_forced_refresh_cooldown` is capped at
+    `MAX_OIDC_JWKS_FORCED_REFRESH_COOLDOWN` (24 hours); `requested_scopes`,
+    `allowed_tenants`, `allowed_issuers`, and `allowed_additional_audiences` reject
+    empty elements or elements containing whitespace or control characters.
+  - Enabled `AuthRateLimitPolicy` durations (`window`, `base_backoff`,
+    `max_backoff`, `lockout_duration`, `state_ttl`) are capped at
+    `MAX_RATE_LIMIT_DURATION` (365 days) and checked for timestamp overflow at
+    startup.
+
 ## Unreleased: secret zeroization and `AuthConfig::jwt_secret` removal
 
 ### Breaking API changes

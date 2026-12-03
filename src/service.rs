@@ -202,7 +202,8 @@ where
     where
         S: AuthRateLimitStore + 'static,
     {
-        config.validate()?;
+        let session_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        config.validate_settings_at(session_clock.now())?;
         let jwt_keys = JwtKeyMaterial::from_config(&config)?;
         // Parsed encoding/decoding keys are stored separately; scrub the raw
         // secret/PEM copy from the retained config immediately.
@@ -223,7 +224,7 @@ where
             active_user_session_resolver: None,
             additional_token_roles_provider: None,
             refresh_grant_authority: None,
-            session_clock: Arc::new(SystemClock),
+            session_clock,
             refresh_reuse_grace: None,
             refresh_reuse_grace_observer: None,
             fixed_delegation_audience: None,
@@ -3161,7 +3162,7 @@ const RESERVED_PURPOSE_TOKEN_CLAIMS: &[&str] = &[
     "typ", "jti", "sub", "sid", "scope", "scopes", "purpose", "iss", "aud", "exp", "iat", "nbf",
 ];
 
-struct JwtKeyMaterial {
+pub(crate) struct JwtKeyMaterial {
     encoding_key: EncodingKey,
     decoding_key: DecodingKey,
     validation: Validation,
@@ -3172,7 +3173,7 @@ struct JwtKeyMaterial {
 }
 
 impl JwtKeyMaterial {
-    fn from_config(config: &AuthConfig) -> AuthResult<Self> {
+    pub(crate) fn from_config(config: &AuthConfig) -> AuthResult<Self> {
         let algorithm = match &config.jwt_signing {
             JwtSigningConfig::Hs256 { .. } => Algorithm::HS256,
             JwtSigningConfig::Rs256 { .. } => Algorithm::RS256,
@@ -3285,7 +3286,6 @@ fn validate_rs256_key_pair(
 ) -> AuthResult<()> {
     let probe = json!({
         "sub": "agql-auth-key-validation",
-        "exp": OffsetDateTime::now_utc().unix_timestamp() + 60,
     });
     let token = encode(&Header::new(Algorithm::RS256), &probe, encoding_key).map_err(|_| {
         AuthError::InvalidConfiguration("invalid RS256 private key PEM".to_string())
