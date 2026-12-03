@@ -41,7 +41,7 @@ and the [compilable current-authority boundary example](examples/current-authori
 
 ```toml
 [dependencies]
-agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.27.0" }
+agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.28.0" }
 ```
 
 Pin the immutable annotated release tag (`tag = "v<version>"`) and record the
@@ -56,7 +56,7 @@ Minimal consumers such as stateless JWT resource servers can disable default fea
 
 ```toml
 [dependencies]
-agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.27.1", default-features = false }
+agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.28.0", default-features = false }
 ```
 
 | Feature | Enables | Optional dependencies |

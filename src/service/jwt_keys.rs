@@ -98,10 +98,17 @@ impl JwtKeyMaterial {
                     ));
                 }
 
+                let encoding_key = EncodingKey::from_secret(secret.as_bytes()).map_err(|_| {
+                    AuthError::InvalidConfiguration("invalid HS256 secret".to_string())
+                })?;
+                let decoding_key = DecodingKey::from_secret(secret.as_bytes()).map_err(|_| {
+                    AuthError::InvalidConfiguration("invalid HS256 secret".to_string())
+                })?;
+
                 (
                     Algorithm::HS256,
-                    EncodingKey::from_secret(secret.as_bytes()),
-                    Arc::new(DecodingKey::from_secret(secret.as_bytes())),
+                    encoding_key,
+                    Arc::new(decoding_key),
                     None,
                     None,
                 )

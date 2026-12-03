@@ -1,9 +1,6 @@
 use std::sync::Arc;
 
-use argon2::Argon2;
-use argon2::password_hash::{
-    PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng,
-};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use time::OffsetDateTime;
 
 use super::AuthService;
@@ -55,9 +52,8 @@ where
         if self.password_too_long(password) {
             return Err(AuthError::PasswordTooLong);
         }
-        let salt = SaltString::generate(&mut OsRng);
         self.argon2
-            .hash_password(password.as_bytes(), &salt)
+            .hash_password(password.as_bytes())
             .map(|hash| hash.to_string())
             .map_err(|err| AuthError::PasswordHashing(err.to_string()))
     }
@@ -94,9 +90,8 @@ where
         let argon2 = self.argon2.clone();
         self.password_executor
             .execute(move || {
-                let salt = SaltString::generate(&mut OsRng);
                 argon2
-                    .hash_password(password.as_bytes(), &salt)
+                    .hash_password(password.as_bytes())
                     .map(|hash| hash.to_string())
                     .map_err(|err| AuthError::PasswordHashing(err.to_string()))
             })
@@ -158,18 +153,15 @@ pub(super) fn is_verifiable_password_hash(hash: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(hash) else {
         return false;
     };
-    let mut salt = [0u8; 64];
-    argon2::Algorithm::try_from(parsed.algorithm).is_ok()
+    argon2::Algorithm::try_from(parsed.algorithm.as_str()).is_ok()
         && parsed
             .version
             .is_none_or(|version| argon2::Version::try_from(version).is_ok())
         && argon2::Params::try_from(&parsed).is_ok()
         && parsed.hash.is_some()
-        && parsed.salt.is_some_and(|value| {
-            value
-                .decode_b64(&mut salt)
-                .is_ok_and(|bytes| bytes.len() >= argon2::MIN_SALT_LEN)
-        })
+        && parsed
+            .salt
+            .is_some_and(|value| value.len() >= argon2::MIN_SALT_LEN)
 }
 
 /// The dummy hash under `config`'s parameters. The defaults reuse the fixed
@@ -188,10 +180,8 @@ pub(super) fn dummy_password_hash(
     {
         return Ok(DUMMY_PASSWORD_HASH.into());
     }
-    let salt = SaltString::encode_b64(b"agql-auth-dummy-salt")
-        .map_err(|err| AuthError::PasswordHashing(err.to_string()))?;
     argon2
-        .hash_password(b"agql-auth-dummy-password", &salt)
+        .hash_password_with_salt(b"agql-auth-dummy-password", b"agql-auth-dummy-salt")
         .map(|hash| hash.to_string().into())
         .map_err(|err| AuthError::PasswordHashing(err.to_string()))
 }

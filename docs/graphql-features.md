@@ -1,7 +1,7 @@
 # GraphQL feature selection
 
 Since 0.24.0, Auth enables zero `async-graphql` default or named features, and
-since 0.27.1 `async-graphql` is behind the optional `graphql` feature (included
+since 0.28.0 `async-graphql` is behind the optional `graphql` feature (included
 in `default`):
 
 ```toml

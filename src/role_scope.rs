@@ -897,7 +897,7 @@ mod tests {
         let signature = encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(key),
+            &EncodingKey::from_secret(key).unwrap(),
         )
         .unwrap();
         assert!(signature.len() > 64 * 1024);
@@ -909,7 +909,7 @@ mod tests {
         validation.set_audience(&["resource-servers"]);
         let verified = decode::<RoleScopeCatalogueClaims>(
             &envelope.signature,
-            &DecodingKey::from_secret(key),
+            &DecodingKey::from_secret(key).unwrap(),
             &validation,
         )
         .unwrap();
@@ -926,7 +926,7 @@ mod tests {
         assert!(
             decode::<RoleScopeCatalogueClaims>(
                 &envelope.signature,
-                &DecodingKey::from_secret(b"different-public-test-key"),
+                &DecodingKey::from_secret(b"different-public-test-key").unwrap(),
                 &validation
             )
             .is_err()
@@ -935,7 +935,7 @@ mod tests {
         assert!(
             decode::<RoleScopeCatalogueClaims>(
                 &envelope.signature,
-                &DecodingKey::from_secret(key),
+                &DecodingKey::from_secret(key).unwrap(),
                 &validation
             )
             .is_err()

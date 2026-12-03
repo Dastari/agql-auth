@@ -141,7 +141,7 @@ fn validator_resolves_matched_audience_from_multi_audience_jwt_array() {
     let token = encode(
         &Header::new(Algorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
     )
     .unwrap();
 
@@ -961,7 +961,7 @@ fn signed_role_scope_catalogue_verify_with_key_resolver_covers_rs256_jwks_hs256_
     let hs_sig = encode(
         &hs_header,
         &claims,
-        &EncodingKey::from_secret(hs_secret.as_bytes()),
+        &EncodingKey::from_secret(hs_secret.as_bytes()).unwrap(),
     )
     .unwrap();
     let hs_envelope = SignedRoleScopeCatalogue::new(catalogue.clone(), hs_sig);
@@ -993,7 +993,7 @@ fn signed_role_scope_catalogue_verify_with_key_resolver_covers_rs256_jwks_hs256_
     let hs_no_kid_sig = encode(
         &Header::new(Algorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(hs_secret.as_bytes()),
+        &EncodingKey::from_secret(hs_secret.as_bytes()).unwrap(),
     )
     .unwrap();
     let hs_no_kid_env = SignedRoleScopeCatalogue::new(catalogue.clone(), hs_no_kid_sig);

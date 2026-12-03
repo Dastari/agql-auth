@@ -41,7 +41,7 @@ async fn password_reset_tokens_support_success_expiry_and_replay() {
             "iss": "agql-auth", "aud": "agql-auth-clients",
             "iat": now - 60, "exp": now - 5,
         }),
-        &jsonwebtoken::EncodingKey::from_secret(super::TEST_HS256_SECRET.as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret(super::TEST_HS256_SECRET.as_bytes()).unwrap(),
     )
     .unwrap();
     let err = auth

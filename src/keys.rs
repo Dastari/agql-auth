@@ -383,8 +383,10 @@ impl StaticHs256Key {
     pub fn from_secret(secret: &str, kid: Option<String>) -> AuthResult<Self> {
         validate_optional_kid(kid.as_deref())?;
         validate_hs256_secret(secret)?;
+        let decoding_key = DecodingKey::from_secret(secret.as_bytes())
+            .map_err(|_| AuthError::InvalidConfiguration("invalid HS256 secret".to_string()))?;
         Ok(Self {
-            decoding_key: Arc::new(DecodingKey::from_secret(secret.as_bytes())),
+            decoding_key: Arc::new(decoding_key),
             kid,
         })
     }

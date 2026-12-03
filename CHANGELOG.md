@@ -1,33 +1,167 @@
 # Changelog
 
-## 0.27.1
+## 0.28.0
 
-### Cargo features
+Major pre-1.0 release consolidating security hardening, `graphql-orm` integration
+primitives, hot-path performance optimizations, internal architecture
+unification, public API ergonomics and SemVer hygiene, optional Cargo features,
+and the `jsonwebtoken 12` dependency upgrade resolving all remaining RustSec
+advisories. Read [MIGRATION.md](MIGRATION.md#0270-to-0280) before upgrading.
 
-- Added six additive, optional Cargo features — `graphql`, `password`, `totp`,
-  `oidc`, `oauth2`, and `api-tokens` — all enabled in `default` for full
-  backwards compatibility while allowing minimal consumers (such as stateless
-  JWT resource servers) to opt into `default-features = false` and avoid
-  compiling `async-graphql`, `argon2`, `futures-channel`, `sha1`, `hmac`,
-  `data-encoding`, and `percent-encoding` (#69).
-- Preserved `async-graphql = { version = "7", default-features = false, optional = true }`
+### Breaking changes
+
+- **Public `jsonwebtoken` 12 upgrade:** Upgraded `jsonwebtoken` from 11 to 12
+  (`features = ["rust_crypto"]`). Because `agql-auth` re-exports
+  `jsonwebtoken::Algorithm` and `jsonwebtoken::DecodingKey` in its public API
+  (`AccessTokenValidatorBuilder::allowed_algorithms`, `ResolvedKey`,
+  `OidcProviderConfig::allowed_id_token_algs`), hosts referencing those types
+  must align on `jsonwebtoken` 12 (where `EncodingKey::from_secret` and
+  `DecodingKey::from_secret` also return `Result`).
+- **`#[non_exhaustive]` & builders (#68):** Marked `AuthError`,
+  `AuthPrincipal`, `AuthPrincipalRef`, rate-limit/revocation enums, config
+  structs (`AuthConfig`, `PasswordHashingConfig`, `AuthRateLimitConfig`,
+  `AuthRateLimitPolicy`, `ClientMetadata`, `OidcProviderConfig`,
+  `MicrosoftEntraConfig`, `ChannelIdentity`), and `models::*` structs
+  `#[non_exhaustive]` with constructors and `with_*` builders.
+- **Trimmed `prelude` and curated public domain modules (#68):** Trimmed
+  `agql_auth::prelude` to focused core symbols (adding `AuthResult`,
+  `PasswordHashingConfig`, `PasswordWorkPool*`, `AuthErrorDiagnostic`,
+  `AuthPrincipalRef`, `RevalidatedPrincipal`, strict context extractors,
+  `RequireRole`, `RequireOperation`, `RequireResource`, and authorization-role
+  limit constants); specialized types are imported from domain modules
+  (`agql_auth::oidc`, `agql_auth::oauth2`, `agql_auth::assurance`,
+  `agql_auth::role_scope`, `agql_auth::keys`, `agql_auth::stores`, etc.) or the
+  crate root.
+- **Typed request/context structs & simplified `logout` (#68):**
+  - Consolidated telescoping session-issuance methods into
+    `AuthService::issue_session(SessionIssueRequest)`.
+  - Consolidated TOTP verification variants into async
+    `AuthService::verify_totp(TotpVerificationRequest)`.
+  - Consolidated OIDC / OAuth 2.0 callback methods into
+    `OidcProvider::login_with_callback(OidcLoginCallbackContext, input)` and
+    `OAuth2Provider::login_with_callback(OAuth2LoginCallbackContext, input)`.
+  - Simplified `AuthService::logout(refresh_token)` to always revoke the
+    session family.
+- **Architecture unification & OIDC/OAuth 2.0 deduplication (#67):**
+  - Made `AuthService::{inject_http_auth, inject_http_auth_with_confirmation,
+    authenticate_connection_init_value,
+    authenticate_connection_init_value_with_confirmation,
+    issue_access_token_only}` synchronous `fn`s, and aligned
+    `authenticate_connection_init_value*` to borrow `&JsonValue` and accept
+    `authorization_keys: &[&str]`.
+  - Unified OIDC error callbacks to return `AuthError::OAuthProviderError`
+    (matching `OAuth2Provider`), changed `OidcLoginResult::external_identity`
+    and `OAuth2LoginResult::external_identity` to `Option<ExternalIdentity>`,
+    rejected empty OIDC `code`/`state` and whitespace/control-char scopes, and
+    delegated `ScopeMatch::has_any_scope` / `has_all_scopes` overrides directly
+    from principal helpers.
+- **Hot-path performance & concurrency APIs (#64):**
+  - Boxed `AuthPrincipal::User(Box<AuthUser>)` to shrink enum stack size from
+    ~850 B to ~184 B.
+  - Changed `ResolvedKey::decoding_key` to `Arc<DecodingKey>`.
+  - Changed `RotatingJwksKeySet::begin_forced_refresh` to return
+    `Option<ForcedRefreshGuard>` and removed `end_forced_refresh`.
+  - Changed GraphQL guard constructors to accept
+    `impl Into<Cow<'static, str>>`.
+- **Store & model contract hardening (#53, #60, #61, #63):**
+  - Replaced `PasswordResetTokenStore::insert_password_reset_token` with atomic
+    `replace_password_reset_token(token_id, user_id, expires_at, issued_at) -> AuthResult<u64>`.
+  - Removed legacy `AuthConfig::jwt_secret` mirror field; added `Drop`
+    zeroization on secret-bearing config, model, token, challenge, and state
+    types (disallowing partial field moves and `..record` struct updates).
+  - Added `#[serde(deny_unknown_fields)]` to host config and policy structs,
+    renamed `MicrosoftEntraConfig::allow_consumers` to
+    `allow_consumer_accounts`, and added `ReauthorizationPolicy::max_interval`.
+  - Added `principal_kind` to `PurposeBoundGrantReference`, changed
+    `PurposeBoundGrantReference::evaluate` to take `PurposeGrantBoundary<'_>`,
+    added `organization_id` to `PrincipalReference`, and added MFA/assurance
+    ceiling fields to `DelegationGrantCeiling`.
+
+### Security
+
+- Hardened access-token `cnf`, claim, key, and validator checks (#62);
+  hierarchical scope matching and role-scope validation (#57); OIDC and OAuth
+  2.0 issuer, endpoint, tenant, and claim validation (#58); `CombinedAuth`,
+  `ApiTokenService`, decision, guards, `AuthError`, and store contracts (#59);
+  whole-second `auth_time` and assurance policy validation (#55); and GraphQL
+  refresh-token sanitization and directive edge cases (#56).
+- Hardened `AuthService` rotation, rate-limit backoff/refund settlement,
+  IPv4/IPv6 client IP canonicalization, atomic password-reset replacement and
+  consumption, subsecond session-deadline guards, constant-time full-window
+  TOTP verification, and purpose-token claim/order checks (#60).
+- Zeroized secrets across configs, models, RNG buffers, and async HTTP flows
+  (#61).
+- Hardened config validation (`AuthConfig::validate`, TTL/skew/rate-limit
+  bounds) and fail-closed `ReauthorizationPolicy::next_deadline` cadence (#63).
+- Hardened delegation, `PrincipalReference`, `ResolvedPrincipal`,
+  `VerifiedActiveUserSession`, `revalidate_sensitive_principal`, actor-token
+  rejection on session management and delegation parents, and fail-closed
+  `PurposeBoundGrantReference` evaluation (#53).
+
+### Added
+
+- **Optional Cargo features (#69):** Added six additive, optional Cargo
+  features — `graphql`, `password`, `totp`, `oidc`, `oauth2`, and
+  `api-tokens` — all enabled in `default` so existing hosts stay unchanged
+  while minimal consumers can opt into `default-features = false`. Preserved
+  `async-graphql = { version = "7", default-features = false, optional = true }`
   so enabling `graphql` continues to contribute zero `async-graphql` default or
-  named features (#69).
-- Updated `scripts/release.py` and `.github/workflows/ci.yml` to validate the
-  explicit feature matrix (`--no-default-features`, each individual feature,
-  and default features) (#69).
+  named features.
+- **`graphql-orm` integration primitives (#66):**
+  - Retained verified JWT `issuer` and matched `audience` on
+    `AccessTokenMetadata` (exposed via `AuthPrincipal::issuer()` /
+    `audience()` and propagated into `PrincipalReference` and
+    `ResolvedPrincipal`).
+  - Added `RevalidatedPrincipal` and
+    `revalidate_sensitive_principal_with_deadline` clamping effective deadlines,
+    plus `revalidate_sensitive_principal_with_scope_matcher` and
+    `ResolvedPrincipal::new_with_scope_matcher`.
+  - Added canonical `AuthUser::verified_assurance()`, strict multi-layer
+    `async-graphql` context extractors (`principal_from_ctx_strict[_opt]`,
+    `auth_user_from_ctx_strict[_opt]`, `principal_ref_from_ctx*`), hardened
+    built-in guards against schema-only/conflicting layers, and
+    `SignedRoleScopeCatalogue::verify_with_key_resolver` returning
+    `VerifiedRoleScopeCatalogue`.
+- **Multi-audience fixed delegation (#68):** Added
+  `AuthService::into_shared_with_fixed_audience_delegations` for configuring
+  multiple startup-selected private delegation audiences.
+- **Benchmarks (#65):** Added `benches/auth_benchmarks.rs` covering JWT
+  validation, scope matching, OIDC caching, rate limits, and hashing.
 
-### Dependencies and security hygiene
+### Performance
 
-- Updated `pin-project-lite` in `Cargo.lock` (and GraphQL feature consumer
-  fixture lockfiles) off yanked `0.2.17` to `0.2.19` (#54).
-- Replaced the direct `rand = "0.8"` dependency with `getrandom = "0.4"` via an
-  internal `fill_os_random` helper for OS-backed random token, PKCE, state,
-  nonce, JTI, login-code and TOTP secret generation (#54).
-- Recorded the disposition for `RUSTSEC-2026-0620` (`curve25519-dalek` 4.1.3 via
-  `jsonwebtoken` 11.1 `ed25519-dalek`) in `.cargo/audit.toml` and
-  `docs/dependency-advisories.md` pending the breaking `jsonwebtoken` 12 upgrade
-  (#54).
+- Optimized the access-token validation hot path, JWKS lock contention,
+  zero-allocation GraphQL guards (`from_static`), and principal inspection
+  (`AuthPrincipalRef`) (#64).
+- Optimized scope matching, OIDC metadata/JWKS caching, rate-limit round-trips,
+  in-memory store operations, and password work pool dispatch (#65).
+
+### Deprecations
+
+- Deprecated `AuthService::with_refresh_rotation_clock` (use
+  `with_session_clock`), `OidcHttpClient` (use `OAuthHttpClient`), and
+  `OidcCallbackInput` (use `OAuthCallbackInput`) (#67).
+
+### Dependencies, security hygiene, and CI
+
+- Upgraded `jsonwebtoken` 11.1.0 -> 12.0.0 (`rust_crypto`), updating `rsa` to
+  0.10.0, `p256`/`p384` to 0.14.0 (`crypto-bigint` 0.7.11), and `ed25519-dalek`
+  to 3.0.0 (`curve25519-dalek` 5.1.0). Resolved all three previously ignored
+  RustSec advisories (`RUSTSEC-2023-0071`, `RUSTSEC-2026-0387`,
+  `RUSTSEC-2026-0620`) and cleared `.cargo/audit.toml` to `ignore = []`.
+- Upgraded `argon2` 0.5.3 -> 0.6.0 (`password-hash` 0.6.1, using `getrandom`
+  0.4 directly instead of `rand_core`), `sha1` 0.10.7 -> 0.11.0, `sha2`
+  0.10.9 -> 0.11.3, `hmac` 0.12.1 -> 0.13.0 (deduplicating `digest` 0.11 with
+  `jsonwebtoken` 12), `zeroize` 1.9.0 -> 1.9.2, and `thiserror` 2.0.20 ->
+  2.0.21 — all compatible with MSRV 1.90.
+- Replaced direct `rand = "0.8"` with `getrandom = "0.4"` via an internal
+  `fill_os_random` helper and updated `pin-project-lite` off yanked 0.2.17 to
+  0.2.19 (#54).
+- Wired independent GraphQL feature-graph CI (`minimal` and `additive`
+  fixtures), explicit Cargo feature-matrix CI, and `scripts/release.py`
+  breaking-release checks (#69, #70), and updated pinned GitHub Actions
+  (`actions/checkout` v7.0.1, `actions/attest-build-provenance` v4.2.2,
+  `actions/upload-artifact` v7.0.2, `Swatinem/rust-cache` v2.9.3).
 
 ## 0.27.0
 

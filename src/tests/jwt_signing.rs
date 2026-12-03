@@ -544,7 +544,7 @@ fn legacy_access_tokens_without_typ_and_purpose_are_rejected() {
     let token = encode(
         &Header::new(Algorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
     )
     .unwrap();
 
@@ -561,7 +561,7 @@ fn access_token_rejects_wrong_purpose() {
     let token = encode(
         &Header::new(Algorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
     )
     .unwrap();
 
@@ -709,7 +709,7 @@ async fn rs256_rejects_algorithm_confusion_and_wrong_kid() {
     let hs_token = encode(
         &Header::new(Algorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
     )
     .unwrap();
     assert!(matches!(
