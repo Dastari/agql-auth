@@ -91,19 +91,35 @@ jobs:
         env:
           BREAKING: ${{ inputs.breaking }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           cargo install cargo-semver-checks --version 0.46.0 --locked
+          baseline="$(python3 scripts/release.py baseline)"
+          test -n "$baseline"
           # A pre-1.0 minor bump counts as major, which skips every breaking-change
           # lint. Check it as a minor so additive releases are really verified.
           # A declared breaking release (guarded by `release.py check-breaking`)
-          # still runs every lint and keeps the report, but does not block.
-          if cargo semver-checks --baseline-rev "$(python3 scripts/release.py baseline)" \
-              --default-features --release-type minor 2>&1 | tee semver-report.txt; then
+          # still runs every lint and keeps the report, but does not block on
+          # reported SemVer violations (baseline, build, or tool failures still fail).
+          set +e
+          cargo semver-checks --color never --baseline-rev "$baseline" \
+            --default-features --release-type minor 2>&1 | tee semver-report.txt
+          status=${PIPESTATUS[0]}
+          tee_status=${PIPESTATUS[1]}
+          set -e
+          if [[ "$tee_status" -ne 0 ]]; then
+            exit "$tee_status"
+          fi
+          if [[ "$status" -eq 0 ]]; then
             echo "SemVer checks passed."
-          elif [[ "$BREAKING" == true ]]; then
+          elif [[ "$BREAKING" == true ]] \
+            && grep -Eq '^[[:space:]]*Checked \[[^]]+\] [1-9][0-9]* checks:' semver-report.txt \
+            && grep -Eq '^[[:space:]]*Summary semver requires new (major|minor) version:' semver-report.txt; then
             echo "::warning title=Declared breaking release::cargo-semver-checks reported breaking changes; see the semver-report artifact and MIGRATION.md."
           else
-            exit 1
+            if [[ "$BREAKING" == true ]]; then
+              echo "::error title=SemVer check failed::cargo-semver-checks exited with status $status without producing a completed SemVer violation report."
+            fi
+            exit "$status"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ always() }}
