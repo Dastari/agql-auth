@@ -44,8 +44,12 @@ impl AuthUser {
     /// an interactive user session.
     ///
     /// Legacy tokens without a classification remain eligible for migration
-    /// compatibility. Newly issued sessionless and delegated grants fail.
+    /// compatibility unless they carry an impersonation/delegation `actor`
+    /// claim. Sessionless, delegated, and actor-bearing grants fail.
     pub fn require_session_management_eligible(&self) -> crate::AuthResult<()> {
+        if self.token_claims.is_delegated() {
+            return Err(crate::AuthError::Forbidden);
+        }
         match self.token_claims.grant_kind {
             None | Some(AccessTokenGrantKind::UserSession) => Ok(()),
             Some(
