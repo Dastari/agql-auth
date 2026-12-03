@@ -973,3 +973,63 @@ async fn role_and_delegation_binding_guards_enforce_claims() {
         .await;
     assert!(!res.errors.is_empty());
 }
+
+#[test]
+fn pqc_phase0_additive_public_apis_compile_and_enforce_contracts() {
+    use agql_auth::keys::{StaticHs384Key, StaticHs512Key};
+
+    let hs384_secret = "public-api-hs384-secret-with-at-least-48-bytes!!";
+    let hs512_secret = "public-api-hs512-secret-with-at-least-64-bytes-for-cnsa-2-level!";
+
+    let k384 = StaticHs384Key::from_secret(hs384_secret, Some("k384".to_string())).unwrap();
+    let k512 = StaticHs512Key::from_secret(hs512_secret, Some("k512".to_string())).unwrap();
+
+    // Validator builder accepts accept_hmac + hs384_secret / hs512_secret / resolvers.
+    assert!(
+        AccessTokenValidator::builder()
+            .issuer("https://issuer.example")
+            .audience("https://api.example")
+            .hs384_secret(hs384_secret)
+            .build()
+            .is_err()
+    );
+    let _v384 = AccessTokenValidator::builder()
+        .issuer("https://issuer.example")
+        .audience("https://api.example")
+        .hs384_secret(hs384_secret)
+        .accept_hmac(true)
+        .build()
+        .unwrap();
+    let _v512 = AccessTokenValidator::builder()
+        .issuer("https://issuer.example")
+        .audience("https://api.example")
+        .hs512_secret(hs512_secret)
+        .accept_hmac(true)
+        .build()
+        .unwrap();
+    let _v384_res = AccessTokenValidator::builder()
+        .issuer("https://issuer.example")
+        .audience("https://api.example")
+        .key_resolver(Arc::new(k384))
+        .accept_hmac(true)
+        .build()
+        .unwrap();
+    let _v512_res = AccessTokenValidator::builder()
+        .issuer("https://issuer.example")
+        .audience("https://api.example")
+        .key_resolver(Arc::new(k512))
+        .accept_hmac(true)
+        .build()
+        .unwrap();
+
+    #[cfg(feature = "totp")]
+    {
+        use agql_auth::{TotpAlgorithm, TotpOptions};
+        let default_opts = TotpOptions::new();
+        assert_eq!(default_opts.algorithm, TotpAlgorithm::Sha1);
+        let sha256_opts = TotpOptions::new().with_algorithm(TotpAlgorithm::Sha256);
+        assert_eq!(sha256_opts.algorithm, TotpAlgorithm::Sha256);
+        let sha512_opts = TotpOptions::new().with_algorithm(TotpAlgorithm::Sha512);
+        assert_eq!(sha512_opts.algorithm, TotpAlgorithm::Sha512);
+    }
+}

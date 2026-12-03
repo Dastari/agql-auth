@@ -2516,3 +2516,55 @@ pub(super) fn signed_id_token(claims: JsonValue, kid: &str) -> String {
     )
     .unwrap()
 }
+
+#[tokio::test]
+async fn oidc_jwks_caching_tolerates_rfc9964_akp_keys_alongside_classical_keys() {
+    let (provider, client) = generic_provider_and_client();
+    let mut mixed_jwks = jwks_document("rsa01");
+    mixed_jwks["keys"].as_array_mut().unwrap().insert(
+        0,
+        json!({
+            "kty": "AKP",
+            "alg": "ML-DSA-65",
+            "use": "sig",
+            "kid": "pqc-mldsa65-1",
+            "pub": "m1h1b2x5LXB1YmxpYy1rZXktcGxhY2Vob2xkZXItZm9yLXJmYy05OTY0LW1sLWRzYS02NQ"
+        }),
+    );
+    client
+        .get_responses
+        .lock()
+        .unwrap()
+        .insert(JWKS_URI.to_string(), mixed_jwks);
+
+    let state_store = MemoryOAuthStateStore::default();
+    let request = provider
+        .create_authorization_request(&state_store)
+        .await
+        .unwrap();
+    client.set_token_response(signed_id_token(valid_claims(&request.nonce), "rsa01"));
+
+    let outcome = provider
+        .handle_callback(&state_store, callback_with_code(&request, "auth-code"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.claims.subject, SUBJECT);
+
+    // An ID token referencing the skipped AKP key's kid must fail closed.
+    let second_request = provider
+        .create_authorization_request(&state_store)
+        .await
+        .unwrap();
+    client.set_token_response(signed_id_token(
+        valid_claims(&second_request.nonce),
+        "pqc-mldsa65-1",
+    ));
+    let err = provider
+        .handle_callback(
+            &state_store,
+            callback_with_code(&second_request, "auth-code"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AuthError::OidcTokenValidation(_)));
+}

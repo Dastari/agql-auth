@@ -887,3 +887,375 @@ fn validator_builder_rejects_silent_fallbacks_and_handles_non_rs256_resolvers() 
         "user-1"
     );
 }
+
+const TEST_HS384_SECRET: &str = "test-hs384-secret-must-be-at-least-48-bytes-long";
+const TEST_HS512_SECRET: &str = "test-hs512-secret-must-be-at-least-64-bytes-long-for-cnsa2-level";
+
+/// RFC 9964 Appendix A.1-style `kty: "AKP"` (`ML-DSA-65`) public JWK structure.
+fn rfc9964_akp_jwk(kid: Option<&str>, alg: Option<&str>) -> JsonValue {
+    let mut obj = serde_json::Map::new();
+    obj.insert("kty".to_string(), json!("AKP"));
+    obj.insert("use".to_string(), json!("sig"));
+    if let Some(alg) = alg {
+        obj.insert("alg".to_string(), json!(alg));
+    }
+    if let Some(kid) = kid {
+        obj.insert("kid".to_string(), json!(kid));
+    }
+    obj.insert(
+        "pub".to_string(),
+        json!("m1h1b2x5LXB1YmxpYy1rZXktcGxhY2Vob2xkZXItZm9yLXJmYy05OTY0LW1sLWRzYS02NQ"),
+    );
+    JsonValue::Object(obj)
+}
+
+#[tokio::test]
+async fn rfc9964_akp_keys_are_skipped_in_mixed_static_and_rotating_jwks() {
+    let rsa = issuer(RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A, "rsa-key-1");
+    let rsa_jwk = jwks_keys(&rsa)[0].clone();
+    let ec_jwk = json!({
+        "kty": "EC",
+        "crv": "P-256",
+        "use": "sig",
+        "alg": "ES256",
+        "kid": "ec-key-1",
+        "x": EC_X,
+        "y": EC_Y,
+    });
+    let akp_mldsa44 = rfc9964_akp_jwk(Some("mldsa-44-1"), Some("ML-DSA-44"));
+    let akp_mldsa65 = rfc9964_akp_jwk(Some("mldsa-65-1"), Some("ML-DSA-65"));
+    let akp_mldsa87 = rfc9964_akp_jwk(Some("mldsa-87-1"), Some("ML-DSA-87"));
+
+    let mixed_jwks = json!({
+        "keys": [akp_mldsa44, rsa_jwk, akp_mldsa65, ec_jwk, akp_mldsa87]
+    })
+    .to_string();
+
+    // StaticJwksKeySet skips AKP keys while keeping classical RSA and EC keys.
+    let static_set = StaticJwksKeySet::from_jwks_json(&mixed_jwks).unwrap();
+    assert_eq!(
+        static_set.resolve(Some("rsa-key-1")).unwrap().algorithm,
+        Algorithm::RS256
+    );
+    assert_eq!(
+        static_set.resolve(Some("ec-key-1")).unwrap().algorithm,
+        Algorithm::ES256
+    );
+    assert!(matches!(
+        static_set.resolve(Some("mldsa-65-1")),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    let mut known = static_set.known_algorithms().unwrap();
+    known.sort_by_key(|alg| format!("{alg:?}"));
+    assert_eq!(known, vec![Algorithm::ES256, Algorithm::RS256]);
+
+    // AccessTokenValidator and RotatingJwksKeySet validate classical tokens seamlessly.
+    let rsa_token = access_token(&rsa).await;
+    let ec_token = sign(
+        header(Algorithm::ES256, Some("ec-key-1")),
+        &EncodingKey::from_ec_pem(EC_PRIVATE_KEY_PKCS8.as_bytes()).unwrap(),
+    );
+
+    let validator = validator_builder().jwks_json(&mixed_jwks).build().unwrap();
+    assert_eq!(
+        validator
+            .authenticate_access_token(&rsa_token)
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+    assert_eq!(
+        validator
+            .authenticate_access_token(&ec_token)
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+
+    let rotating =
+        Arc::new(RotatingJwksKeySet::new(&mixed_jwks, KeyRefreshPolicy::default()).unwrap());
+    let rotating_validator = validator_builder()
+        .key_resolver(rotating.clone())
+        .build()
+        .unwrap();
+    assert_eq!(
+        rotating_validator
+            .authenticate_access_token(&rsa_token)
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+    // Rotating refresh to a new mixed JWKS also succeeds.
+    rotating.replace_jwks(&mixed_jwks).unwrap();
+    assert_eq!(
+        rotating_validator
+            .authenticate_access_token(&ec_token)
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+}
+
+#[test]
+fn rfc9964_jwks_still_fails_closed_on_invalid_or_empty_key_sets() {
+    let rsa = issuer(RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A, "rsa-key-1");
+    let rsa_jwk = jwks_keys(&rsa)[0].clone();
+
+    // 1. Document containing ONLY AKP keys (zero supported signing keys).
+    let akp_only = json!({
+        "keys": [rfc9964_akp_jwk(Some("mldsa-65-1"), Some("ML-DSA-65"))]
+    });
+    // 2. Duplicate kid between an AKP key and a supported RSA key.
+    let duplicate_kid = json!({
+        "keys": [
+            rsa_jwk.clone(),
+            rfc9964_akp_jwk(Some("rsa-key-1"), Some("ML-DSA-65"))
+        ]
+    });
+    // 3. Duplicate kid between two AKP keys.
+    let duplicate_akp_kid = json!({
+        "keys": [
+            rsa_jwk.clone(),
+            rfc9964_akp_jwk(Some("pqc-dup"), Some("ML-DSA-44")),
+            rfc9964_akp_jwk(Some("pqc-dup"), Some("ML-DSA-65")),
+        ]
+    });
+    // 4. Unnamed AKP key in a multi-key document.
+    let unnamed_akp = json!({
+        "keys": [rsa_jwk.clone(), rfc9964_akp_jwk(None, Some("ML-DSA-65"))]
+    });
+    // 5. Blank/whitespace kid on an AKP key.
+    let blank_akp_kid = json!({
+        "keys": [rsa_jwk.clone(), rfc9964_akp_jwk(Some("   "), Some("ML-DSA-65"))]
+    });
+    // 6. AKP key claiming a known classical or HMAC algorithm (mismatch).
+    let akp_claiming_rs256 = json!({
+        "keys": [rsa_jwk.clone(), rfc9964_akp_jwk(Some("bad-alg"), Some("RS256"))]
+    });
+    let akp_claiming_hs256 = json!({
+        "keys": [rsa_jwk.clone(), rfc9964_akp_jwk(Some("bad-hmac"), Some("HS256"))]
+    });
+    // 7. Symmetric `oct` key (valid or malformed) alongside RSA must still fail closed.
+    let oct_alongside_rsa = json!({
+        "keys": [
+            rsa_jwk.clone(),
+            { "kty": "oct", "kid": "sym-1", "k": "c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3JldA" }
+        ]
+    });
+    let malformed_oct_alongside_rsa = json!({
+        "keys": [rsa_jwk.clone(), { "kty": "oct", "kid": "sym-missing-k" }]
+    });
+    // 8. Malformed classical keys (`RSA`/`EC`/`OKP`) or unsupported curves falling into `Other`.
+    let malformed_rsa = json!({
+        "keys": [rsa_jwk.clone(), { "kty": "RSA", "kid": "broken-rsa" }]
+    });
+    let unsupported_ec_curve = json!({
+        "keys": [
+            rsa_jwk.clone(),
+            { "kty": "EC", "crv": "secp256k1", "kid": "secp256k1-1", "x": EC_X, "y": EC_Y }
+        ]
+    });
+    let unsupported_okp_curve = json!({
+        "keys": [
+            rsa_jwk.clone(),
+            { "kty": "OKP", "crv": "Ed448", "kid": "ed448-1", "x": EC_X }
+        ]
+    });
+    // 9. Missing `kty` entry.
+    let missing_kty = json!({
+        "keys": [rsa_jwk, { "kid": "no-kty", "pub": "abc" }]
+    });
+
+    for (label, doc) in [
+        ("akp_only", akp_only),
+        ("duplicate_kid", duplicate_kid),
+        ("duplicate_akp_kid", duplicate_akp_kid),
+        ("unnamed_akp", unnamed_akp),
+        ("blank_akp_kid", blank_akp_kid),
+        ("akp_claiming_rs256", akp_claiming_rs256),
+        ("akp_claiming_hs256", akp_claiming_hs256),
+        ("oct_alongside_rsa", oct_alongside_rsa),
+        ("malformed_oct_alongside_rsa", malformed_oct_alongside_rsa),
+        ("malformed_rsa", malformed_rsa),
+        ("unsupported_ec_curve", unsupported_ec_curve),
+        ("unsupported_okp_curve", unsupported_okp_curve),
+        ("missing_kty", missing_kty),
+    ] {
+        assert!(
+            matches!(
+                StaticJwksKeySet::from_jwks_json(&doc.to_string()),
+                Err(AuthError::InvalidConfiguration(_))
+            ),
+            "case {label} should have failed closed"
+        );
+    }
+}
+
+#[test]
+fn hs384_and_hs512_static_keys_and_validator_enforce_lengths_opt_in_and_algorithm_isolation() {
+    // Secret length enforcement: 47 bytes rejected / 48 accepted for HS384; 63 rejected / 64 accepted for HS512.
+    let short_384 = "a".repeat(47);
+    let exact_384 = "a".repeat(48);
+    let short_512 = "b".repeat(63);
+    let exact_512 = "b".repeat(64);
+
+    assert!(matches!(
+        StaticHs384Key::from_secret(&short_384, None),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+    assert!(StaticHs384Key::from_secret(&exact_384, None).is_ok());
+
+    assert!(matches!(
+        StaticHs512Key::from_secret(&short_512, None),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+    assert!(StaticHs512Key::from_secret(&exact_512, None).is_ok());
+
+    // Blank kids are rejected; configured kids are enforced.
+    assert!(matches!(
+        StaticHs384Key::from_secret(TEST_HS384_SECRET, Some("  ".to_string())),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+    assert!(matches!(
+        StaticHs512Key::from_secret(TEST_HS512_SECRET, Some("".to_string())),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+    let pinned_384 = StaticHs384Key::from_secret(TEST_HS384_SECRET, Some("k384".into())).unwrap();
+    assert!(matches!(
+        pinned_384.resolve(None),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        pinned_384.resolve(Some("other")),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert_eq!(
+        pinned_384.resolve(Some("k384")).unwrap().algorithm,
+        Algorithm::HS384
+    );
+    assert!(!format!("{pinned_384:?}").contains(TEST_HS384_SECRET));
+
+    let pinned_512 = StaticHs512Key::from_secret(TEST_HS512_SECRET, Some("k512".into())).unwrap();
+    assert!(matches!(
+        pinned_512.resolve(None),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert_eq!(
+        pinned_512.resolve(Some("k512")).unwrap().algorithm,
+        Algorithm::HS512
+    );
+    assert!(!format!("{pinned_512:?}").contains(TEST_HS512_SECRET));
+
+    // Explicit HMAC opt-in is required for builder helpers and resolvers alike.
+    assert!(matches!(
+        validator_builder().hs384_secret(TEST_HS384_SECRET).build(),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+    assert!(matches!(
+        validator_builder().hs512_secret(TEST_HS512_SECRET).build(),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+    assert!(matches!(
+        validator_builder()
+            .key_resolver(Arc::new(
+                StaticHs384Key::from_secret(TEST_HS384_SECRET, None).unwrap()
+            ))
+            .build(),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+    assert!(matches!(
+        validator_builder()
+            .key_resolver(Arc::new(
+                StaticHs512Key::from_secret(TEST_HS512_SECRET, None).unwrap()
+            ))
+            .build(),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+
+    // Short secrets fail via builder even with accept_hmac(true).
+    assert!(matches!(
+        validator_builder()
+            .hs384_secret(&short_384)
+            .accept_hmac(true)
+            .build(),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+    assert!(matches!(
+        validator_builder()
+            .hs512_secret(&short_512)
+            .accept_hmac(true)
+            .build(),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+
+    // Valid HS256, HS384, and HS512 tokens signed with the same 64-byte key material
+    // must only validate against the matching algorithm validator (cross-algorithm rejection).
+    let shared_secret = TEST_HS512_SECRET;
+    let tok_256 = sign(
+        header(Algorithm::HS256, None),
+        &EncodingKey::from_secret(shared_secret.as_bytes()).unwrap(),
+    );
+    let tok_384 = sign(
+        header(Algorithm::HS384, None),
+        &EncodingKey::from_secret(shared_secret.as_bytes()).unwrap(),
+    );
+    let tok_512 = sign(
+        header(Algorithm::HS512, None),
+        &EncodingKey::from_secret(shared_secret.as_bytes()).unwrap(),
+    );
+
+    let v256 = validator_builder()
+        .hs256_secret(shared_secret)
+        .accept_hmac(true)
+        .build()
+        .unwrap();
+    let v384 = validator_builder()
+        .hs384_secret(shared_secret)
+        .accept_hmac(true)
+        .build()
+        .unwrap();
+    let v512 = validator_builder()
+        .hs512_secret(shared_secret)
+        .accept_hs256(true) // Backwards-compatible alias works identically for HS512 too.
+        .build()
+        .unwrap();
+
+    assert_eq!(
+        v256.authenticate_access_token(&tok_256).unwrap().user_id,
+        "user-1"
+    );
+    assert!(matches!(
+        v256.authenticate_access_token(&tok_384),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        v256.authenticate_access_token(&tok_512),
+        Err(AuthError::InvalidAccessToken)
+    ));
+
+    assert_eq!(
+        v384.authenticate_access_token(&tok_384).unwrap().user_id,
+        "user-1"
+    );
+    assert!(matches!(
+        v384.authenticate_access_token(&tok_256),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        v384.authenticate_access_token(&tok_512),
+        Err(AuthError::InvalidAccessToken)
+    ));
+
+    assert_eq!(
+        v512.authenticate_access_token(&tok_512).unwrap().user_id,
+        "user-1"
+    );
+    assert!(matches!(
+        v512.authenticate_access_token(&tok_256),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        v512.authenticate_access_token(&tok_384),
+        Err(AuthError::InvalidAccessToken)
+    ));
+}

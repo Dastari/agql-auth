@@ -425,6 +425,7 @@ client secrets (Sign in with Apple) are covered in
 - [Durable principal lifecycle](docs/principal-lifecycle.md)
 - [Public error codes](docs/public-error-codes.md)
 - [JWT signing and JWKS](docs/jwt-signing-and-jwks.md)
+- [Post-quantum cryptography posture and roadmap](docs/post-quantum.md)
 - [Microsoft Entra OIDC](docs/microsoft-entra-oidc.md)
 - [OIDC reauthentication and step-up](docs/oidc-step-up.md)
 - [OAuth 2.0 userinfo providers](docs/oauth2-userinfo-providers.md)

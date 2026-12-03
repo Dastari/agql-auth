@@ -615,6 +615,36 @@ impl Drop for TotpProvisioning {
     }
 }
 
+/// HMAC digest algorithm for RFC 6238 TOTP generation and verification.
+///
+/// Defaults to [`Self::Sha1`] for compatibility with existing authenticator
+/// apps. Select [`Self::Sha256`] or [`Self::Sha512`] for stronger symmetric
+/// security margins when clients support RFC 6238 SHA-2 algorithms.
+#[cfg(feature = "totp")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum TotpAlgorithm {
+    /// HMAC-SHA1 (RFC 4226 / RFC 6238 default).
+    #[default]
+    Sha1,
+    /// HMAC-SHA256 (RFC 6238).
+    Sha256,
+    /// HMAC-SHA512 (RFC 6238).
+    Sha512,
+}
+
+#[cfg(feature = "totp")]
+impl TotpAlgorithm {
+    /// Returns the `algorithm` query parameter value used in `otpauth://` URIs.
+    pub(crate) const fn uri_param(self) -> &'static str {
+        match self {
+            Self::Sha1 => "SHA1",
+            Self::Sha256 => "SHA256",
+            Self::Sha512 => "SHA512",
+        }
+    }
+}
+
 /// TOTP generation and validation options.
 #[cfg(feature = "totp")]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -627,6 +657,9 @@ pub struct TotpOptions {
     pub period_seconds: u64,
     /// Allowed number of time steps before and after the current step, 0 to 2.
     pub allowed_skew: u64,
+    /// HMAC digest algorithm, defaulting to [`TotpAlgorithm::Sha1`].
+    #[serde(default)]
+    pub algorithm: TotpAlgorithm,
 }
 
 #[cfg(feature = "totp")]
@@ -636,13 +669,14 @@ impl Default for TotpOptions {
             digits: 6,
             period_seconds: 30,
             allowed_skew: 1,
+            algorithm: TotpAlgorithm::Sha1,
         }
     }
 }
 
 #[cfg(feature = "totp")]
 impl TotpOptions {
-    /// Creates default TOTP options (6 digits, 30-second period, skew of 1 step).
+    /// Creates default TOTP options (6 digits, 30-second period, skew of 1 step, SHA-1).
     pub fn new() -> Self {
         Self::default()
     }
@@ -665,6 +699,13 @@ impl TotpOptions {
     #[must_use]
     pub fn with_allowed_skew(mut self, allowed_skew: u64) -> Self {
         self.allowed_skew = allowed_skew;
+        self
+    }
+
+    /// Sets the RFC 6238 HMAC digest algorithm (`Sha1`, `Sha256`, or `Sha512`).
+    #[must_use]
+    pub fn with_algorithm(mut self, algorithm: TotpAlgorithm) -> Self {
+        self.algorithm = algorithm;
         self
     }
 }

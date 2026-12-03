@@ -5,13 +5,14 @@ use async_graphql::{Data, Request};
 use jsonwebtoken::{Algorithm, Validation, decode_header};
 #[cfg(feature = "graphql")]
 use serde_json::Value as JsonValue;
+use zeroize::Zeroizing;
 
 use crate::claims::{ClaimRequirements, PresentedConfirmation};
 use crate::clock::{Clock, SystemClock};
 use crate::config::LegacyScopeClaims;
 use crate::keys::{
-    AccessTokenKeyResolver, StaticHs256Key, StaticJwksKeySet, StaticRs256Key, is_hmac,
-    validate_hs256_secret,
+    AccessTokenKeyResolver, StaticHs256Key, StaticHs384Key, StaticHs512Key, StaticJwksKeySet,
+    StaticRs256Key, is_hmac, validate_hs256_secret, validate_hs384_secret, validate_hs512_secret,
 };
 #[cfg(feature = "graphql")]
 use crate::scope_match::AuthRuntime;
@@ -66,7 +67,9 @@ pub struct AccessTokenValidatorBuilder {
 enum ValidatorKeyMaterial {
     Rs256PublicPem(String),
     JwksJson(String),
-    Hs256Secret(String),
+    Hs256Secret(Zeroizing<String>),
+    Hs384Secret(Zeroizing<String>),
+    Hs512Secret(Zeroizing<String>),
 }
 
 impl AccessTokenValidatorBuilder {
@@ -164,19 +167,54 @@ impl AccessTokenValidatorBuilder {
         self
     }
 
-    /// Uses an HS256 secret. HS256 remains disabled unless
-    /// [`Self::accept_hs256`] is also set to `true`.
+    /// Uses an HS256 secret (minimum 32 bytes / 256 bits). HS256 remains
+    /// disabled unless [`Self::accept_hmac`] (or [`Self::accept_hs256`]) is
+    /// also set to `true`.
     pub fn hs256_secret(mut self, secret: impl Into<String>) -> Self {
-        self.key_material = Some(ValidatorKeyMaterial::Hs256Secret(secret.into()));
+        self.key_material = Some(ValidatorKeyMaterial::Hs256Secret(Zeroizing::new(
+            secret.into(),
+        )));
+        self
+    }
+
+    /// Uses an HS384 secret (minimum 48 bytes / 384 bits). HS384 remains
+    /// disabled unless [`Self::accept_hmac`] (or [`Self::accept_hs256`]) is
+    /// also set to `true`.
+    pub fn hs384_secret(mut self, secret: impl Into<String>) -> Self {
+        self.key_material = Some(ValidatorKeyMaterial::Hs384Secret(Zeroizing::new(
+            secret.into(),
+        )));
+        self
+    }
+
+    /// Uses an HS512 secret (minimum 64 bytes / 512 bits). HS512 remains
+    /// disabled unless [`Self::accept_hmac`] (or [`Self::accept_hs256`]) is
+    /// also set to `true`.
+    pub fn hs512_secret(mut self, secret: impl Into<String>) -> Self {
+        self.key_material = Some(ValidatorKeyMaterial::Hs512Secret(Zeroizing::new(
+            secret.into(),
+        )));
         self
     }
 
     /// Explicitly enables or disables HMAC (HS256, HS384, HS512) validation.
     ///
-    /// Without it, every HMAC key is refused: from [`Self::hs256_secret`], from
-    /// a [`Self::key_resolver`] at build time or per request, and in
-    /// [`Self::allowed_algorithms`].
+    /// Without it, every HMAC key is refused: from [`Self::hs256_secret`],
+    /// [`Self::hs384_secret`], [`Self::hs512_secret`], from a
+    /// [`Self::key_resolver`] at build time or per request, and in
+    /// [`Self::allowed_algorithms`]. See also [`Self::accept_hmac`].
     pub fn accept_hs256(mut self, yes: bool) -> Self {
+        self.accept_hs256 = yes;
+        self
+    }
+
+    /// Explicitly enables or disables HMAC (HS256, HS384, HS512) validation.
+    ///
+    /// Alias for [`Self::accept_hs256`]. Without it, every HMAC key is refused:
+    /// from [`Self::hs256_secret`], [`Self::hs384_secret`],
+    /// [`Self::hs512_secret`], from a [`Self::key_resolver`] at build time or
+    /// per request, and in [`Self::allowed_algorithms`].
+    pub fn accept_hmac(mut self, yes: bool) -> Self {
         self.accept_hs256 = yes;
         self
     }
@@ -752,6 +790,30 @@ fn build_key_resolver(
                 as Arc<dyn AccessTokenKeyResolver>;
             Ok(BuiltKeyResolver {
                 default_algorithms: Some(vec![Algorithm::HS256]),
+                resolver,
+            })
+        }
+        Some(ValidatorKeyMaterial::Hs384Secret(secret)) => {
+            if !accept_hs256 {
+                return Err(hmac_refused());
+            }
+            validate_hs384_secret(&secret)?;
+            let resolver = Arc::new(StaticHs384Key::from_secret(&secret, single_kid()?)?)
+                as Arc<dyn AccessTokenKeyResolver>;
+            Ok(BuiltKeyResolver {
+                default_algorithms: Some(vec![Algorithm::HS384]),
+                resolver,
+            })
+        }
+        Some(ValidatorKeyMaterial::Hs512Secret(secret)) => {
+            if !accept_hs256 {
+                return Err(hmac_refused());
+            }
+            validate_hs512_secret(&secret)?;
+            let resolver = Arc::new(StaticHs512Key::from_secret(&secret, single_kid()?)?)
+                as Arc<dyn AccessTokenKeyResolver>;
+            Ok(BuiltKeyResolver {
+                default_algorithms: Some(vec![Algorithm::HS512]),
                 resolver,
             })
         }

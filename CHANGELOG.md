@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.28.1
+
+Additive Phase 0 post-quantum crypto-agility release with zero new crate
+dependencies and zero breaking API changes (#91).
+
+### Interoperability
+
+- **RFC 9964 mixed-JWKS tolerance (`StaticJwksKeySet`, `RotatingJwksKeySet`,
+  `OidcProvider`):** Skip unrecognized future JWK key types such as RFC 9964
+  `kty: "AKP"` (`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`) during transitional
+  dual-key IdP rollouts when at least one supported classical signing key is
+  present. Continues to fail closed on symmetric `oct` keys, malformed or
+  unsupported classical (`RSA`, `EC`, `OKP`) keys, weak RSA keys (`< 2048`
+  bits), blank or duplicate `kid`s across all signing keys, unnamed keys in
+  multi-key documents, `AKP` keys claiming known classical/HMAC/encryption
+  `alg` values, and documents with zero supported signing keys.
+
+### Added
+
+- **CNSA 2.0-strength symmetric access-token validation (`HS384` / `HS512`):**
+  Added `StaticHs384Key` (minimum 48-byte / 384-bit secret), `StaticHs512Key`
+  (minimum 64-byte / 512-bit secret), and `AccessTokenValidatorBuilder`
+  methods `hs384_secret`, `hs512_secret`, and `accept_hmac` (alias for
+  `accept_hs256`). Enforces explicit HMAC opt-in, secret-length bounds, `kid`
+  pinning, and strict cross-algorithm isolation.
+- **RFC 6238 SHA-256 and SHA-512 TOTP (`totp` feature):** Added
+  `#[non_exhaustive] TotpAlgorithm` (`Sha1`, `Sha256`, `Sha512`; default
+  `Sha1`), `TotpOptions::algorithm` (with `#[serde(default)]`) and
+  `TotpOptions::with_algorithm`, dynamic-truncation `HMAC-SHA256` and
+  `HMAC-SHA512` verification validated against all RFC 6238 Appendix B test
+  vectors, and `algorithm=SHA256` / `algorithm=SHA512` emission in `otpauth://`
+  provisioning URIs.
+
+### Documentation
+
+- Added [docs/post-quantum.md](docs/post-quantum.md) documenting `agql-auth`'s
+  cryptographic posture against NIST FIPS 203/204/205, IETF RFC 9964, and NSA
+  CNSA 2.0, Phase 0 usage, Phase 1 (#92) / Phase 2 (#93) roadmap items, and
+  host-owned transport/header obligations, linked from `README.md`.
+
 ## 0.28.0
 
 Major pre-1.0 release consolidating security hardening, `graphql-orm` integration

@@ -129,8 +129,9 @@ where
 {
     /// Generates a random TOTP secret of `num_bytes` bytes.
     ///
-    /// `num_bytes` must be between 20 (the 160-bit length RFC 4226 recommends)
-    /// and 64 (the HMAC-SHA1 block size; longer keys are hashed down).
+    /// `num_bytes` must be between 20 (the 160-bit length RFC 4226 recommends
+    /// for SHA-1) and 64 (accommodating RFC 6238 recommended lengths of 32
+    /// bytes for SHA-256 and 64 bytes for SHA-512).
     pub fn generate_totp_secret(&self, num_bytes: usize) -> AuthResult<TotpSecret> {
         if !(MIN_GENERATED_TOTP_SECRET_BYTES..=MAX_GENERATED_TOTP_SECRET_BYTES).contains(&num_bytes)
         {
@@ -165,10 +166,11 @@ where
         let account_name = account_name.into();
         let label = format!("{}:{}", issuer, account_name);
         let uri = format!(
-            "otpauth://totp/{}?secret={}&issuer={}&algorithm=SHA1&digits={}&period={}",
+            "otpauth://totp/{}?secret={}&issuer={}&algorithm={}&digits={}&period={}",
             utf8_percent_encode(&label, NON_ALPHANUMERIC),
             utf8_percent_encode(&secret.base32_secret, NON_ALPHANUMERIC),
             utf8_percent_encode(&issuer, NON_ALPHANUMERIC),
+            options.algorithm.uri_param(),
             options.digits,
             options.period_seconds
         );
@@ -302,6 +304,7 @@ fn match_totp_code(
             u64::try_from(step)
                 .map_err(|_| AuthError::InvalidConfiguration("invalid totp step".to_string()))?,
             options.digits,
+            options.algorithm,
         )?;
         let step_matches = expected.ct_eq(&submitted_value);
         // Evaluate every step in the skew window without early return while

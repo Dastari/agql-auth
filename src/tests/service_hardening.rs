@@ -623,11 +623,12 @@ async fn blank_principals_and_user_ids_are_rejected_consistently() {
         assert!(matches!(
             auth.verify_totp(
                 TotpVerificationRequest::new(&secret, "94287082", now)
-                    .with_options(TotpOptions {
-                        digits: 8,
-                        period_seconds: 30,
-                        allowed_skew: 0,
-                    })
+                    .with_options(
+                        TotpOptions::new()
+                            .with_digits(8)
+                            .with_period_seconds(30)
+                            .with_allowed_skew(0),
+                    )
                     .with_principal(blank)
                     .with_client_metadata(client_ip("198.51.100.30")),
             )
@@ -651,11 +652,12 @@ async fn blank_principals_and_user_ids_are_rejected_consistently() {
         assert!(matches!(
             auth.verify_totp(
                 TotpVerificationRequest::new(&secret, "94287082", now)
-                    .with_options(TotpOptions {
-                        digits: 8,
-                        period_seconds: 30,
-                        allowed_skew: 0,
-                    })
+                    .with_options(
+                        TotpOptions::new()
+                            .with_digits(8)
+                            .with_period_seconds(30)
+                            .with_allowed_skew(0),
+                    )
                     .with_principal(blank)
                     .with_replay_store(&NoopTotpReplayStore)
                     .with_client_metadata(client_ip("198.51.100.30")),
@@ -1152,16 +1154,15 @@ async fn totp_rejects_pre_epoch_zero_step_and_wrong_length_codes_and_matches_ske
     let auth = test_auth_service(Default::default(), Default::default());
     let raw_secret = b"12345678901234567890";
     let base32_secret = BASE32_NOPAD.encode(raw_secret);
-    let options = TotpOptions {
-        digits: 8,
-        period_seconds: 30,
-        allowed_skew: 0,
-    };
+    let options = TotpOptions::new()
+        .with_digits(8)
+        .with_period_seconds(30)
+        .with_allowed_skew(0);
 
     // Pre-epoch -1s maps to step -1, so step 0's code must NOT verify with skew = 0.
     let step0 = format!(
         "{:08}",
-        generate_totp_value_for_step(raw_secret, 0, 8).unwrap()
+        generate_totp_value_for_step(raw_secret, 0, 8, TotpAlgorithm::Sha1).unwrap()
     );
     assert!(matches!(
         auth.verify_totp(
@@ -1212,18 +1213,18 @@ async fn totp_rejects_pre_epoch_zero_step_and_wrong_length_codes_and_matches_ske
     }
 
     let store = RecordingTotpStore::default();
-    let skew_options = TotpOptions {
-        digits: 6,
-        period_seconds: 30,
-        allowed_skew: 1,
-    };
+    let skew_options = TotpOptions::new()
+        .with_digits(6)
+        .with_period_seconds(30)
+        .with_allowed_skew(1);
     let current_step = 10_i64;
     let check_time = OffsetDateTime::from_unix_timestamp(current_step * 30 + 5).unwrap();
     for offset in [-1_i64, 0, 1] {
         let target_step = current_step + offset;
         let code = format!(
             "{:06}",
-            generate_totp_value_for_step(raw_secret, target_step as u64, 6).unwrap()
+            generate_totp_value_for_step(raw_secret, target_step as u64, 6, TotpAlgorithm::Sha1)
+                .unwrap()
         );
         auth.verify_totp(
             TotpVerificationRequest::new(&base32_secret, &code, check_time)

@@ -9,18 +9,24 @@ use jsonwebtoken::errors::ErrorKind as JwtErrorKind;
 use serde_json::Value as JsonValue;
 #[cfg(feature = "totp")]
 use sha1::Sha1;
+#[cfg(feature = "totp")]
+use sha2::Sha512;
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 use zeroize::Zeroizing;
 
 #[cfg(feature = "password")]
 use crate::LoginChallengeOptions;
-#[cfg(feature = "totp")]
-use crate::TotpOptions;
 use crate::{AuthError, AuthResult};
+#[cfg(feature = "totp")]
+use crate::{TotpAlgorithm, TotpOptions};
 
 #[cfg(feature = "totp")]
 type HmacSha1 = Hmac<Sha1>;
+#[cfg(feature = "totp")]
+type HmacSha256 = Hmac<Sha256>;
+#[cfg(feature = "totp")]
+type HmacSha512 = Hmac<Sha512>;
 
 /// Login-code length bounds: at least one million codes, at most twelve digits.
 #[cfg(feature = "password")]
@@ -366,19 +372,44 @@ pub(crate) fn generate_totp_value_for_step(
     secret: &[u8],
     step: u64,
     digits: u32,
+    algorithm: TotpAlgorithm,
 ) -> AuthResult<u32> {
-    let mut mac = HmacSha1::new_from_slice(secret).map_err(|_| AuthError::InvalidTotpSecret)?;
-    mac.update(&step.to_be_bytes());
-    let digest = mac.finalize().into_bytes();
-    let offset = usize::from(digest[19] & 0x0f);
-    let binary = ((u32::from(digest[offset]) & 0x7f) << 24)
-        | (u32::from(digest[offset + 1]) << 16)
-        | (u32::from(digest[offset + 2]) << 8)
-        | u32::from(digest[offset + 3]);
-    let modulo = 10u32
-        .checked_pow(digits)
-        .ok_or_else(|| AuthError::InvalidConfiguration("invalid totp digits".to_string()))?;
-    Ok(binary % modulo)
+    fn dynamic_truncate(digest: &[u8], digits: u32) -> AuthResult<u32> {
+        let offset = usize::from(digest[digest.len() - 1] & 0x0f);
+        let binary = ((u32::from(digest[offset]) & 0x7f) << 24)
+            | (u32::from(digest[offset + 1]) << 16)
+            | (u32::from(digest[offset + 2]) << 8)
+            | u32::from(digest[offset + 3]);
+        let modulo = 10u32
+            .checked_pow(digits)
+            .ok_or_else(|| AuthError::InvalidConfiguration("invalid totp digits".to_string()))?;
+        Ok(binary % modulo)
+    }
+
+    let step_bytes = step.to_be_bytes();
+    match algorithm {
+        TotpAlgorithm::Sha1 => {
+            let mut mac =
+                HmacSha1::new_from_slice(secret).map_err(|_| AuthError::InvalidTotpSecret)?;
+            mac.update(&step_bytes);
+            let digest = mac.finalize().into_bytes();
+            dynamic_truncate(&digest, digits)
+        }
+        TotpAlgorithm::Sha256 => {
+            let mut mac =
+                HmacSha256::new_from_slice(secret).map_err(|_| AuthError::InvalidTotpSecret)?;
+            mac.update(&step_bytes);
+            let digest = mac.finalize().into_bytes();
+            dynamic_truncate(&digest, digits)
+        }
+        TotpAlgorithm::Sha512 => {
+            let mut mac =
+                HmacSha512::new_from_slice(secret).map_err(|_| AuthError::InvalidTotpSecret)?;
+            mac.update(&step_bytes);
+            let digest = mac.finalize().into_bytes();
+            dynamic_truncate(&digest, digits)
+        }
+    }
 }
 
 /// Decodes a stored TOTP secret, rejecting secrets shorter than 128 bits.
