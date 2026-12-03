@@ -1168,7 +1168,7 @@ where
     }
 
     /// Validates a bearer for a login/session-management endpoint and rejects
-    /// sessionless or delegated access-token-only credentials.
+    /// sessionless, delegated, or actor-bearing impersonation credentials.
     pub fn authenticate_session_management_bearer(
         &self,
         bearer_or_token: &str,
@@ -1626,15 +1626,10 @@ where
         };
         let source_reference = resolved.reference();
         if source_reference.kind != PrincipalReferenceKind::UserSession
+            || source_reference.actor_subject.is_some()
+            || source_user.require_session_management_eligible().is_err()
             || matches!(
                 source_reference.grant_kind,
-                Some(
-                    AccessTokenGrantKind::Sessionless
-                        | AccessTokenGrantKind::SessionBoundDelegation
-                )
-            )
-            || matches!(
-                source_user.token_claims.grant_kind,
                 Some(
                     AccessTokenGrantKind::Sessionless
                         | AccessTokenGrantKind::SessionBoundDelegation
@@ -1737,7 +1732,16 @@ where
         }
 
         let jti = Uuid::new_v4().to_string();
-        let assurance = current.session.assurance.as_ref();
+        let mut session = current.session.clone();
+        if let Some(assurance) = session.assurance.as_ref() {
+            assurance
+                .validate()
+                .map_err(|error| AuthError::InvalidConfiguration(error.to_string()))?;
+            if assurance.mfa != crate::MfaAcceptance::Satisfied {
+                session.mfa = crate::MfaState::default();
+            }
+        }
+        let assurance = session.assurance.as_ref();
         let auth_time = assurance.map(SessionAssurance::auth_time);
         let amr = assurance.map(|value| value.methods.clone());
         let acr = assurance.and_then(|value| value.acr.clone());
@@ -1746,7 +1750,7 @@ where
             session_id: current.session_id,
             roles: request.roles,
             scopes: request.scopes,
-            session: current.session.clone(),
+            session,
             token_claims: AccessTokenMetadata {
                 jti: Some(jti),
                 tenant_id: current.token_claims.tenant_id.clone(),
@@ -1803,19 +1807,15 @@ where
         current: &AuthUser,
         request: &SessionBoundAccessTokenOnlyRequest,
     ) -> AuthResult<()> {
-        if request
-            .roles
-            .iter()
-            .any(|role| !current.roles.contains(role))
+        if current.require_session_management_eligible().is_err()
+            || request
+                .roles
+                .iter()
+                .any(|role| !current.roles.contains(role))
             || request
                 .scopes
                 .iter()
                 .any(|scope| !self.scope_matcher.has_scope(&current.scopes, scope))
-            || current
-                .token_claims
-                .actor
-                .as_ref()
-                .is_some_and(|actor| actor != &request.binding.actor)
             || current
                 .token_claims
                 .cnf
@@ -1831,6 +1831,11 @@ where
                 .resource_id
                 .as_ref()
                 .is_some_and(|resource_id| resource_id != &request.binding.resource_id)
+            || current
+                .token_claims
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation != &request.binding.operation)
         {
             return Err(AuthError::Forbidden);
         }
@@ -2925,6 +2930,7 @@ fn validate_session_bound_access_token_only_request(
 ) -> AuthResult<()> {
     validate_access_token_ttl_and_claims(request.ttl, &request.additional_claims, config)?;
     if request.reference.kind != crate::PrincipalReferenceKind::UserSession
+        || request.reference.actor_subject.is_some()
         || matches!(
             request.reference.grant_kind,
             Some(AccessTokenGrantKind::Sessionless | AccessTokenGrantKind::SessionBoundDelegation)

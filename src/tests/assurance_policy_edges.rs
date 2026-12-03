@@ -184,3 +184,265 @@ fn required_context_keeps_provider_namespaces_apart() {
         None
     );
 }
+
+#[test]
+fn session_assurance_rejects_control_chars_padded_context_and_internal_method_whitespace() {
+    let at = now();
+    let oversized_context = "a".repeat(MAX_ASSURANCE_CONTEXT_LENGTH + 1);
+    let oversized_method = "m".repeat(MAX_ASSURANCE_METHOD_LENGTH + 1);
+
+    for bad_context in [
+        "",
+        "   ",
+        " urn:example:loa:2",
+        "urn:example:loa:2 ",
+        "urn:example\nloa:2",
+        "urn:example\rloa:2",
+        "urn:example\0loa:2",
+        "urn:example\tloa:2",
+        "urn:example\x1floa:2",
+        "urn:example\x7floa:2",
+        oversized_context.as_str(),
+    ] {
+        assert_eq!(
+            SessionAssurance::new(
+                at,
+                ["otp"],
+                Some(bad_context.to_string()),
+                None,
+                MfaAcceptance::Satisfied,
+            ),
+            Err(AssuranceInputError::InvalidContext("acr")),
+            "expected acr {bad_context:?} to be rejected by new"
+        );
+        let raw_acr = SessionAssurance {
+            authenticated_at: at,
+            methods: vec!["otp".to_string()],
+            acr: Some(bad_context.to_string()),
+            context: None,
+            mfa: MfaAcceptance::Satisfied,
+        };
+        assert_eq!(
+            raw_acr.validate(),
+            Err(AssuranceInputError::InvalidContext("acr")),
+            "expected acr {bad_context:?} to be rejected by validate"
+        );
+
+        assert_eq!(
+            SessionAssurance::new(
+                at,
+                ["otp"],
+                None,
+                Some(bad_context.to_string()),
+                MfaAcceptance::Satisfied,
+            ),
+            Err(AssuranceInputError::InvalidContext("context")),
+            "expected context {bad_context:?} to be rejected by new"
+        );
+        let raw_context = SessionAssurance {
+            authenticated_at: at,
+            methods: vec!["otp".to_string()],
+            acr: None,
+            context: Some(bad_context.to_string()),
+            mfa: MfaAcceptance::Satisfied,
+        };
+        assert_eq!(
+            raw_context.validate(),
+            Err(AssuranceInputError::InvalidContext("context")),
+            "expected context {bad_context:?} to be rejected by validate"
+        );
+    }
+
+    for bad_method in [
+        "",
+        "   ",
+        "\notp",
+        "otp\n",
+        "otp\r",
+        "otp\0",
+        "o\ttp",
+        "\totp",
+        "otp\x1f",
+        "otp\x7f",
+        "otp pwd",
+        "otp\u{00a0}pwd",
+        oversized_method.as_str(),
+    ] {
+        assert_eq!(
+            SessionAssurance::new(at, [bad_method], None, None, MfaAcceptance::Satisfied),
+            Err(AssuranceInputError::InvalidMethod),
+            "expected method {bad_method:?} to be rejected by new"
+        );
+        let raw_method = SessionAssurance {
+            authenticated_at: at,
+            methods: vec![bad_method.to_string()],
+            acr: None,
+            context: None,
+            mfa: MfaAcceptance::Satisfied,
+        };
+        assert_eq!(
+            raw_method.validate(),
+            Err(AssuranceInputError::InvalidMethod),
+            "expected method {bad_method:?} to be rejected by validate"
+        );
+    }
+
+    // In-place SessionAssurance::validate checks normalization, duplicates, and bounds.
+    for unnormalized in [
+        vec!["OTP".to_string()],
+        vec![" otp ".to_string()],
+        vec!["otp".to_string(), "otp".to_string()],
+        vec!["otp".to_string(), "OTP".to_string()],
+    ] {
+        let raw = SessionAssurance {
+            authenticated_at: at,
+            methods: unnormalized.clone(),
+            acr: None,
+            context: None,
+            mfa: MfaAcceptance::Satisfied,
+        };
+        assert_eq!(
+            raw.validate(),
+            Err(AssuranceInputError::MethodsNotNormalized),
+            "expected {unnormalized:?} to fail normalization check"
+        );
+    }
+
+    // InvalidMethod takes precedence over MethodsNotNormalized even when preceded by unnormalized input.
+    let mixed = SessionAssurance {
+        authenticated_at: at,
+        methods: vec!["OTP".to_string(), "bad method".to_string()],
+        acr: None,
+        context: None,
+        mfa: MfaAcceptance::Satisfied,
+    };
+    assert_eq!(mixed.validate(), Err(AssuranceInputError::InvalidMethod));
+
+    let too_many = SessionAssurance {
+        authenticated_at: at,
+        methods: (0..=MAX_ASSURANCE_METHODS)
+            .map(|i| format!("m{i}"))
+            .collect(),
+        acr: None,
+        context: None,
+        mfa: MfaAcceptance::Satisfied,
+    };
+    assert_eq!(
+        too_many.validate(),
+        Err(AssuranceInputError::TooManyMethods)
+    );
+}
+
+#[test]
+fn invalid_policy_configuration_fails_closed_before_user_state_checks() {
+    let clock = FixedClock::new(now());
+    let unstepped_user = AuthUser {
+        user_id: "user-1".to_string(),
+        session_id: uuid::Uuid::new_v4(),
+        roles: vec![],
+        scopes: vec![],
+        session: SessionContext::default(),
+        token_claims: AccessTokenMetadata::default(),
+    };
+    let password_only =
+        SessionAssurance::new(now(), ["pwd"], None, None, MfaAcceptance::Unsatisfied).unwrap();
+    let unmfa_user = AuthUser {
+        user_id: "user-1".to_string(),
+        session_id: uuid::Uuid::new_v4(),
+        roles: vec![],
+        scopes: vec![],
+        session: SessionContext::for_auth_method(AuthMethod::Password)
+            .with_assurance(password_only.clone()),
+        token_claims: AccessTokenMetadata {
+            auth_time: Some(password_only.auth_time()),
+            amr: Some(password_only.methods),
+            acr: None,
+            ..AccessTokenMetadata::default()
+        },
+    };
+    let policy_id = AssurancePolicyId::new("invalid.policy").unwrap();
+    let requirement = AssuranceRequirement::new(policy_id.clone());
+
+    let oversized_method = "m".repeat(MAX_ASSURANCE_METHOD_LENGTH + 1);
+    let oversized_context = "c".repeat(MAX_ASSURANCE_CONTEXT_LENGTH + 1);
+
+    let mut invalid_policies: Vec<(&str, RecentMfaPolicy)> = vec![
+        ("negative maximum_age", {
+            let mut p = open_policy();
+            p.maximum_age = Duration::seconds(-1);
+            p
+        }),
+        ("negative clock_skew", {
+            let mut p = open_policy();
+            p.clock_skew = Duration::seconds(-1);
+            p
+        }),
+    ];
+
+    for bad_amr in [
+        "",
+        "   ",
+        "otp\n",
+        "\totp",
+        "otp\0",
+        "otp pwd",
+        oversized_method.as_str(),
+    ] {
+        let mut p_allowed = open_policy();
+        p_allowed.allowed_amr = vec![bad_amr.to_string()];
+        invalid_policies.push(("invalid allowed_amr", p_allowed));
+
+        let mut p_required = open_policy();
+        p_required.required_amr = vec![bad_amr.to_string()];
+        invalid_policies.push(("invalid required_amr", p_required));
+    }
+
+    for bad_ctx in [
+        "",
+        "   ",
+        " urn:loa:2",
+        "urn:loa:2 ",
+        "urn:loa\n2",
+        "urn:loa\0",
+        "urn:loa\t2",
+        oversized_context.as_str(),
+    ] {
+        let mut p_acr = open_policy();
+        p_acr.allowed_acr = vec![bad_ctx.to_string()];
+        invalid_policies.push(("invalid allowed_acr", p_acr));
+
+        let mut p_ctx = open_policy();
+        p_ctx.required_context = Some(bad_ctx.to_string());
+        invalid_policies.push(("invalid required_context", p_ctx));
+    }
+
+    for (label, policy) in invalid_policies {
+        for user in [&unstepped_user, &unmfa_user] {
+            assert_eq!(
+                policy.evaluate(user, &clock).unwrap_err().code(),
+                AssuranceDenialCode::AssurancePolicyError,
+                "{label}: evaluate must fail closed with AssurancePolicyError before user checks"
+            );
+            let eval = policy.evaluate_requirement(&requirement, Some(user), &clock);
+            assert_eq!(
+                eval.state,
+                AssuranceEvaluationState::Forbidden {
+                    denial_code: AssuranceDenialCode::AssurancePolicyError,
+                },
+                "{label}: evaluate_requirement must return Forbidden"
+            );
+            assert_eq!(eval.state.graphql_extension_code(), Some("FORBIDDEN"));
+        }
+
+        let mut set = AssurancePolicySet::new();
+        set.insert(policy_id.clone(), policy);
+        let unauth_eval = set.evaluate(&requirement, None, &clock);
+        assert_eq!(
+            unauth_eval.state,
+            AssuranceEvaluationState::Forbidden {
+                denial_code: AssuranceDenialCode::AssurancePolicyError,
+            },
+            "{label}: misconfigured policy must fail closed even without a user"
+        );
+    }
+}

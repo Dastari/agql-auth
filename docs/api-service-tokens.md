@@ -171,9 +171,10 @@ unchanged.
 Use `CombinedAuth` when one GraphQL endpoint should accept either a user access
 JWT or an opaque API token:
 
-The Authorization header must use the `Bearer` scheme; `CombinedAuth` refuses a
-bare token even when the user-token validator opted into
-`BearerParseMode::BearerOrRaw`. The validator still receives the original header.
+The `Authorization` header prefix policy follows
+`AccessTokenAuth::bearer_parse_mode()` (which defaults to
+`BearerParseMode::RequireBearer` and honors `BearerParseMode::BearerOrRaw` when
+configured on `AccessTokenValidator`).
 
 ```rust
 use agql_auth::CombinedAuth;
@@ -183,11 +184,12 @@ let request = CombinedAuth::new(&access_token_validator, &api_tokens)
     .await?;
 ```
 
-The injector tries JWT-shaped tokens first. Expired JWTs return
-`AuthError::AccessTokenExpired` and never fall back to API-token
-authentication. Invalid JWTs only fall back when the token matches the API
-token prefix. On success the request contains one `AuthPrincipal`, plus the
-specific `AuthUser` or `ApiTokenPrincipal`.
+Tokens containing `.` are routed exclusively to user JWT validation (expired or
+invalid JWTs never fall back to the API-token store). Tokens without `.` that
+match the configured API-token prefix are routed directly to `ApiTokenService`.
+Use `inject_http_auth_with_confirmation` when verifying sender-constrained
+(`cnf`) user JWTs. On success the request contains `AuthRuntime`, one
+`AuthPrincipal`, plus the specific `AuthUser` or `ApiTokenPrincipal`.
 
 ## Access-Token-Only Grants
 

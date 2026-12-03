@@ -345,6 +345,11 @@ impl AccessTokenValidator {
         self.scope_matcher.clone()
     }
 
+    /// Returns the configured bearer-header parse mode.
+    pub fn bearer_parse_mode(&self) -> BearerParseMode {
+        self.bearer_parse_mode
+    }
+
     /// Validates a raw access token and returns the authenticated user.
     ///
     /// Tokens carrying a `cnf` binding (or any validator with
@@ -397,7 +402,7 @@ impl AccessTokenValidator {
     }
 
     /// Validates a bearer for a login/session-management endpoint and rejects
-    /// sessionless or delegated access-token-only credentials.
+    /// sessionless, delegated, or actor-bearing impersonation credentials.
     pub fn authenticate_session_management_bearer(
         &self,
         bearer_or_token: &str,

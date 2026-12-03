@@ -11,7 +11,7 @@
 
 use async_graphql::{Context, ErrorExtensions, Guard, Result as GraphqlResult};
 
-use crate::{AuthError, AuthPrincipal, AuthUser, ChannelIdentity};
+use crate::{ApiTokenPrincipal, AuthError, AuthPrincipal, AuthUser, ChannelIdentity};
 use crate::{AuthRuntime, ExactScopeMatch, ScopeMatch};
 use std::sync::Arc;
 
@@ -485,7 +485,14 @@ impl Guard for RequireChannelScheme {
 }
 
 fn user_from_ctx<'a>(ctx: &'a Context<'_>, allow_delegated: bool) -> GraphqlResult<&'a AuthUser> {
-    let user = crate::auth_user_from_ctx(ctx)?;
+    let Some(user) = ctx.data_opt::<AuthUser>() else {
+        if ctx.data_opt::<AuthPrincipal>().is_some()
+            || ctx.data_opt::<ApiTokenPrincipal>().is_some()
+        {
+            return Err(AuthError::Forbidden.extend());
+        }
+        return Err(AuthError::Unauthenticated.extend());
+    };
     if !allow_delegated && user.token_claims.is_delegated() {
         return Err(AuthError::Forbidden.extend());
     }

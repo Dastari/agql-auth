@@ -142,8 +142,6 @@ pub enum AuthError {
     Store(String),
     /// Authentication dependency is temporarily unavailable.
     AuthServiceUnavailable,
-    /// Legacy configuration error.
-    Config(String),
 }
 
 impl AuthError {
@@ -162,7 +160,7 @@ impl AuthError {
             AuthError::PurposeTokenReplayed => "PURPOSE_TOKEN_REPLAYED",
             AuthError::InvalidApiToken => "INVALID_API_TOKEN",
             AuthError::ApiTokenExpired => "API_TOKEN_EXPIRED",
-            AuthError::ApiTokenRevoked => "TOKEN_REVOKED",
+            AuthError::ApiTokenRevoked => "API_TOKEN_REVOKED",
             AuthError::InvalidRefreshToken => "INVALID_REFRESH_TOKEN",
             AuthError::RefreshTokenExpired => "REFRESH_TOKEN_EXPIRED",
             AuthError::RefreshTokenReplayDetected => "REFRESH_TOKEN_REPLAY_DETECTED",
@@ -202,7 +200,6 @@ impl AuthError {
             AuthError::PasswordHashing(_) => "AUTH_SERVICE_UNAVAILABLE",
             AuthError::PasswordTooLong => "PASSWORD_TOO_LONG",
             AuthError::Store(_) | AuthError::AuthServiceUnavailable => "AUTH_SERVICE_UNAVAILABLE",
-            AuthError::Config(_) => "INVALID_CONFIGURATION",
         }
     }
 
@@ -229,7 +226,7 @@ impl AuthError {
             AuthError::PurposeTokenReplayed => "purpose token replay detected",
             AuthError::InvalidApiToken => "invalid api token",
             AuthError::ApiTokenExpired => "api token expired",
-            AuthError::ApiTokenRevoked => "token revoked",
+            AuthError::ApiTokenRevoked => "api token revoked",
             AuthError::InvalidRefreshToken => "invalid refresh token",
             AuthError::RefreshTokenExpired => "refresh token expired",
             AuthError::RefreshTokenReplayDetected => "refresh token replay detected",
@@ -259,8 +256,7 @@ impl AuthError {
             | AuthError::AuthServiceUnavailable => "authentication service unavailable",
             AuthError::JwksUnsupported
             | AuthError::InvalidOidcAuthorizationOptions(_)
-            | AuthError::InvalidConfiguration(_)
-            | AuthError::Config(_) => "invalid configuration",
+            | AuthError::InvalidConfiguration(_) => "invalid configuration",
         }
     }
 
@@ -293,8 +289,7 @@ impl AuthError {
             | AuthError::InvalidConfiguration(detail)
             | AuthError::TokenCreation(detail)
             | AuthError::PasswordHashing(detail)
-            | AuthError::Store(detail)
-            | AuthError::Config(detail) => Some(detail.as_str()),
+            | AuthError::Store(detail) => Some(detail.as_str()),
             _ => None,
         }
     }
@@ -343,12 +338,18 @@ impl fmt::Display for AuthErrorDiagnostic<'_> {
             AuthError::RefreshTokenExpired => f.write_str("refresh token expired"),
             AuthError::RefreshTokenReplayDetected => f.write_str("refresh token replay detected"),
             AuthError::UserDisabled => f.write_str("user is disabled"),
-            AuthError::AuthThrottled { .. } => {
-                f.write_str("authentication flow is temporarily throttled")
-            }
-            AuthError::AuthLocked { .. } => {
-                f.write_str("authentication flow is temporarily locked")
-            }
+            AuthError::AuthThrottled {
+                retry_after_seconds,
+            } => write!(
+                f,
+                "authentication flow is temporarily throttled (retry after {retry_after_seconds}s)"
+            ),
+            AuthError::AuthLocked {
+                retry_after_seconds,
+            } => write!(
+                f,
+                "authentication flow is temporarily locked (retry after {retry_after_seconds}s)"
+            ),
             AuthError::InvalidPasswordResetToken => f.write_str("invalid password reset token"),
             AuthError::PasswordResetTokenExpired => f.write_str("password reset token expired"),
             AuthError::PasswordResetTokenReplayed => {
@@ -407,7 +408,6 @@ impl fmt::Display for AuthErrorDiagnostic<'_> {
             AuthError::PasswordTooLong => f.write_str("password is too long"),
             AuthError::Store(detail) => write!(f, "storage error: {detail}"),
             AuthError::AuthServiceUnavailable => f.write_str("authentication service unavailable"),
-            AuthError::Config(detail) => write!(f, "configuration error: {detail}"),
         }
     }
 }

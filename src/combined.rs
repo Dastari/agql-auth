@@ -7,7 +7,8 @@ use crate::claims::PresentedConfirmation;
 use crate::config::ClientMetadata;
 use crate::scope_match::{AuthRuntime, ExactScopeMatch, ScopeMatch};
 use crate::stores::{ApiTokenStore, RefreshTokenStore, UserStore};
-use crate::util::strip_bearer_prefix;
+use crate::token_decode::BearerParseMode;
+use crate::util::strip_bearer_prefix_with_mode;
 use crate::{AccessTokenValidator, AuthError, AuthPrincipal, AuthResult, AuthService, AuthUser};
 
 /// Access-token authentication surface shared by issuers and resource servers.
@@ -25,7 +26,41 @@ pub trait AccessTokenAuth: Send + Sync {
         &self,
         bearer_or_token: &str,
         presented: &PresentedConfirmation,
-    ) -> AuthResult<AuthUser>;
+    ) -> AuthResult<AuthUser> {
+        let token = strip_bearer_prefix_with_mode(bearer_or_token, self.bearer_parse_mode())?;
+        self.authenticate_access_token_with_confirmation(token, presented)
+    }
+
+    /// Authenticates a bare access token whose `Authorization` header prefix
+    /// has already been validated and stripped.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_access_token_with_confirmation`].
+    fn authenticate_access_token(&self, token: &str) -> AuthResult<AuthUser> {
+        self.authenticate_bearer(&format!("Bearer {token}"))
+    }
+
+    /// Authenticates a bare access token and verifies its `cnf` binding
+    /// against proof-of-possession material the host verified for this
+    /// request.
+    fn authenticate_access_token_with_confirmation(
+        &self,
+        token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        let user = self.authenticate_access_token(token)?;
+        if user.token_claims.cnf.is_some() {
+            user.token_claims
+                .verify_confirmation(presented)
+                .map_err(|_| AuthError::InvalidAccessToken)?;
+        }
+        Ok(user)
+    }
+
+    /// Returns the bearer-header parse mode enforced by this authenticator.
+    fn bearer_parse_mode(&self) -> BearerParseMode {
+        BearerParseMode::RequireBearer
+    }
 
     /// Returns the matcher that should be injected for request-time guards.
     fn scope_matcher(&self) -> Arc<dyn ScopeMatch> {
@@ -50,6 +85,22 @@ impl AccessTokenAuth for AccessTokenValidator {
         )
     }
 
+    fn authenticate_access_token(&self, token: &str) -> AuthResult<AuthUser> {
+        AccessTokenValidator::authenticate_access_token(self, token)
+    }
+
+    fn authenticate_access_token_with_confirmation(
+        &self,
+        token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        AccessTokenValidator::authenticate_access_token_with_confirmation(self, token, presented)
+    }
+
+    fn bearer_parse_mode(&self) -> BearerParseMode {
+        AccessTokenValidator::bearer_parse_mode(self)
+    }
+
     fn scope_matcher(&self) -> Arc<dyn ScopeMatch> {
         AccessTokenValidator::scope_matcher(self)
     }
@@ -70,6 +121,22 @@ where
         presented: &PresentedConfirmation,
     ) -> AuthResult<AuthUser> {
         AuthService::authenticate_bearer_with_confirmation(self, bearer_or_token, presented)
+    }
+
+    fn authenticate_access_token(&self, token: &str) -> AuthResult<AuthUser> {
+        AuthService::authenticate_access_token(self, token)
+    }
+
+    fn authenticate_access_token_with_confirmation(
+        &self,
+        token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        AuthService::authenticate_access_token_with_confirmation(self, token, presented)
+    }
+
+    fn bearer_parse_mode(&self) -> BearerParseMode {
+        BearerParseMode::RequireBearer
     }
 
     fn scope_matcher(&self) -> Arc<dyn ScopeMatch> {
@@ -104,9 +171,11 @@ where
 
     /// Injects a user JWT or API-token principal into an `async-graphql` request.
     ///
-    /// Missing auth leaves the request unchanged. The original header is passed
-    /// to the user validator so its bearer-scheme policy remains authoritative.
-    /// Expired user JWTs are never treated as API-token candidates.
+    /// Missing auth leaves the request unchanged. Header prefix parsing follows
+    /// [`AccessTokenAuth::bearer_parse_mode`] once before routing: tokens
+    /// containing `.` go exclusively to `access_tokens` (never falling back to
+    /// `api_tokens`), while tokens without `.` that match the configured API
+    /// token prefix go directly to `api_tokens`.
     ///
     /// User JWTs carrying a `cnf` binding always fail closed here; use
     /// [`Self::inject_http_auth_with_confirmation`].
@@ -135,30 +204,28 @@ where
         let Some(raw) = authorization else {
             return Ok(request);
         };
-        let token = strip_bearer_prefix(raw)?;
+        let token = strip_bearer_prefix_with_mode(raw, self.access_tokens.bearer_parse_mode())?;
         let runtime = AuthRuntime::new(self.access_tokens.scope_matcher());
 
         if token.contains('.') {
-            let auth_result = match presented {
-                Some(presented) => self
+            let user = match presented {
+                Some(confirmation) => self
                     .access_tokens
-                    .authenticate_bearer_with_confirmation(raw, presented),
-                None => self.access_tokens.authenticate_bearer(raw),
+                    .authenticate_access_token_with_confirmation(token, confirmation)?,
+                None => self.access_tokens.authenticate_access_token(token)?,
             };
-            match auth_result {
-                Ok(user) => return Ok(inject_user(request, runtime, user)),
-                Err(AuthError::AccessTokenExpired) => return Err(AuthError::AccessTokenExpired),
-                Err(AuthError::InvalidAccessToken)
-                    if token.starts_with(self.api_tokens.token_prefix()) => {}
-                Err(err) => return Err(err),
-            }
+            return Ok(inject_user(request, runtime, user));
         }
 
-        let principal = self.api_tokens.authenticate_token(token, metadata).await?;
-        Ok(request
-            .data(runtime)
-            .data(principal.clone())
-            .data(AuthPrincipal::ApiToken(principal)))
+        if token.starts_with(self.api_tokens.token_prefix()) {
+            let principal = self.api_tokens.authenticate_token(token, metadata).await?;
+            return Ok(request
+                .data(runtime)
+                .data(principal.clone())
+                .data(AuthPrincipal::ApiToken(principal)));
+        }
+
+        Err(AuthError::InvalidApiToken)
     }
 }
 

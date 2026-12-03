@@ -464,7 +464,9 @@ async fn session_bound_request_validates_ttl_reserved_and_security_bindings() {
         Err(AuthError::InvalidConfiguration(_))
     ));
 
-    let unversioned = AuthPrincipal::User(verified_user());
+    let mut unversioned_user = verified_user();
+    unversioned_user.token_claims.expires_at = Some(OffsetDateTime::now_utc() + Duration::hours(1));
+    let unversioned = AuthPrincipal::User(unversioned_user);
     let unversioned = ResolvedPrincipal::new(
         unversioned.reference(),
         unversioned,
@@ -619,10 +621,6 @@ async fn session_bound_delegation_cannot_replace_authoritative_security_bindings
     let sessions = active_store(now);
     {
         let mut record = sessions.record.lock().unwrap();
-        record.user.token_claims.actor = Some(ActorIdentity {
-            sub: "original-actor".to_string(),
-            amr: Vec::new(),
-        });
         record.user.token_claims.cnf = Some(ConfirmationClaims {
             x5t_s256: None,
             jkt: Some("original-key".to_string()),
@@ -758,6 +756,70 @@ async fn delegated_credentials_cannot_manage_or_chain_the_session() {
         )),
         Err(AuthError::Forbidden)
     ));
+
+    // Actor-bearing impersonation tokens with UserSession or legacy (None)
+    // grant_kind must also be rejected for session management and delegation.
+    let mut legacy_actor = verified_user();
+    legacy_actor.token_claims.grant_kind = None;
+    legacy_actor.token_claims.actor = Some(ActorIdentity {
+        sub: "support-admin".to_string(),
+        amr: vec![],
+    });
+    assert!(matches!(
+        legacy_actor.require_session_management_eligible(),
+        Err(AuthError::Forbidden)
+    ));
+
+    let impersonated = auth
+        .issue_session_for_user_with_metadata(
+            "user-1",
+            vec!["Editor".to_string()],
+            vec!["records.read".to_string()],
+            SessionContext::for_auth_method(AuthMethod::Oidc),
+            RefreshableTokenMetadata {
+                tenant_id: Some("tenant-1".to_string()),
+                actor: Some(ActorIdentity {
+                    sub: "support-admin".to_string(),
+                    amr: vec!["pwd".to_string()],
+                }),
+                ..RefreshableTokenMetadata::default()
+            },
+            super::metadata(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        impersonated.user.token_claims.grant_kind,
+        Some(AccessTokenGrantKind::UserSession)
+    );
+    assert!(matches!(
+        impersonated.user.require_session_management_eligible(),
+        Err(AuthError::Forbidden)
+    ));
+    assert!(matches!(
+        auth.authenticate_session_management_bearer(&format!(
+            "Bearer {}",
+            impersonated.access_token
+        )),
+        Err(AuthError::Forbidden)
+    ));
+    let impersonated_principal = AuthPrincipal::User(impersonated.user);
+    let resolved_impersonated = ResolvedPrincipal::new(
+        impersonated_principal.reference(),
+        impersonated_principal,
+        OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    assert!(matches!(
+        auth.prepare_session_bound_access_token_only(
+            &resolved_impersonated,
+            vec!["Editor".to_string()],
+            vec!["records.read".to_string()],
+            delegation_binding(),
+        )
+        .await,
+        Err(AuthError::Forbidden)
+    ));
 }
 
 #[tokio::test]
@@ -889,6 +951,16 @@ impl ActiveSessionStore {
         let mut user = record.user.clone();
         user.token_claims.session_version = Some(record.version.clone());
         user.token_claims.grant_kind = Some(AccessTokenGrantKind::UserSession);
+        let effective_expiry = record
+            .idle_expires_at
+            .map_or(record.absolute_expires_at, |idle| {
+                idle.min(record.absolute_expires_at)
+            });
+        user.token_claims.expires_at = Some(
+            user.token_claims
+                .expires_at
+                .map_or(effective_expiry, |existing| existing.min(effective_expiry)),
+        );
         let principal = AuthPrincipal::User(user);
         ResolvedPrincipal::new(principal.reference(), principal, record.verified_at)
     }

@@ -1,5 +1,28 @@
 # Migration Guide
 
+## Unreleased (post-0.27.0): delegation, principal reference, and purpose-grant hardening
+
+### Breaking API changes
+
+- **`PurposeBoundGrantReference` and `PurposeGrantBoundary`:**
+  - `PurposeBoundGrantReference` gains a required `principal_kind: PrincipalReferenceKind` field so an API token with the same `subject` string cannot satisfy a user's grant (or vice versa). Update struct literals and persisted grant records to populate `principal_kind`.
+  - `PurposeBoundGrantReference::evaluate` now takes `(&self, principal: &AuthPrincipal, boundary: PurposeGrantBoundary<'_>, now: OffsetDateTime)` instead of five positional `&str` arguments. Replace positional calls with `PurposeGrantBoundary { audience, resource_type, resource_id, action, purpose }`.
+  - `evaluate` now fails closed whenever `revoked_at.is_some()` (independent of clock skew) and rejects empty or whitespace-only boundary values.
+- **`PrincipalReference` and `DelegationGrantCeiling`:**
+  - `PrincipalReference` gains `organization_id: Option<String>` (`#[serde(default)]`). Update any manual struct literals (prefer `AuthPrincipal::reference()`). `PrincipalReference::matches` and `revalidate_sensitive_principal` now require matching `organization_id`.
+  - `DelegationGrantCeiling` gains `mfa_satisfied: bool`, `amr: Option<Vec<String>>`, `acr: Option<String>`, `assurance_context: Option<String>`, and `actor_amr: Vec<String>` (all `#[serde(default)]`). Update any manual struct literals. Older persisted `DelegationGrantCeiling` records that omit these fields deserialize fail-closed and inherit no MFA or `SessionAssurance`.
+
+### Behaviour changes
+
+- **Impersonation (`actor`) tokens:** `AuthUser::require_session_management_eligible` (and therefore `AuthService::authenticate_session_management_bearer` and `AccessTokenValidator::authenticate_session_management_bearer`) now rejects any credential with `token_claims.actor.is_some()`, even when `grant_kind` is `None` or `Some(UserSession)`. Delegation preparation (`prepare_session_bound_access_token_only`), `PrincipalReference::matches` for delegation parents, `ResolvedPrincipal::new`, and `VerifiedActiveUserSession::from_authoritative_record` also reject actor-bearing parent sessions.
+- **`ResolvedPrincipal::new` and `VerifiedActiveUserSession::from_authoritative_record`:**
+  - `ResolvedPrincipal::new` now rejects expired or expiry-less principals (`AuthError::AccessTokenExpired` for user sessions, `AuthError::ApiTokenExpired` for API tokens), expired or expiry-less delegation parents, versionless/familyless delegations, and actor-bearing parents. Hosts constructing synthetic `AuthUser` values in `CurrentPrincipalResolver` must populate `token_claims.expires_at`.
+  - `VerifiedActiveUserSession::from_authoritative_record` now rejects non-ordinary `grant_kind` on `user`, `user.token_claims.actor.is_some()`, empty `user_id` or missing/empty `session_family_id`, conflicting `user.token_claims.session_version`, mismatched `organization_id`, and expired `user.token_claims.expires_at`, and clamps `user.token_claims.expires_at` to the effective session expiry.
+  - `delegated_view` no longer inherits parent MFA/assurance when `ceiling.auth_time` is `None` or `ceiling.amr` is `None`, bounds MFA/AMR/ACR/context to the persisted `DelegationGrantCeiling`, clears parent `cnf`, and preserves `ceiling.actor_amr`.
+- **Sensitive revalidation (`revalidate_sensitive_principal` / `revalidate_sensitive_principal_with_scope_matcher`):**
+  - `revalidate_sensitive_principal` now clamps the returned principal's `expires_at` to `min(accepted.expires_at, current.expires_at)`, reconciles `session.assurance`, `session.mfa`, and `organization_id` against `current` (so downgrades take effect immediately), and returns `AuthError::ApiTokenExpired` (instead of `AccessTokenExpired`) for expired `AuthPrincipal::ApiToken` principals.
+  - Hosts using hierarchical scopes (such as `HierarchicalScopeMatch`) can now pass their matcher to `revalidate_sensitive_principal_with_scope_matcher` and `ResolvedPrincipal::new_with_scope_matcher` so a parent holding `records.*` retains narrowed scopes like `records.read` without widening them. `revalidate_sensitive_principal` continues to use `ExactScopeMatch`.
+
 ## 0.26.0 to 0.27.0: security hardening
 
 This is a security release and a breaking pre-1.0 minor. Every host must act:

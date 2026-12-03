@@ -29,17 +29,24 @@ Reusable authentication primitives for Rust services built with `async-graphql`.
 
 ## Current-session authority
 
-Version 0.22 adds an explicit validated pairing of an original ordinary credential
-with current session authority, without rewriting either principal. Original
-status, grant ceilings and both deadlines remain mandatory; see
-[the lifecycle contract](docs/principal-lifecycle.md#ordinary-current-session-proof).
+An explicit validated pairing combines an original ordinary credential with
+current session authority without rewriting either principal. Original status,
+grant ceilings, and both deadlines remain mandatory. Sensitive operations
+require immediate current-status and current-authority checks through
+`revalidate_sensitive_principal`; see
+[the lifecycle contract](docs/principal-lifecycle.md#ordinary-current-session-proof)
+and the [compilable current-authority boundary example](examples/current-authority.rs).
 
 ## Install
 
 ```toml
 [dependencies]
-agql-auth = { git = "https://github.com/Dastari/agql-auth.git", rev = "1d2e9fe2e1576105212a7b340a11abf8cad0382d", version = "0.19.0" }
+agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.27.0" }
 ```
+
+Pin the immutable annotated release tag (`tag = "v<version>"`) and record the
+matching commit from the release manifest (`v<version>.json`); see the
+[release process](docs/release-process.md#release-identities).
 
 ## GraphQL features
 
@@ -174,6 +181,26 @@ use agql_auth::{ChannelIdentity, RequireChannelScheme};
 
 let request = request.data(ChannelIdentity::new("mtls", "device-1"));
 ```
+
+### Bounded Async Password Work
+
+Async password login and login-challenge issuance/verification use a runtime-neutral
+`PasswordWorkPool`, by default one process-wide pool sized from the available cores
+(at most 8 workers, 16 queued jobs each); `AuthService::with_password_work_pool`
+installs another. Throttle the login route at the edge: the pool bounds work, not
+request rates.
+Saturation or executor failure returns `AuthServiceUnavailable` without recording a
+bad credential; admitted disabled accounts still perform fixed dummy verification.
+Cancellation retains queued/running work until completion. A committed challenge
+reservation is never refunded, including when the password queue is unavailable.
+
+The explicit `hash_password` and `verify_password` helpers remain synchronous CPU
+work. `AuthConfig::password_hashing` sets the Argon2id parameters and a password
+length cap (1024 bytes by default), and `password_hash_needs_rehash` flags stored
+hashes made with other parameters. Hosts own request concurrency/body limits; a
+bounded job count does not bound one job's memory or CPU. The executor does not log
+credentials or hashes. See the
+[migration guide](MIGRATION.md#0210-to-0211-bounded-async-password-work).
 
 ## RS256 And JWKS
 
@@ -389,159 +416,15 @@ client secrets (Sign in with Apple) are covered in
 - [Session assurance and recent MFA](docs/session-assurance.md)
 - [Atomic abuse protection](docs/abuse-protection.md)
 - [Dependency advisories](docs/dependency-advisories.md)
+- [GraphQL feature selection](docs/graphql-features.md)
+- [Release process](docs/release-process.md)
+- [Changelog](CHANGELOG.md)
 - [Migration guide](MIGRATION.md)
 
-## 0.19.0 Exact-Only Super-Scope Policy
+## Changelog And Migration
 
-Version 0.19 lets hierarchical-matcher consumers explicitly allow their
-configured super-scopes to satisfy exact-only requirements. The option is off
-by default, exact-only requirements always reject wildcard-derived matches,
-and super-scope recognition remains an exact configured membership check. See
-[Scope matching](docs/scope-matching.md) and the [migration guide](MIGRATION.md).
-
-## 0.17.1 Compact Default Session Context
-
-Version 0.17.1 omits default unsatisfied MFA state and an absent active business
-scope when serializing `SessionContext`. Readers continue to reconstruct those
-defaults, and non-default session evidence is unchanged. This output-only patch
-shrinks every ordinary access token without adding consumer policy or changing
-authorization behavior. See the [migration guide](MIGRATION.md).
-
-## 0.16.0 Exact-Only Scope Requirements
-
-Version 0.16 lets hierarchical-matcher consumers supply an exact-only scope
-set. A required scope in that set accepts only an exactly equal grant, before
-configured super-scope or wildcard behavior is considered. A separate neutral
-pattern list covers resource-qualified scope families. Both are empty by
-default and contain no consumer policy. See [Scope matching](docs/scope-matching.md)
-and the [migration guide](MIGRATION.md).
-
-## 0.15.0 Session-Bound Delegation
-
-Version 0.15 adds a separate, opt-in access-token-only contract for registered
-tool execution on behalf of an existing active user session. It preserves the
-real session ID only after a read-only authoritative recheck, binds a closed
-delegation classification and session version, requires actor/resource/
-correlation/exact-operation claims, and creates no new session or refresh row.
-See [Access-token-only grants](docs/access-token-only.md) and the
-[migration guide](MIGRATION.md).
-
-## 0.14.0 Standard Access-Token `scope`
-
-Version 0.14 emits access-token scopes in the standard OAuth
-space-delimited `scope` claim. Validation accepts the pre-0.14 `scopes` array
-by default for a bounded rolling migration, and strict rejection can be
-enabled after old tokens expire. This default wire change and the two new
-public `AuthConfig` fields are breaking for consumers that decode JWT payloads
-directly or construct exhaustive config literals. Purpose tokens retain their
-`scopes` array. See [Access-token scope claims](docs/access-token-scope-claims.md)
-and the staged [migration guide](MIGRATION.md).
-
-## Provider-Neutral Assurance Contract
-
-Version 0.13 adds the provider-neutral operation-assurance contract.
-
-Resource servers can exchange a stable requirement without exchanging provider
-configuration. The host maps the policy ID to a `RecentMfaPolicy`; the server
-decision remains authoritative:
-
-```rust
-use agql_auth::{
-    AssurancePolicyId, AssurancePolicySet, AssuranceRequirement,
-    SessionAssuranceStatus,
-};
-
-let requirement = AssuranceRequirement::new(
-    AssurancePolicyId::new("interactive.recent-auth")?,
-);
-let evaluation = policies.evaluate(&requirement, user.as_ref(), clock.as_ref());
-
-if let Some(code) = evaluation.state.graphql_extension_code() {
-    // code is UNAUTHENTICATED, STEP_UP_REQUIRED, or FORBIDDEN.
-    return Err(graphql_error_with_code(code));
-}
-
-let client_status = SessionAssuranceStatus::from_user(user.as_ref());
-```
-
-The status and evaluation types are safe projections, not credentials and not
-proof that a future operation will succeed. A client manifest or cached status
-may anticipate step-up UX, but every protected operation must be evaluated
-again on the server with its current policy, user, and clock. See
-[Session assurance and recent MFA](docs/session-assurance.md) and the staged
-[migration guide](MIGRATION.md).
-
-## 0.12.0 Bound OIDC `acrs` Step-Up
-
-`0.12.0` adds a bounded `EssentialAcrs { value }` ID-token claim request. Its
-exact normalized context is stored with one-time OAuth state and must appear in
-the returned validated list-valued `acrs` claim. The matched context is exposed
-separately on `OidcAuthorizationOutcome`; it never becomes standard scalar
-`acr`, AMR, or local MFA automatically. See
-[OIDC reauthentication and step-up](docs/oidc-step-up.md) and
-[MIGRATION.md](MIGRATION.md).
-
-## 0.11.0 Atomic Abuse Protection
-
-`0.11.0` replaces split durable rate-limit writes with an object-safe
-compare-and-swap contract, linearizes request admission with recording, makes
-successful clears revision-conditional, and adds an injected rate-limit clock.
-Custom durable store implementations require a revision field and trait update;
-memory-store-only consumers need no data migration. See
-[atomic abuse protection](docs/abuse-protection.md) and
-[MIGRATION.md](MIGRATION.md).
-
-## 0.10.0 Bound OIDC Reauthentication
-
-`0.10.0` adds typed `prompt`, `max_age`, `acr_values`, and essential ID-token
-claim requests whose normalized policy is stored with one-time OAuth state and
-enforced at callback. Standard scalar `acr` and bounded provider `acrs` remain
-distinct evidence and never imply MFA. Legacy state has no bound policy. See
-[OIDC reauthentication and step-up](docs/oidc-step-up.md) and
-[MIGRATION.md](MIGRATION.md).
-
-## 0.9.0 Principal Lifecycle
-
-`0.9.0` adds opt-in non-secret principal references, current-principal
-rehydration, purpose-bound grant references, and linked invocation audit
-metadata. These primitives support disconnected and long-lived work without
-persisting bearer credentials or stale authorization snapshots. See
-[Durable principal lifecycle](docs/principal-lifecycle.md) and
-[MIGRATION.md](MIGRATION.md).
-
-## 0.8.1 Interoperability Note
-
-`0.8.1` is an output-only interoperability patch: unset optional JWT claims,
-including `nbf`, are omitted rather than serialized as JSON `null`. Hosts do
-not need to set `nbf` unless a genuine not-before constraint is intended. There
-are no public API or storage migrations from `0.8.0`.
-
-## 0.8.0 Migration Notes
-
-- OIDC assurance claims are exposed as typed evidence but do not satisfy local
-  MFA until the host mapper explicitly accepts them.
-- Refresh rotation preserves authoritative `auth_time`, normalized AMR, ACR,
-  MFA acceptance, and an explicitly safe metadata subset.
-- Refresh stores must accept the optional `refreshable_metadata` field and the
-  optional assurance nested in `SessionContext`; legacy rows remain valid.
-- Use `RecentMfaPolicy` with an injected clock for recent-MFA enforcement.
-- See [MIGRATION.md](MIGRATION.md) for the `0.7` to `0.8` migration.
-
-## 0.7.0 Migration Notes
-
-- Exact scope matching remains the default.
-- Hierarchical scope matching is opt-in through `AuthRuntime`,
-  `AuthService::with_scope_matcher`, or `AccessTokenValidatorBuilder::scope_matcher`.
-- Resource servers should use `AccessTokenValidator` instead of constructing
-  `AuthService` just to validate JWTs.
-- Use `CombinedAuth` for endpoints that accept either user JWTs or API tokens.
-  User validators receive the original Authorization header, preserving their
-  configured Bearer-scheme requirement.
-- Use `issue_access_token_only` for short-lived JWT grants that must not create
-  refresh-token rows.
-- Use `ChannelIdentity` only after the host has verified the channel.
-- See [MIGRATION.md](MIGRATION.md) for old-to-new API mappings and behavioral
-  compatibility notes.
+Release history and version-by-version upgrade instructions live in
+[CHANGELOG.md](CHANGELOG.md) and [MIGRATION.md](MIGRATION.md).
 
 ## Design Boundaries
 
@@ -564,39 +447,3 @@ GitHub releases, immutable version tags, and source-manifest verification.
 ## License
 
 Licensed under the [MIT License](LICENSE).
-
-Sensitive operations require immediate current-status and current-authority
-checks through `revalidate_sensitive_principal`; see [principal lifecycle](docs/principal-lifecycle.md)
-and the [0.20 migration](MIGRATION.md). Host/OIDC refresh requires an explicit
-`RefreshGrantAuthority`; password refresh narrows grants against StoredUser.
-
-See the [compilable current-authority boundary example](examples/current-authority.rs).
-
-Runtime configuration rejects empty issuer/audience and invalid lifetimes. JWT
-expiry must survive whole-second rounding; all expiry arithmetic is checked before
-signing or persistence. The custom-grant maximum and ordinary session lifetime
-remain separately configured. See [the migration guide](MIGRATION.md).
-
-Login-code stores must atomically reserve attempts before verification and
-consume only an unexpired challenge. Every admitted guess counts, including
-correct and cancelled work. The 0.21 migration changes the store contract and
-counter field; see [MIGRATION.md](MIGRATION.md).
-
-### Bounded async password work
-
-Async password login and login-challenge issuance/verification use a runtime-neutral
-`PasswordWorkPool`, by default one process-wide pool sized from the available cores
-(at most 8 workers, 16 queued jobs each); `AuthService::with_password_work_pool`
-installs another. Throttle the login route at the edge: the pool bounds work, not
-request rates.
-Saturation or executor failure returns `AuthServiceUnavailable` without recording a
-bad credential; admitted disabled accounts still perform fixed dummy verification.
-Cancellation retains queued/running work until completion. A committed challenge
-reservation is never refunded, including when the password queue is unavailable.
-
-The explicit `hash_password` and `verify_password` helpers remain synchronous CPU
-work. `AuthConfig::password_hashing` sets the Argon2id parameters and a password
-length cap (1024 bytes by default), and `password_hash_needs_rehash` flags stored
-hashes made with other parameters. Hosts own request concurrency/body limits; a
-bounded job count does not bound one job's memory or CPU. The executor does not log credentials or hashes. See the
-[migration guide](MIGRATION.md#0210-to-0211-bounded-async-password-work).

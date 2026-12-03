@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.27.1
+
+### Dependencies and security hygiene
+
+- Updated `pin-project-lite` in `Cargo.lock` (and GraphQL feature consumer
+  fixture lockfiles) off yanked `0.2.17` to `0.2.19` (#54).
+- Replaced the direct `rand = "0.8"` dependency with `getrandom = "0.4"` via an
+  internal `fill_os_random` helper for OS-backed random token, PKCE, state,
+  nonce, JTI, login-code and TOTP secret generation (#54).
+- Recorded the disposition for `RUSTSEC-2026-0620` (`curve25519-dalek` 4.1.3 via
+  `jsonwebtoken` 11.1 `ed25519-dalek`) in `.cargo/audit.toml` and
+  `docs/dependency-advisories.md` pending the breaking `jsonwebtoken` 12 upgrade
+  (#54).
+
 ## 0.27.0
 
 Security release covering credential counting, refresh sessions, access-token
