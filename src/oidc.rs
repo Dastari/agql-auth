@@ -8,7 +8,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::jwk::{Jwk, JwkSet, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
@@ -30,6 +29,7 @@ use crate::models::{
 use crate::service::AuthService;
 use crate::session::{AuthMethod, SessionContext};
 use crate::stores::{ExternalIdentityStore, OAuthStateStore, RefreshTokenStore, UserStore};
+use crate::util::fill_os_random;
 use crate::{AuthError, AuthResult};
 use crate::{OidcAuthorizationOptions, OidcAuthorizationOutcome, OidcAuthorizationPolicy};
 
@@ -1672,7 +1672,7 @@ impl OneOrMany {
 /// Generates a random PKCE verifier and S256 challenge.
 pub fn generate_pkce_pair() -> PkcePair {
     let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    fill_os_random(&mut bytes);
     let code_verifier = URL_SAFE_NO_PAD.encode(bytes);
     let code_challenge = pkce_s256_challenge(&code_verifier);
     PkcePair {
@@ -1864,7 +1864,7 @@ pub(crate) fn parse_email_verified(value: &JsonValue) -> Option<bool> {
 
 fn generate_urlsafe_secret() -> String {
     let mut bytes = [0u8; 48];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    fill_os_random(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 

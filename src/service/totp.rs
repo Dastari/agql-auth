@@ -1,5 +1,4 @@
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use rand::RngCore;
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 
@@ -10,7 +9,7 @@ use crate::models::{TotpOptions, TotpProvisioning, TotpSecret};
 use crate::stores::{RefreshTokenStore, TotpReplayStore, UserStore};
 use crate::util::{
     MAX_GENERATED_TOTP_SECRET_BYTES, MIN_GENERATED_TOTP_SECRET_BYTES, decode_base32_secret,
-    generate_totp_code_for_step, totp_step, validate_totp_options,
+    fill_os_random, generate_totp_code_for_step, totp_step, validate_totp_options,
 };
 use crate::{AuthError, AuthResult};
 
@@ -33,7 +32,7 @@ where
         }
 
         let mut raw_secret = vec![0u8; num_bytes];
-        rand::rngs::OsRng.fill_bytes(&mut raw_secret);
+        fill_os_random(&mut raw_secret);
         let base32_secret = data_encoding::BASE32_NOPAD.encode(&raw_secret);
         Ok(TotpSecret {
             raw_secret,
