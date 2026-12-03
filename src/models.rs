@@ -320,18 +320,18 @@ impl AuthPrincipal {
         }
     }
 
-    /// Returns the API-token resource type, if this is an API-token principal.
+    /// Returns the principal's resource type binding, if present.
     pub fn resource_type(&self) -> Option<&str> {
         match self {
-            Self::User(_) => None,
+            Self::User(user) => user.token_claims.resource_type.as_deref(),
             Self::ApiToken(token) => token.resource_type.as_deref(),
         }
     }
 
-    /// Returns the API-token resource ID, if this is an API-token principal.
+    /// Returns the principal's resource ID binding, if present.
     pub fn resource_id(&self) -> Option<&str> {
         match self {
-            Self::User(_) => None,
+            Self::User(user) => user.token_claims.resource_id.as_deref(),
             Self::ApiToken(token) => token.resource_id.as_deref(),
         }
     }

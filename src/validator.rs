@@ -327,6 +327,11 @@ impl AccessTokenValidator {
         self.scope_matcher.clone()
     }
 
+    /// Returns the configured bearer-header parse mode.
+    pub fn bearer_parse_mode(&self) -> BearerParseMode {
+        self.bearer_parse_mode
+    }
+
     /// Validates a raw access token and returns the authenticated user.
     ///
     /// With [`ClaimRequirements::require_cnf`] set this always fails; use

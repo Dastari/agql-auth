@@ -170,24 +170,6 @@ impl RefreshTokenStore for ConsumerRefreshStore {
         .ok_or_else(|| AuthError::Store("revoke_user returned no count".to_string()))
     }
 
-    async fn touch_refresh_token(
-        &self,
-        token_id: Uuid,
-        used_at: OffsetDateTime,
-        ip_address: Option<String>,
-        user_agent: Option<String>,
-    ) -> crate::AuthResult<()> {
-        self.call(json!({
-            "op": "touch",
-            "id": token_id,
-            "used_at": used_at,
-            "ip_address": ip_address,
-            "user_agent": user_agent,
-        }))
-        .await?;
-        Ok(())
-    }
-
     async fn rotate_refresh_token(
         &self,
         current_token_id: Uuid,

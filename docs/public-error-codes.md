@@ -38,7 +38,9 @@ match auth.login(principal, password, metadata).await {
 | `INVALID_ACCESS_TOKEN` | Bad signature, wrong audience/issuer/alg/purpose/claims |
 | `ACCESS_TOKEN_EXPIRED` | Expired access JWT |
 | `TOKEN_REVOKED` | Revoked session/token via status checker |
-| `INVALID_API_TOKEN` | Invalid, expired-as-invalid, or revoked opaque API token |
+| `INVALID_API_TOKEN` | Unknown, malformed, or wrong-audience/wrong-resource opaque API token |
+| `API_TOKEN_EXPIRED` | Expired opaque API token |
+| `API_TOKEN_REVOKED` | Revoked opaque API token |
 | `RATE_LIMITED` | Throttled or locked credential/request flows |
 | `AUTH_SERVICE_UNAVAILABLE` | Store failures, OIDC transport failures, token creation failures |
 | `INVALID_CONFIGURATION` | Host misconfiguration (usually fail-fast at startup) |
