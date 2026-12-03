@@ -383,7 +383,17 @@ async fn populated_optional_access_token_metadata_serializes_and_round_trips() {
     assert_eq!(claims["correlation_id"], "correlation-1");
     assert!(claims.get("nbf").is_none());
 
-    let decoded = auth.authenticate_access_token(&grant.access_token).unwrap();
+    assert!(matches!(
+        auth.authenticate_access_token(&grant.access_token),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    let decoded = auth
+        .authenticate_access_token_with_confirmation(
+            &grant.access_token,
+            &PresentedConfirmation::certificate_thumbprint("certificate-thumbprint")
+                .with_jwk_thumbprint("jwk-thumbprint"),
+        )
+        .unwrap();
     assert_eq!(decoded.session.assurance, Some(assurance));
     assert_eq!(decoded.token_claims.tenant_id.as_deref(), Some("tenant-1"));
     assert_eq!(

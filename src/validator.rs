@@ -130,8 +130,10 @@ impl AccessTokenValidatorBuilder {
     ///
     /// Tokens select their key by header `kid`, so a document holding the
     /// outgoing and incoming keys accepts both during a rotation overlap. See
-    /// [`StaticJwksKeySet`] for the parsing and `kid` rules. Keys other than
-    /// RS256 also need [`Self::allowed_algorithms`].
+    /// [`StaticJwksKeySet`] for the parsing and `kid` rules. When
+    /// [`Self::allowed_algorithms`] is not set, the allowlist defaults to the
+    /// asymmetric algorithms present in the parsed document (or pinned by
+    /// [`Self::key_id`] / [`Self::key_ids`]).
     pub fn jwks_json(mut self, jwks_json: impl Into<String>) -> Self {
         self.key_material = Some(ValidatorKeyMaterial::JwksJson(jwks_json.into()));
         self
@@ -266,16 +268,32 @@ impl AccessTokenValidatorBuilder {
                 "validator key ids must not be empty".to_string(),
             ));
         }
-        let (default_algorithm, key_resolver) = build_key_resolver(
+        if let Some(algorithms) = &self.allowed_algorithms
+            && algorithms.is_empty()
+        {
+            return Err(AuthError::InvalidConfiguration(
+                "validator allowed_algorithms must not be empty".to_string(),
+            ));
+        }
+        let BuiltKeyResolver {
+            default_algorithms,
+            resolver: key_resolver,
+        } = build_key_resolver(
             self.key_material,
             self.key_resolver,
             &self.key_ids,
             self.accept_hs256,
+            self.allowed_algorithms.is_some(),
         )?;
 
         let allowed_algorithms = match self.allowed_algorithms {
-            Some(algorithms) if !algorithms.is_empty() => algorithms,
-            _ => vec![default_algorithm],
+            Some(algorithms) => algorithms,
+            None => default_algorithms.ok_or_else(|| {
+                AuthError::InvalidConfiguration(
+                    "validator requires allowed_algorithms when key_resolver cannot determine a default algorithm"
+                        .to_string(),
+                )
+            })?,
         };
         if !self.accept_hs256 && allowed_algorithms.iter().copied().any(is_hmac) {
             return Err(AuthError::InvalidConfiguration(
@@ -329,7 +347,8 @@ impl AccessTokenValidator {
 
     /// Validates a raw access token and returns the authenticated user.
     ///
-    /// With [`ClaimRequirements::require_cnf`] set this always fails; use
+    /// Tokens carrying a `cnf` binding (or any validator with
+    /// [`ClaimRequirements::require_cnf`] set) always fail closed here; use
     /// [`Self::authenticate_access_token_with_confirmation`].
     pub fn authenticate_access_token(&self, token: &str) -> AuthResult<AuthUser> {
         self.authenticate(token, None)
@@ -444,24 +463,43 @@ impl AccessTokenValidator {
     /// follows the configured [`BearerParseMode`](crate::BearerParseMode) and an
     /// `access_token` / `accessToken` value carries the bare token. Custom keys
     /// follow the configured parse mode.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_connection_init_value_with_confirmation`].
     pub fn authenticate_connection_init_value(
         &self,
         value: &JsonValue,
         authorization_keys: &[&str],
+    ) -> AuthResult<AuthUser> {
+        self.authenticate_connection_init_value_with_confirmation(value, authorization_keys, None)
+    }
+
+    /// Authenticates a GraphQL WebSocket `connection_init` payload and verifies
+    /// any `cnf` binding against `presented`.
+    ///
+    /// Pass `Some(&presented)` when the host verified a client certificate or
+    /// proof-of-possession key for the connection, or `None` when none was
+    /// presented (tokens carrying `cnf` always fail closed).
+    pub fn authenticate_connection_init_value_with_confirmation(
+        &self,
+        value: &JsonValue,
+        authorization_keys: &[&str],
+        presented: Option<&PresentedConfirmation>,
     ) -> AuthResult<AuthUser> {
         let object = value
             .as_object()
             .ok_or(AuthError::MissingConnectionInitAuth)?;
         if authorization_keys.is_empty() {
             let token = crate::util::extract_connection_init_token(value, self.bearer_parse_mode)?;
-            return self.authenticate_access_token(&token);
+            return self.authenticate(&token, presented);
         }
 
-        let token = authorization_keys
+        let raw = authorization_keys
             .iter()
             .find_map(|key| object.get(*key).and_then(JsonValue::as_str))
             .ok_or(AuthError::MissingConnectionInitAuth)?;
-        self.authenticate_bearer(token)
+        let token = strip_bearer_prefix_with_mode(raw, self.bearer_parse_mode)?;
+        self.authenticate(token, presented)
     }
 
     fn decode_config_for_token(&self, token: &str) -> AuthResult<AccessTokenDecodeConfig> {
@@ -501,15 +539,12 @@ impl AccessTokenValidator {
         Ok(AccessTokenDecodeConfig {
             decoding_key: resolved.decoding_key,
             validation,
-            // Kid already enforced above / by resolver.
-            expected_kid: None,
             leeway_seconds: self.leeway_seconds,
             purpose_policy: self.purpose_policy,
             legacy_scope_claims: self.legacy_scope_claims,
             claim_requirements: self.claim_requirements.clone(),
             presented_confirmation: None,
             clock: self.clock.clone(),
-            allowed_algorithms: vec![resolved.algorithm],
         })
     }
 
@@ -540,12 +575,23 @@ fn required_non_empty(value: Option<String>, name: &str) -> AuthResult<String> {
     Ok(value)
 }
 
+struct BuiltKeyResolver {
+    default_algorithms: Option<Vec<Algorithm>>,
+    resolver: Arc<dyn AccessTokenKeyResolver>,
+}
+
 fn build_key_resolver(
     key_material: Option<ValidatorKeyMaterial>,
     key_resolver: Option<Arc<dyn AccessTokenKeyResolver>>,
     key_ids: &[String],
     accept_hs256: bool,
-) -> AuthResult<(Algorithm, Arc<dyn AccessTokenKeyResolver>)> {
+    has_explicit_allowed_algorithms: bool,
+) -> AuthResult<BuiltKeyResolver> {
+    if key_resolver.is_some() && key_material.is_some() {
+        return Err(AuthError::InvalidConfiguration(
+            "validator cannot configure both key_resolver and static key material".to_string(),
+        ));
+    }
     let single_kid = || match key_ids {
         [] => Ok(None),
         [kid] => Ok(Some(kid.clone())),
@@ -558,23 +604,51 @@ fn build_key_resolver(
     };
 
     if let Some(resolver) = key_resolver {
-        // The probe only picks the default allowlist; per-request resolution
-        // is checked again against the allowlist and the HMAC gate.
-        let algorithm = resolver
-            .resolve(key_ids.first().map(String::as_str))
-            .map(|key| key.algorithm)
-            .unwrap_or(Algorithm::RS256);
-        if is_hmac(algorithm) && !accept_hs256 {
-            return Err(hmac_refused());
+        if let Some(algorithms) = resolver.known_algorithms() {
+            if !accept_hs256 && algorithms.iter().copied().any(is_hmac) {
+                return Err(hmac_refused());
+            }
+            return Ok(BuiltKeyResolver {
+                default_algorithms: Some(algorithms),
+                resolver,
+            });
         }
-        return Ok((algorithm, resolver));
+
+        // Probe the resolver when it cannot enumerate algorithms upfront;
+        // never guess a default algorithm if probing fails.
+        match resolver.resolve(key_ids.first().map(String::as_str)) {
+            Ok(key) => {
+                if is_hmac(key.algorithm) && !accept_hs256 {
+                    return Err(hmac_refused());
+                }
+                return Ok(BuiltKeyResolver {
+                    default_algorithms: Some(vec![key.algorithm]),
+                    resolver,
+                });
+            }
+            Err(_) if has_explicit_allowed_algorithms => {
+                return Ok(BuiltKeyResolver {
+                    default_algorithms: None,
+                    resolver,
+                });
+            }
+            Err(_) => {
+                return Err(AuthError::InvalidConfiguration(
+                    "validator requires allowed_algorithms when key_resolver cannot determine a default algorithm"
+                        .to_string(),
+                ));
+            }
+        }
     }
 
     match key_material {
         Some(ValidatorKeyMaterial::Rs256PublicPem(public_key_pem)) => {
             let resolver = Arc::new(StaticRs256Key::from_pem(&public_key_pem, single_kid()?)?)
                 as Arc<dyn AccessTokenKeyResolver>;
-            Ok((Algorithm::RS256, resolver))
+            Ok(BuiltKeyResolver {
+                default_algorithms: Some(vec![Algorithm::RS256]),
+                resolver,
+            })
         }
         Some(ValidatorKeyMaterial::JwksJson(jwks_json)) => {
             let key_set = StaticJwksKeySet::from_jwks_json(&jwks_json)?;
@@ -583,10 +657,11 @@ fn build_key_resolver(
                     "validator key id {missing:?} is not in the JWKS document"
                 )));
             }
-            Ok((
-                Algorithm::RS256,
-                Arc::new(key_set) as Arc<dyn AccessTokenKeyResolver>,
-            ))
+            let algorithms = key_set.algorithms_for_kids(key_ids);
+            Ok(BuiltKeyResolver {
+                default_algorithms: Some(algorithms),
+                resolver: Arc::new(key_set) as Arc<dyn AccessTokenKeyResolver>,
+            })
         }
         Some(ValidatorKeyMaterial::Hs256Secret(secret)) => {
             if !accept_hs256 {
@@ -595,7 +670,10 @@ fn build_key_resolver(
             validate_hs256_secret(&secret)?;
             let resolver = Arc::new(StaticHs256Key::from_secret(&secret, single_kid()?)?)
                 as Arc<dyn AccessTokenKeyResolver>;
-            Ok((Algorithm::HS256, resolver))
+            Ok(BuiltKeyResolver {
+                default_algorithms: Some(vec![Algorithm::HS256]),
+                resolver,
+            })
         }
         None => Err(AuthError::InvalidConfiguration(
             "validator key material is required".to_string(),

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_graphql::Request;
 
 use crate::api_tokens::ApiTokenService;
+use crate::claims::PresentedConfirmation;
 use crate::config::ClientMetadata;
 use crate::scope_match::{AuthRuntime, ExactScopeMatch, ScopeMatch};
 use crate::stores::{ApiTokenStore, RefreshTokenStore, UserStore};
@@ -13,7 +14,18 @@ use crate::{AccessTokenValidator, AuthError, AuthPrincipal, AuthResult, AuthServ
 pub trait AccessTokenAuth: Send + Sync {
     /// Authenticates the original bearer input according to the configured
     /// scheme policy, which may require the `Bearer ` prefix.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_bearer_with_confirmation`].
     fn authenticate_bearer(&self, bearer_or_token: &str) -> AuthResult<AuthUser>;
+
+    /// Authenticates the original bearer input according to the configured
+    /// scheme policy and verifies any `cnf` binding against `presented`.
+    fn authenticate_bearer_with_confirmation(
+        &self,
+        bearer_or_token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser>;
 
     /// Returns the matcher that should be injected for request-time guards.
     fn scope_matcher(&self) -> Arc<dyn ScopeMatch> {
@@ -24,6 +36,18 @@ pub trait AccessTokenAuth: Send + Sync {
 impl AccessTokenAuth for AccessTokenValidator {
     fn authenticate_bearer(&self, bearer_or_token: &str) -> AuthResult<AuthUser> {
         AccessTokenValidator::authenticate_bearer(self, bearer_or_token)
+    }
+
+    fn authenticate_bearer_with_confirmation(
+        &self,
+        bearer_or_token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        AccessTokenValidator::authenticate_bearer_with_confirmation(
+            self,
+            bearer_or_token,
+            presented,
+        )
     }
 
     fn scope_matcher(&self) -> Arc<dyn ScopeMatch> {
@@ -38,6 +62,14 @@ where
 {
     fn authenticate_bearer(&self, bearer_or_token: &str) -> AuthResult<AuthUser> {
         AuthService::authenticate_bearer(self, bearer_or_token)
+    }
+
+    fn authenticate_bearer_with_confirmation(
+        &self,
+        bearer_or_token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        AuthService::authenticate_bearer_with_confirmation(self, bearer_or_token, presented)
     }
 
     fn scope_matcher(&self) -> Arc<dyn ScopeMatch> {
@@ -75,11 +107,30 @@ where
     /// Missing auth leaves the request unchanged. The original header is passed
     /// to the user validator so its bearer-scheme policy remains authoritative.
     /// Expired user JWTs are never treated as API-token candidates.
+    ///
+    /// User JWTs carrying a `cnf` binding always fail closed here; use
+    /// [`Self::inject_http_auth_with_confirmation`].
     pub async fn inject_http_auth(
         &self,
         request: Request,
         authorization: Option<&str>,
         metadata: ClientMetadata,
+    ) -> AuthResult<Request> {
+        self.inject_http_auth_with_confirmation(request, authorization, metadata, None)
+            .await
+    }
+
+    /// Like [`Self::inject_http_auth`], also verifying any user JWT `cnf`
+    /// binding against `presented` when the host verified a client certificate
+    /// or proof-of-possession key for this request.
+    ///
+    /// User JWTs carrying `cnf` always fail closed when `presented` is `None`.
+    pub async fn inject_http_auth_with_confirmation(
+        &self,
+        request: Request,
+        authorization: Option<&str>,
+        metadata: ClientMetadata,
+        presented: Option<&PresentedConfirmation>,
     ) -> AuthResult<Request> {
         let Some(raw) = authorization else {
             return Ok(request);
@@ -88,7 +139,13 @@ where
         let runtime = AuthRuntime::new(self.access_tokens.scope_matcher());
 
         if token.contains('.') {
-            match self.access_tokens.authenticate_bearer(raw) {
+            let auth_result = match presented {
+                Some(presented) => self
+                    .access_tokens
+                    .authenticate_bearer_with_confirmation(raw, presented),
+                None => self.access_tokens.authenticate_bearer(raw),
+            };
+            match auth_result {
                 Ok(user) => return Ok(inject_user(request, runtime, user)),
                 Err(AuthError::AccessTokenExpired) => return Err(AuthError::AccessTokenExpired),
                 Err(AuthError::InvalidAccessToken)
