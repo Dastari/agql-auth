@@ -297,6 +297,64 @@ async fn validator_authenticates_connection_init_authorization_keys() {
     assert_eq!(decoded.user_id, "user-1");
 }
 
+#[test]
+fn validator_and_service_reject_empty_whitespace_or_control_sub_claim() {
+    let validator = rs256_validator().build().unwrap();
+    let service = auth_service(rs256_config());
+
+    for bad_sub in [
+        "",
+        "   ",
+        "\t\n",
+        "\u{00a0}\u{2003}",
+        "user\0id",
+        "user\nid",
+    ] {
+        let mut claims = access_claims_json(Some("access_token"));
+        claims["sub"] = json!(bad_sub);
+        let token = encode_rs256(claims);
+        assert!(
+            matches!(
+                validator.authenticate_access_token(&token),
+                Err(AuthError::InvalidAccessToken)
+            ),
+            "validator must reject sub={bad_sub:?}"
+        );
+        assert!(
+            matches!(
+                service.authenticate_access_token(&token),
+                Err(AuthError::InvalidAccessToken)
+            ),
+            "service must reject sub={bad_sub:?}"
+        );
+    }
+}
+
+#[test]
+fn validator_rejects_unicode_whitespace_and_control_in_authorization_roles() {
+    let validator = rs256_validator().build().unwrap();
+
+    for bad_role in [
+        "admin\u{00a0}role",
+        "role\u{2003}",
+        "role\u{0085}nel",
+        "role\u{009f}ctrl",
+        "role\0null",
+        "role with space",
+    ] {
+        let mut claims = access_claims_json(Some("access_token"));
+        claims["authorization_roles"] = json!([bad_role]);
+        let token = encode_rs256(claims);
+        assert!(
+            matches!(
+                validator.authenticate_access_token(&token),
+                Err(AuthError::InvalidAccessToken)
+            ),
+            "authorization_role {bad_role:?} must be rejected"
+        );
+    }
+}
+
 fn auth_service(config: AuthConfig) -> AuthService<MemoryUserStore, MemoryRefreshTokenStore> {
     AuthService::new(
         config,

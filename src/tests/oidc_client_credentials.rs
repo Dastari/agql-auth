@@ -559,6 +559,9 @@ fn client_jwt_configuration_fails_closed() {
         claims().with_lifetime(Duration::ZERO),
         claims().with_lifetime(Duration::seconds(-1)),
         claims().with_lifetime(Duration::seconds(MAX_CLIENT_JWT_LIFETIME_SECONDS + 1)),
+        claims().with_lifetime(
+            Duration::seconds(MAX_CLIENT_JWT_LIFETIME_SECONDS) + Duration::milliseconds(1),
+        ),
         claims().with_lifetime(Duration::milliseconds(500)),
         claims().with_lifetime(Duration::seconds(30)),
         claims().with_lifetime(Duration::seconds(1)),
@@ -713,12 +716,35 @@ fn legacy_state_records_deserialize_as_query_mode() {
     let restored: OAuthLoginState = serde_json::from_value(query).unwrap();
     assert_eq!(restored.response_mode, OAuthResponseMode::Query);
 
-    let form_post = OAuthLoginState {
-        response_mode: OAuthResponseMode::FormPost,
-        ..state
-    };
+    let mut form_post = state.clone();
+    form_post.response_mode = OAuthResponseMode::FormPost;
     let value = serde_json::to_value(&form_post).unwrap();
     assert_eq!(value["response_mode"], "form_post");
     let restored: OAuthLoginState = serde_json::from_value(value).unwrap();
     assert_eq!(restored.response_mode, OAuthResponseMode::FormPost);
+}
+
+#[test]
+fn client_jwt_signer_rejects_empty_default_audience_when_no_fixed_audience_is_set() {
+    let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let default_aud_signer = ClientJwtSigner::from_pem(
+        ClientJwtAlgorithm::ES256,
+        P256_PRIVATE_KEY.as_bytes(),
+        ClientJwtClaims::new(TEAM_ID, CLIENT_ID),
+    )
+    .unwrap();
+    for empty in ["", "   ", "\t\n"] {
+        let err = default_aud_signer.sign(now, empty, false).unwrap_err();
+        assert!(
+            matches!(err, AuthError::TokenCreation(_)),
+            "default_audience {empty:?} was accepted"
+        );
+    }
+    default_aud_signer
+        .sign(now, "https://idp.example.test/token", true)
+        .unwrap();
+
+    // When a fixed audience is configured on claims, empty default_audience is ignored.
+    let fixed_aud_signer = apple_signer(Duration::minutes(5));
+    fixed_aud_signer.sign(now, "", false).unwrap();
 }

@@ -54,15 +54,6 @@ impl RefreshTokenStore for NoSessions {
     ) -> AuthResult<u64> {
         panic!("unexpected user revocation")
     }
-    async fn touch_refresh_token(
-        &self,
-        _: Uuid,
-        _: OffsetDateTime,
-        _: Option<String>,
-        _: Option<String>,
-    ) -> AuthResult<()> {
-        panic!("unexpected refresh use")
-    }
     async fn rotate_refresh_token(
         &self,
         _: Uuid,

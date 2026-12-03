@@ -24,7 +24,9 @@ use crate::AuthResult;
 use crate::assurance::{
     MfaAcceptance, RefreshableTokenMetadata, SessionAssurance, StepUpAuthentication,
 };
-use crate::claims::{AccessTokenGrantKind, AccessTokenMetadata, ClaimRequirements};
+use crate::claims::{
+    AccessTokenGrantKind, AccessTokenMetadata, ClaimRequirements, PresentedConfirmation,
+};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{
     AuthConfig, AuthRateLimitPolicy, ClientMetadata, JwtSigningConfig,
@@ -60,8 +62,9 @@ use crate::token_decode::{
     issued_scope_claims,
 };
 use crate::util::{
-    dedupe_stable, extract_connection_init_token, generate_opaque_token, hash_rate_limit_value,
-    hash_refresh_token, map_purpose_token_decode_error, strip_bearer_prefix,
+    dedupe_stable, extract_connection_init_token, generate_opaque_token, hash_rate_limit_segments,
+    hash_rate_limit_segments_ascii_lower_last, hash_refresh_token, map_purpose_token_decode_error,
+    strip_bearer_prefix,
 };
 
 const PASSWORD_RESET_TOKEN_TYPE: &str = "password_reset";
@@ -191,7 +194,7 @@ where
     /// contract of [`AuthRateLimitStore`]. The clock controls only rate-limit
     /// windows, backoff, lockout, expiry, and retry-after calculations.
     pub fn new_with_rate_limit_store_and_clock<S>(
-        config: AuthConfig,
+        mut config: AuthConfig,
         user_store: Arc<U>,
         refresh_store: Arc<R>,
         rate_limit_store: Arc<S>,
@@ -200,8 +203,12 @@ where
     where
         S: AuthRateLimitStore + 'static,
     {
-        config.validate()?;
+        let session_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        config.validate_settings_at(session_clock.now())?;
         let jwt_keys = JwtKeyMaterial::from_config(&config)?;
+        // Parsed encoding/decoding keys are stored separately; scrub the raw
+        // secret/PEM copy from the retained config immediately.
+        config.jwt_signing.zeroize_secrets();
         let argon2 = config.password_hashing.argon2()?;
         let dummy_password_hash = dummy_password_hash(&config.password_hashing, &argon2)?;
         let rate_limit_store: Arc<dyn AuthRateLimitStore> = rate_limit_store;
@@ -218,7 +225,7 @@ where
             active_user_session_resolver: None,
             additional_token_roles_provider: None,
             refresh_grant_authority: None,
-            session_clock: Arc::new(SystemClock),
+            session_clock,
             refresh_reuse_grace: None,
             refresh_reuse_grace_observer: None,
             fixed_delegation_audience: None,
@@ -551,15 +558,27 @@ where
         password: &str,
         metadata: ClientMetadata,
     ) -> AuthResult<AuthPayload> {
+        if principal.trim().is_empty() {
+            return Err(AuthError::InvalidCredentials);
+        }
         let policy = &self.config.rate_limits.credential;
+        let client_keys = self.rate_limit_keys(AuthRateLimitFlow::PasswordLogin, None, &metadata);
+        let client_permit = self.reject_if_rate_limited(policy, &client_keys).await?;
+
         let user = self.user_store.find_user_by_principal(principal).await?;
-        let rate_limit_keys = self.password_login_rate_limit_keys(
-            principal,
-            user.as_ref().map(|user| user.id.as_str()),
-            &metadata,
+        if user.as_ref().is_some_and(|user| user.id.trim().is_empty()) {
+            return Err(AuthError::AuthServiceUnavailable);
+        }
+        let principal_key = user.as_ref().map_or_else(
+            || principal_rate_limit_key(AuthRateLimitFlow::PasswordLogin, principal.trim()),
+            |user| account_rate_limit_key(AuthRateLimitFlow::PasswordLogin, &user.id),
         );
+        let mut permit = self
+            .reject_if_rate_limited(policy, &[principal_key])
+            .await?;
+        permit.extend(client_permit);
         let reservation = self
-            .reserve_credential_attempt(policy, &rate_limit_keys)
+            .reserve_credential_attempt_with_permit(policy, permit)
             .await?;
 
         // Unknown accounts and unverifiable stored hashes use the same fixed
@@ -593,33 +612,45 @@ where
             self.settle_rate_limit_failure(policy, reservation).await?;
             return Err(AuthError::UserDisabled);
         }
-        self.settle_rate_limit_success(policy, reservation).await?;
 
         // Queueing and counter-store awaits can outlive the original user
-        // snapshot. Observe current authority immediately before session creation.
-        let current = self
-            .user_store
-            .find_user_by_id(&user.id)
-            .await?
-            .ok_or(AuthError::InvalidCredentials)?;
-        if current.id != user.id {
-            return Err(AuthError::AuthServiceUnavailable);
-        }
-        if current.disabled {
-            return Err(AuthError::UserDisabled);
-        }
+        // snapshot. Observe current authority immediately before settling
+        // success and creating a session.
+        let current = match self
+            .load_enabled_user(&user.id, || AuthError::InvalidCredentials)
+            .await
+        {
+            Ok(current) => current,
+            Err(err @ (AuthError::InvalidCredentials | AuthError::UserDisabled)) => {
+                self.settle_rate_limit_failure(policy, reservation).await?;
+                return Err(err);
+            }
+            Err(err @ AuthError::AuthServiceUnavailable) => {
+                self.refund_rate_limit_reservation(policy, reservation)
+                    .await?;
+                return Err(err);
+            }
+            Err(err) => {
+                let _ = self
+                    .refund_rate_limit_reservation(policy, reservation)
+                    .await;
+                return Err(err);
+            }
+        };
         if current.password_hash != user.password_hash {
+            self.settle_rate_limit_failure(policy, reservation).await?;
             return Err(AuthError::InvalidCredentials);
         }
+        self.settle_rate_limit_success(policy, reservation).await?;
         let user = current;
 
         let session_id = Uuid::new_v4();
         let session_family_id = Uuid::new_v4();
         let auth_user = AuthUser {
-            user_id: user.id,
+            user_id: user.id.clone(),
             session_id,
-            roles: dedupe_stable(user.roles),
-            scopes: dedupe_stable(user.scopes),
+            roles: dedupe_stable(user.roles.clone()),
+            scopes: dedupe_stable(user.scopes.clone()),
             session: SessionContext::for_auth_method(AuthMethod::Password),
             token_claims: AccessTokenMetadata {
                 session_family_id: Some(session_family_id.to_string()),
@@ -737,11 +768,12 @@ where
             )
             .await?;
 
+        let new_record_expires_at = new_record.expires_at;
         let rotated = self
             .refresh_store
             .rotate_refresh_token(
                 existing.id,
-                new_record.clone(),
+                new_record,
                 now,
                 metadata.ip_address.clone(),
                 metadata.user_agent.clone(),
@@ -778,7 +810,7 @@ where
             access_token,
             access_token_expires_at,
             refresh_token: new_raw_refresh_token,
-            refresh_token_expires_at: new_record.expires_at,
+            refresh_token_expires_at: new_record_expires_at,
         })
     }
 
@@ -832,11 +864,13 @@ where
                 )
                 .await?;
 
+            let new_record_id = new_record.id;
+            let new_record_expires_at = new_record.expires_at;
             let replaced = self
                 .refresh_store
                 .rotate_refresh_token(
                     newest.id,
-                    new_record.clone(),
+                    new_record,
                     now,
                     metadata.ip_address.clone(),
                     metadata.user_agent.clone(),
@@ -857,7 +891,7 @@ where
                         presented_token_id: presented.id,
                         presented_revoked_at,
                         superseded_token_id: newest.id,
-                        replacement_token_id: new_record.id,
+                        replacement_token_id: new_record_id,
                         occurred_at: now,
                         ip_address: metadata.ip_address.clone(),
                         user_agent: metadata.user_agent.clone(),
@@ -870,7 +904,7 @@ where
                 access_token,
                 access_token_expires_at,
                 refresh_token: new_raw_refresh_token,
-                refresh_token_expires_at: new_record.expires_at,
+                refresh_token_expires_at: new_record_expires_at,
             }));
         }
 
@@ -895,14 +929,8 @@ where
         now: OffsetDateTime,
     ) -> AuthResult<(String, StoredRefreshToken, String, OffsetDateTime, AuthUser)> {
         let user = self
-            .user_store
-            .find_user_by_id(&source.user_id)
-            .await?
-            .ok_or(AuthError::InvalidRefreshToken)?;
-
-        if user.disabled {
-            return Err(AuthError::UserDisabled);
-        }
+            .load_enabled_user(&source.user_id, || AuthError::InvalidRefreshToken)
+            .await?;
 
         let current_grant = match source.grant_source {
             crate::RefreshGrantSource::StoredUser => crate::CurrentRefreshGrant {
@@ -954,7 +982,7 @@ where
             .as_ref()
             .and_then(|value| value.acr.clone());
         let auth_user = AuthUser {
-            user_id: user.id,
+            user_id: user.id.clone(),
             session_id: source.session_id,
             roles: dedupe_stable(roles),
             scopes: dedupe_stable(scopes),
@@ -1089,11 +1117,36 @@ where
     }
 
     /// Validates a local JWT access token and returns the authenticated user.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_access_token_with_confirmation`].
     pub fn authenticate_access_token(&self, token: &str) -> AuthResult<AuthUser> {
+        self.authenticate_access_token_internal(token, None)
+    }
+
+    /// Validates a local JWT access token and checks its `cnf` binding against
+    /// the key or certificate thumbprint the host verified for this request.
+    ///
+    /// A token carrying `cnf` must match `presented` (constant-time compare).
+    /// A token without `cnf` is accepted.
+    pub fn authenticate_access_token_with_confirmation(
+        &self,
+        token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        self.authenticate_access_token_internal(token, Some(presented))
+    }
+
+    fn authenticate_access_token_internal(
+        &self,
+        token: &str,
+        presented: Option<&PresentedConfirmation>,
+    ) -> AuthResult<AuthUser> {
         let header =
             jsonwebtoken::decode_header(token).map_err(|_| AuthError::InvalidAccessToken)?;
         let requirements = ClaimRequirements::default();
-        let config = self.access_token_decode_config_for_header(&header, &requirements)?;
+        let mut config = self.access_token_decode_config_for_header(&header, &requirements)?;
+        config.presented_confirmation = presented;
         let claims = decode_access_token_claims(token, &header, &config)?;
         access_token_claims_to_user(claims)
     }
@@ -1102,6 +1155,7 @@ where
         &self,
         token: &str,
         audience: &str,
+        presented: Option<&PresentedConfirmation>,
     ) -> AuthResult<AuthUser> {
         let header =
             jsonwebtoken::decode_header(token).map_err(|_| AuthError::InvalidAccessToken)?;
@@ -1120,18 +1174,33 @@ where
         let mut config = self.access_token_decode_config_for_header(&header, &requirements)?;
         config.validation = &validation;
         config.purpose_policy = PurposePolicy::RequireAccessToken;
+        config.presented_confirmation = presented;
         access_token_claims_to_user(decode_access_token_claims(token, &header, &config)?)
     }
 
     /// Validates an `Authorization` value, which must use the `Bearer` scheme.
     /// Use [`Self::authenticate_access_token`] for a bare token.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_bearer_with_confirmation`].
     pub fn authenticate_bearer(&self, bearer_or_token: &str) -> AuthResult<AuthUser> {
         let token = strip_bearer_prefix(bearer_or_token)?;
         self.authenticate_access_token(token)
     }
 
+    /// Validates an `Authorization` value (`Bearer` scheme) and verifies any
+    /// `cnf` binding against `presented`.
+    pub fn authenticate_bearer_with_confirmation(
+        &self,
+        bearer_or_token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        let token = strip_bearer_prefix(bearer_or_token)?;
+        self.authenticate_access_token_with_confirmation(token, presented)
+    }
+
     /// Validates a bearer for a login/session-management endpoint and rejects
-    /// sessionless or delegated access-token-only credentials.
+    /// sessionless, delegated, or actor-bearing impersonation credentials.
     pub fn authenticate_session_management_bearer(
         &self,
         bearer_or_token: &str,
@@ -1229,14 +1298,15 @@ where
         let token_data = decode::<PurposeTokenClaims>(token, decoding_key, &validation)
             .map_err(map_purpose_token_decode_error)?;
         let claims = token_data.claims;
-        if claims.exp <= self.session_clock.now().unix_timestamp() {
-            return Err(AuthError::PurposeTokenExpired);
-        }
         if claims.typ != PURPOSE_TOKEN_TYPE
             || claims.purpose != expected.purpose
             || claims.aud != expected.audience
+            || claims.sub.trim().is_empty()
         {
             return Err(AuthError::InvalidPurposeToken);
+        }
+        if claims.exp <= self.session_clock.now().unix_timestamp() {
+            return Err(AuthError::PurposeTokenExpired);
         }
 
         let session_id = claims
@@ -1346,7 +1416,11 @@ where
     ///     .ok_or(AuthError::InvalidCredentials)?;
     /// if user.disabled { return Err(AuthError::UserDisabled); }
     /// auth.issue_verified_user_session_with_scopes(
-    ///     user.id, user.roles, user.scopes, AuthMethod::EmailCode, metadata,
+    ///     user.id.clone(),
+    ///     user.roles.clone(),
+    ///     user.scopes.clone(),
+    ///     AuthMethod::EmailCode,
+    ///     metadata,
     /// ).await
     /// # }
     /// ```
@@ -1426,6 +1500,12 @@ where
         refreshable_metadata: RefreshableTokenMetadata,
         metadata: ClientMetadata,
     ) -> AuthResult<AuthPayload> {
+        let user_id = user_id.into();
+        if user_id.trim().is_empty() {
+            return Err(AuthError::InvalidConfiguration(
+                "session user_id must not be empty".to_string(),
+            ));
+        }
         if let Some(assurance) = session.assurance.as_ref() {
             assurance
                 .validate()
@@ -1443,7 +1523,7 @@ where
             .as_ref()
             .and_then(|value| value.acr.clone());
         let auth_user = AuthUser {
-            user_id: user_id.into(),
+            user_id,
             session_id: Uuid::new_v4(),
             roles: dedupe_stable(roles),
             scopes: dedupe_stable(scopes),
@@ -1524,14 +1604,31 @@ where
             ));
         }
 
+        let mut session = request.session;
+        let (auth_time, amr, acr) = if let Some(assurance) = session.assurance.as_ref() {
+            assurance
+                .validate()
+                .map_err(|error| AuthError::InvalidConfiguration(error.to_string()))?;
+            session.mfa = assurance.mfa_state();
+            (
+                Some(assurance.auth_time()),
+                Some(assurance.methods.clone()),
+                assurance.acr.clone(),
+            )
+        } else {
+            (request.auth_time, request.amr, request.acr)
+        };
+
         let jti = Uuid::new_v4().to_string();
         let auth_user = AuthUser {
             user_id: request.user_id,
             session_id: Uuid::new_v4(),
             roles: dedupe_stable(request.roles),
             scopes: dedupe_stable(request.scopes),
-            session: request.session,
+            session,
             token_claims: AccessTokenMetadata {
+                issuer: Some(self.config.issuer.clone()),
+                audience: Some(self.config.audience.clone()),
                 jti: Some(jti),
                 tenant_id: request.tenant_id,
                 organization_id: request.organization_id,
@@ -1539,9 +1636,9 @@ where
                 grant_kind: Some(AccessTokenGrantKind::Sessionless),
                 session_version: None,
                 actor: request.actor,
-                auth_time: request.auth_time,
-                amr: request.amr,
-                acr: request.acr,
+                auth_time,
+                amr,
+                acr,
                 cnf: request.cnf,
                 resource_type: request.resource_type,
                 resource_id: request.resource_id,
@@ -1555,6 +1652,9 @@ where
         };
         let access_token_expires_at =
             crate::util::checked_jwt_expiry(now, ttl, "access-token-only ttl")?;
+        let access_token_expires_at =
+            OffsetDateTime::from_unix_timestamp(access_token_expires_at.unix_timestamp())
+                .map_err(|_| AuthError::TokenCreation("invalid access-token expiry".to_string()))?;
         let (access_token, user) =
             self.issue_access_token_with_user(auth_user, now, access_token_expires_at)?;
 
@@ -1589,15 +1689,10 @@ where
         };
         let source_reference = resolved.reference();
         if source_reference.kind != PrincipalReferenceKind::UserSession
+            || source_reference.actor_subject.is_some()
+            || source_user.require_session_management_eligible().is_err()
             || matches!(
                 source_reference.grant_kind,
-                Some(
-                    AccessTokenGrantKind::Sessionless
-                        | AccessTokenGrantKind::SessionBoundDelegation
-                )
-            )
-            || matches!(
-                source_user.token_claims.grant_kind,
                 Some(
                     AccessTokenGrantKind::Sessionless
                         | AccessTokenGrantKind::SessionBoundDelegation
@@ -1698,9 +1793,21 @@ where
         if access_token_expires_at.unix_timestamp() <= now.unix_timestamp() {
             return Err(AuthError::AccessTokenExpired);
         }
+        let access_token_expires_at =
+            OffsetDateTime::from_unix_timestamp(access_token_expires_at.unix_timestamp())
+                .map_err(|_| AuthError::TokenCreation("invalid access-token expiry".to_string()))?;
 
         let jti = Uuid::new_v4().to_string();
-        let assurance = current.session.assurance.as_ref();
+        let mut session = current.session.clone();
+        if let Some(assurance) = session.assurance.as_ref() {
+            assurance
+                .validate()
+                .map_err(|error| AuthError::InvalidConfiguration(error.to_string()))?;
+            if assurance.mfa != crate::MfaAcceptance::Satisfied {
+                session.mfa = crate::MfaState::default();
+            }
+        }
+        let assurance = session.assurance.as_ref();
         let auth_time = assurance.map(SessionAssurance::auth_time);
         let amr = assurance.map(|value| value.methods.clone());
         let acr = assurance.and_then(|value| value.acr.clone());
@@ -1709,8 +1816,10 @@ where
             session_id: current.session_id,
             roles: request.roles,
             scopes: request.scopes,
-            session: current.session.clone(),
+            session,
             token_claims: AccessTokenMetadata {
+                issuer: Some(self.config.issuer.clone()),
+                audience: Some(audience.to_string()),
                 jti: Some(jti),
                 tenant_id: current.token_claims.tenant_id.clone(),
                 organization_id: current.token_claims.organization_id.clone(),
@@ -1747,18 +1856,28 @@ where
     }
 
     async fn require_enabled_delegation_parent(&self, subject: &str) -> AuthResult<()> {
+        self.load_enabled_user(subject, || AuthError::Forbidden)
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn load_enabled_user(
+        &self,
+        user_id: &str,
+        missing_error: impl FnOnce() -> AuthError,
+    ) -> AuthResult<crate::StoredUser> {
         let user = self
             .user_store
-            .find_user_by_id(subject)
+            .find_user_by_id(user_id)
             .await?
-            .ok_or(AuthError::Forbidden)?;
-        if user.id != subject {
+            .ok_or_else(missing_error)?;
+        if user.id != user_id {
             return Err(AuthError::AuthServiceUnavailable);
         }
         if user.disabled {
             return Err(AuthError::UserDisabled);
         }
-        Ok(())
+        Ok(user)
     }
 
     fn validate_session_bound_current_authority(
@@ -1766,19 +1885,15 @@ where
         current: &AuthUser,
         request: &SessionBoundAccessTokenOnlyRequest,
     ) -> AuthResult<()> {
-        if request
-            .roles
-            .iter()
-            .any(|role| !current.roles.contains(role))
+        if current.require_session_management_eligible().is_err()
+            || request
+                .roles
+                .iter()
+                .any(|role| !current.roles.contains(role))
             || request
                 .scopes
                 .iter()
                 .any(|scope| !self.scope_matcher.has_scope(&current.scopes, scope))
-            || current
-                .token_claims
-                .actor
-                .as_ref()
-                .is_some_and(|actor| actor != &request.binding.actor)
             || current
                 .token_claims
                 .cnf
@@ -1794,6 +1909,11 @@ where
                 .resource_id
                 .as_ref()
                 .is_some_and(|resource_id| resource_id != &request.binding.resource_id)
+            || current
+                .token_claims
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation != &request.binding.operation)
         {
             return Err(AuthError::Forbidden);
         }
@@ -1803,14 +1923,32 @@ where
     /// Injects `AuthUser`, `AuthPrincipal`, and `AuthRuntime` into an
     /// `async-graphql` request when a token is present.
     ///
-    /// Passing `None` leaves the request unauthenticated.
+    /// Passing `None` leaves the request unauthenticated. Tokens carrying a
+    /// `cnf` binding always fail closed here; use
+    /// [`Self::inject_http_auth_with_confirmation`].
     pub async fn inject_http_auth(
+        &self,
+        request: async_graphql::Request,
+        bearer_or_token: Option<&str>,
+    ) -> AuthResult<async_graphql::Request> {
+        self.inject_http_auth_with_confirmation(request, bearer_or_token, None)
+            .await
+    }
+
+    /// Like [`Self::inject_http_auth`], also checking any `cnf` binding against
+    /// `presented` when the host verified a client certificate or
+    /// proof-of-possession key for this request.
+    ///
+    /// Tokens carrying `cnf` always fail closed when `presented` is `None`.
+    pub async fn inject_http_auth_with_confirmation(
         &self,
         mut request: async_graphql::Request,
         bearer_or_token: Option<&str>,
+        presented: Option<&PresentedConfirmation>,
     ) -> AuthResult<async_graphql::Request> {
         if let Some(raw) = bearer_or_token {
-            let auth_user = self.authenticate_bearer(raw)?;
+            let token = strip_bearer_prefix(raw)?;
+            let auth_user = self.authenticate_access_token_internal(token, presented)?;
             request = request
                 .data(AuthRuntime::new(self.scope_matcher()))
                 .data(AuthPrincipal::User(Box::new(auth_user.clone())))
@@ -1822,9 +1960,23 @@ where
 
     /// Authenticates an `async-graphql` WebSocket connection-init payload and
     /// populates `AuthUser`, `AuthPrincipal`, and `AuthRuntime`.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_connection_init_value_with_confirmation`].
     pub async fn authenticate_connection_init_value(&self, value: JsonValue) -> AuthResult<Data> {
+        self.authenticate_connection_init_value_with_confirmation(value, None)
+            .await
+    }
+
+    /// Authenticates an `async-graphql` WebSocket connection-init payload and
+    /// checks any `cnf` binding against `presented`.
+    pub async fn authenticate_connection_init_value_with_confirmation(
+        &self,
+        value: JsonValue,
+        presented: Option<&PresentedConfirmation>,
+    ) -> AuthResult<Data> {
         let token = extract_connection_init_token(&value, crate::BearerParseMode::RequireBearer)?;
-        let auth_user = self.authenticate_access_token(token)?;
+        let auth_user = self.authenticate_access_token_internal(token, presented)?;
         let mut data = Data::default();
         data.insert(AuthRuntime::new(self.scope_matcher()));
         data.insert(AuthPrincipal::User(Box::new(auth_user.clone())));
@@ -1857,16 +2009,15 @@ where
             )
             .await?;
 
-        self.refresh_store
-            .insert_refresh_token(record.clone())
-            .await?;
+        let refresh_token_expires_at = record.expires_at;
+        self.refresh_store.insert_refresh_token(record).await?;
 
         Ok(AuthPayload {
             user,
             access_token,
             access_token_expires_at,
             refresh_token,
-            refresh_token_expires_at: record.expires_at,
+            refresh_token_expires_at,
         })
     }
 
@@ -1905,6 +2056,12 @@ where
             .map_or(access_token_expires_at, |deadline| {
                 access_token_expires_at.min(deadline)
             });
+        if access_token_expires_at.unix_timestamp() <= now.unix_timestamp() {
+            return Err(AuthError::RefreshTokenExpired);
+        }
+        let access_token_expires_at =
+            OffsetDateTime::from_unix_timestamp(access_token_expires_at.unix_timestamp())
+                .map_err(|_| AuthError::TokenCreation("invalid access-token expiry".to_string()))?;
         let (access_token, user) =
             self.issue_access_token_with_user(auth_user, now, access_token_expires_at)?;
 
@@ -1981,6 +2138,8 @@ where
             .jti
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+        auth_user.token_claims.issuer = Some(self.config.issuer.clone());
+        auth_user.token_claims.audience = Some(audience.to_string());
         auth_user.token_claims.jti = Some(jti.clone());
         auth_user.token_claims.purpose = Some(ACCESS_TOKEN_PURPOSE.to_string());
         // JWT exp is second-precision; keep principal metadata aligned with claims.
@@ -2143,12 +2302,25 @@ where
         principal: &str,
         metadata: ClientMetadata,
     ) -> AuthResult<bool> {
+        if principal.trim().is_empty() {
+            return Ok(false);
+        }
         let rate_limit_keys = self.rate_limit_keys(flow, Some(principal), &metadata);
         self.record_rate_limit_request_if_allowed(
             &self.config.rate_limits.request,
             &rate_limit_keys,
         )
         .await
+    }
+
+    pub(super) fn principal_rate_limit_keys(
+        &self,
+        flow: AuthRateLimitFlow,
+        principal: &str,
+    ) -> Vec<AuthRateLimitKey> {
+        normalize_principal_bucket(principal)
+            .map(|trimmed| vec![principal_rate_limit_key(flow, trimmed)])
+            .unwrap_or_default()
     }
 
     pub(super) fn rate_limit_keys(
@@ -2159,11 +2331,7 @@ where
     ) -> Vec<AuthRateLimitKey> {
         let mut keys = Vec::with_capacity(2);
         if let Some(principal) = principal.and_then(normalize_principal_bucket) {
-            keys.push(rate_limit_key(
-                flow.clone(),
-                AuthRateLimitBucket::Principal,
-                &principal,
-            ));
+            keys.push(principal_rate_limit_key(flow.clone(), principal));
         }
         if let Some(client) = metadata
             .ip_address
@@ -2178,6 +2346,7 @@ where
     /// Password-login keys. A resolved account is counted by its stable local
     /// user ID, so every spelling or alias the user store accepts shares one
     /// budget; an unknown principal is counted by its normalized input.
+    #[cfg(test)]
     pub(super) fn password_login_rate_limit_keys(
         &self,
         principal: &str,
@@ -2212,28 +2381,21 @@ where
                 .rate_limit_store
                 .find_auth_rate_limit_state(key)
                 .await?;
-            let Some(snapshot) = snapshot else {
-                observations.push(RateLimitObservation {
-                    key: key.clone(),
-                    revision: None,
-                });
-                continue;
-            };
+            if let Some(ref snapshot) = snapshot
+                && snapshot.state.expires_at > now
+            {
+                if let Some(until) = snapshot.state.locked_until.filter(|until| *until > now) {
+                    locked_until = Some(max_time(locked_until, until));
+                } else if let Some(until) =
+                    snapshot.state.backoff_until.filter(|until| *until > now)
+                {
+                    backoff_until = Some(max_time(backoff_until, until));
+                }
+            }
             observations.push(RateLimitObservation {
                 key: key.clone(),
-                revision: Some(snapshot.revision),
+                snapshot,
             });
-            let state = snapshot.state;
-
-            if state.expires_at <= now {
-                continue;
-            }
-
-            if let Some(until) = state.locked_until.filter(|until| *until > now) {
-                locked_until = Some(max_time(locked_until, until));
-            } else if let Some(until) = state.backoff_until.filter(|until| *until > now) {
-                backoff_until = Some(max_time(backoff_until, until));
-            }
         }
 
         if let Some(until) = locked_until {
@@ -2250,23 +2412,23 @@ where
         Ok(RateLimitPermit { observations })
     }
 
-    /// Records one credential failure for every key after verification.
-    ///
-    /// Only flows without a guessable secret use this; credential checks
-    /// reserve their attempt with [`Self::reserve_rate_limit_attempt`] first.
-    pub(super) async fn record_rate_limit_attempt(
+    pub(super) async fn record_rate_limit_attempt_with_permit(
         &self,
         policy: &AuthRateLimitPolicy,
-        keys: &[AuthRateLimitKey],
+        permit: RateLimitPermit,
     ) -> AuthResult<()> {
-        if !policy.enabled || keys.is_empty() {
+        if !policy.enabled || permit.observations.is_empty() {
             return Ok(());
         }
 
-        let now = self.rate_limit_clock.now();
-        for key in keys {
+        for observation in permit.observations {
             match self
-                .record_rate_limit_attempt_for_key(policy, key, now, false)
+                .record_rate_limit_attempt_for_key(
+                    policy,
+                    &observation.key,
+                    false,
+                    Some(observation.snapshot),
+                )
                 .await?
             {
                 RateLimitRecordOutcome::Recorded(_) => {}
@@ -2312,26 +2474,52 @@ where
         self.reserve_rate_limit_keys(policy, keys, true).await
     }
 
+    pub(super) async fn reserve_credential_attempt_with_permit(
+        &self,
+        policy: &AuthRateLimitPolicy,
+        permit: RateLimitPermit,
+    ) -> AuthResult<RateLimitReservation> {
+        self.reserve_rate_limit_observations(policy, permit.observations, true)
+            .await
+    }
+
     async fn reserve_rate_limit_keys(
         &self,
         policy: &AuthRateLimitPolicy,
         keys: &[AuthRateLimitKey],
         defer_client: bool,
     ) -> AuthResult<RateLimitReservation> {
-        let mut reservation = RateLimitReservation::default();
         if !policy.enabled || keys.is_empty() {
+            return Ok(RateLimitReservation::default());
+        }
+        let permit = self.reject_if_rate_limited(policy, keys).await?;
+        self.reserve_rate_limit_observations(policy, permit.observations, defer_client)
+            .await
+    }
+
+    async fn reserve_rate_limit_observations(
+        &self,
+        policy: &AuthRateLimitPolicy,
+        observations: Vec<RateLimitObservation>,
+        defer_client: bool,
+    ) -> AuthResult<RateLimitReservation> {
+        let mut reservation = RateLimitReservation::default();
+        if !policy.enabled || observations.is_empty() {
             return Ok(reservation);
         }
-        self.reject_if_rate_limited(policy, keys).await?;
 
-        let now = self.rate_limit_clock.now();
-        for key in keys {
-            if defer_client && key.bucket == AuthRateLimitBucket::Client {
-                reservation.deferred_client_keys.push(key.clone());
+        for observation in observations {
+            if defer_client && observation.key.bucket == AuthRateLimitBucket::Client {
+                reservation.deferred_client_observations.push(observation);
                 continue;
             }
             let denial = match self
-                .record_rate_limit_attempt_for_key(policy, key, now, true)
+                .record_rate_limit_attempt_for_key(
+                    policy,
+                    &observation.key,
+                    true,
+                    Some(observation.snapshot),
+                )
                 .await
             {
                 Ok(RateLimitRecordOutcome::Recorded(record)) => {
@@ -2384,8 +2572,13 @@ where
         policy: &AuthRateLimitPolicy,
         reservation: RateLimitReservation,
     ) -> AuthResult<()> {
-        self.record_rate_limit_attempt(policy, &reservation.deferred_client_keys)
-            .await
+        self.record_rate_limit_attempt_with_permit(
+            policy,
+            RateLimitPermit {
+                observations: reservation.deferred_client_observations,
+            },
+        )
+        .await
     }
 
     /// Removes a reserved attempt that verified nothing, such as when password
@@ -2430,7 +2623,7 @@ where
                 // The window this attempt was counted in has ended.
                 return Ok(());
             } else {
-                refunded_rate_limit_state(&current.state, policy)
+                refunded_rate_limit_state(&current.state, policy)?
             };
             let applied = match replacement {
                 Some(state) => {
@@ -2479,14 +2672,19 @@ where
         &self,
         policy: &AuthRateLimitPolicy,
         key: &AuthRateLimitKey,
-        now: OffsetDateTime,
         enforce_before_record: bool,
+        mut initial_snapshot: Option<Option<AuthRateLimitSnapshot>>,
     ) -> AuthResult<RateLimitRecordOutcome> {
         for _ in 0..MAX_RATE_LIMIT_CAS_RETRIES {
-            let current = self
-                .rate_limit_store
-                .find_auth_rate_limit_state(key)
-                .await?;
+            let current = match initial_snapshot.take() {
+                Some(snapshot) => snapshot,
+                None => {
+                    self.rate_limit_store
+                        .find_auth_rate_limit_state(key)
+                        .await?
+                }
+            };
+            let now = self.rate_limit_clock.now();
 
             if enforce_before_record
                 && let Some(denial) = current
@@ -2523,33 +2721,6 @@ where
             "rate-limit compare-and-swap retry limit exceeded".to_string(),
         ))
     }
-
-    /// Clears the principal buckets observed by `permit` after a success.
-    ///
-    /// Client buckets are left untouched: one principal's success must not
-    /// erase failures other principals recorded from the same address.
-    pub(super) async fn clear_rate_limit_attempts(
-        &self,
-        policy: &AuthRateLimitPolicy,
-        permit: &RateLimitPermit,
-    ) -> AuthResult<()> {
-        if !policy.enabled || permit.observations.is_empty() {
-            return Ok(());
-        }
-
-        for observation in permit
-            .observations
-            .iter()
-            .filter(|observation| observation.key.bucket == AuthRateLimitBucket::Principal)
-        {
-            let _cleared = self
-                .rate_limit_store
-                .clear_auth_rate_limit_state(&observation.key, observation.revision)
-                .await?;
-        }
-
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -2557,9 +2728,15 @@ pub(super) struct RateLimitPermit {
     observations: Vec<RateLimitObservation>,
 }
 
+impl RateLimitPermit {
+    pub(super) fn extend(&mut self, other: Self) {
+        self.observations.extend(other.observations);
+    }
+}
+
 struct RateLimitObservation {
     key: AuthRateLimitKey,
-    revision: Option<Uuid>,
+    snapshot: Option<AuthRateLimitSnapshot>,
 }
 
 /// Attempts counted before verification. Settle it on success, settle it as a
@@ -2572,7 +2749,7 @@ pub(super) struct RateLimitReservation {
     records: Vec<RateLimitRecord>,
     /// Shared client buckets of a credential check: checked before the work,
     /// recorded only when the check fails (see [`AuthService::settle_rate_limit_failure`]).
-    deferred_client_keys: Vec<AuthRateLimitKey>,
+    deferred_client_observations: Vec<RateLimitObservation>,
 }
 
 struct RateLimitRecord {
@@ -2588,24 +2765,38 @@ enum RateLimitRecordOutcome {
 }
 
 /// One attempt fewer in the same window, with thresholds recomputed downward.
-/// Backoff or lockout set by a later attempt stays while its count holds.
+/// Backoff or lockout set by a later attempt stays while its count holds;
+/// dropping below lockout restores backoff when still at or above the backoff
+/// threshold.
 fn refunded_rate_limit_state(
     state: &AuthRateLimitState,
     policy: &AuthRateLimitPolicy,
-) -> Option<AuthRateLimitState> {
+) -> AuthResult<Option<AuthRateLimitState>> {
     let attempts = state.attempts.saturating_sub(1);
     if attempts == 0 {
-        return None;
+        return Ok(None);
     }
     let mut state = state.clone();
     state.attempts = attempts;
     if attempts < policy.max_attempts_before_lockout {
-        state.locked_until = None;
+        let cleared_lockout = state.locked_until.take().is_some();
+        if cleared_lockout
+            && attempts >= policy.backoff_after_attempts
+            && state.backoff_until.is_none()
+        {
+            let backoff_until = checked_rate_limit_time_add(
+                state.last_attempt_at,
+                backoff_duration(policy, attempts),
+                "rate-limit backoff end",
+            )?;
+            state.backoff_until = Some(backoff_until);
+            state.expires_at = max_time(Some(state.expires_at), backoff_until);
+        }
     }
     if attempts < policy.backoff_after_attempts {
         state.backoff_until = None;
     }
-    Some(state)
+    Ok(Some(state))
 }
 
 /// Whether Argon2 verification of `hash` performs real work. Anything else
@@ -2646,21 +2837,42 @@ fn active_rate_limit_error(state: &AuthRateLimitState, now: OffsetDateTime) -> O
         })
 }
 
-fn normalize_principal_bucket(value: &str) -> Option<String> {
-    let normalized = value.trim().to_ascii_lowercase();
-    (!normalized.is_empty()).then_some(normalized)
+fn normalize_principal_bucket(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 fn normalize_client_bucket(value: &str) -> Option<String> {
-    let normalized = value.trim().to_string();
-    (!normalized.is_empty()).then_some(normalized)
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = match trimmed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.to_string(),
+        Ok(std::net::IpAddr::V6(v6)) => v6
+            .to_ipv4_mapped()
+            .map_or_else(|| v6.to_string(), |v4| v4.to_string()),
+        Err(_) => trimmed.to_ascii_lowercase(),
+    };
+    Some(normalized)
 }
 
 /// Account keys hash an `account` segment that the `principal` form never
 /// produces, so no submitted principal collides with a user ID.
 fn account_rate_limit_key(flow: AuthRateLimitFlow, user_id: &str) -> AuthRateLimitKey {
     AuthRateLimitKey {
-        value_hash: hash_rate_limit_value(&format!("{}:account:{user_id}", flow.as_str())),
+        value_hash: hash_rate_limit_segments(&[flow.as_str(), "account", user_id]),
+        flow,
+        bucket: AuthRateLimitBucket::Principal,
+    }
+}
+
+fn principal_rate_limit_key(flow: AuthRateLimitFlow, trimmed_value: &str) -> AuthRateLimitKey {
+    AuthRateLimitKey {
+        value_hash: hash_rate_limit_segments_ascii_lower_last(
+            &[flow.as_str(), AuthRateLimitBucket::Principal.as_str()],
+            trimmed_value,
+        ),
         flow,
         bucket: AuthRateLimitBucket::Principal,
     }
@@ -2672,12 +2884,7 @@ fn rate_limit_key(
     normalized_value: &str,
 ) -> AuthRateLimitKey {
     AuthRateLimitKey {
-        value_hash: hash_rate_limit_value(&format!(
-            "{}:{}:{}",
-            flow.as_str(),
-            bucket.as_str(),
-            normalized_value
-        )),
+        value_hash: hash_rate_limit_segments(&[flow.as_str(), bucket.as_str(), normalized_value]),
         flow,
         bucket,
     }
@@ -2833,7 +3040,7 @@ fn validate_purpose_token_issue_request(request: &PurposeTokenIssueRequest) -> A
                 "purpose token custom claim name must not be empty".to_string(),
             ));
         }
-        if RESERVED_PURPOSE_TOKEN_CLAIMS.contains(&key.as_str()) {
+        if is_reserved_purpose_token_claim(key) {
             return Err(AuthError::InvalidConfiguration(format!(
                 "purpose token custom claim '{key}' is reserved"
             )));
@@ -2852,7 +3059,17 @@ fn validate_access_token_only_request(
         request.ttl,
         &request.additional_claims,
         config,
-    )
+    )?;
+    if request
+        .cnf
+        .as_ref()
+        .is_some_and(|confirmation| !confirmation.is_valid())
+    {
+        return Err(AuthError::InvalidConfiguration(
+            "access-token-only confirmation must contain a valid non-empty binding".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_session_bound_access_token_only_request(
@@ -2861,6 +3078,7 @@ fn validate_session_bound_access_token_only_request(
 ) -> AuthResult<()> {
     validate_access_token_ttl_and_claims(request.ttl, &request.additional_claims, config)?;
     if request.reference.kind != crate::PrincipalReferenceKind::UserSession
+        || request.reference.actor_subject.is_some()
         || matches!(
             request.reference.grant_kind,
             Some(AccessTokenGrantKind::Sessionless | AccessTokenGrantKind::SessionBoundDelegation)
@@ -2876,10 +3094,11 @@ fn validate_session_bound_access_token_only_request(
     if request
         .cnf
         .as_ref()
-        .is_some_and(|confirmation| confirmation.x5t_s256.is_none() && confirmation.jkt.is_none())
+        .is_some_and(|confirmation| !confirmation.is_valid())
     {
         return Err(AuthError::InvalidConfiguration(
-            "session-bound access-token-only confirmation must contain a binding".to_string(),
+            "session-bound access-token-only confirmation must contain a valid non-empty binding"
+                .to_string(),
         ));
     }
     if !valid_delegation_binding_value(&request.binding.resource_type)
@@ -2952,6 +3171,12 @@ fn valid_delegation_binding_value(value: &str) -> bool {
 
 fn is_reserved_access_token_claim(key: &str) -> bool {
     RESERVED_ACCESS_TOKEN_CLAIMS
+        .iter()
+        .any(|reserved| key.eq_ignore_ascii_case(reserved))
+}
+
+fn is_reserved_purpose_token_claim(key: &str) -> bool {
+    RESERVED_PURPOSE_TOKEN_CLAIMS
         .iter()
         .any(|reserved| key.eq_ignore_ascii_case(reserved))
 }
@@ -3036,10 +3261,10 @@ const RESERVED_ACCESS_TOKEN_CLAIMS: &[&str] = &[
 ];
 
 const RESERVED_PURPOSE_TOKEN_CLAIMS: &[&str] = &[
-    "typ", "jti", "sub", "sid", "scopes", "purpose", "iss", "aud", "exp", "iat", "nbf",
+    "typ", "jti", "sub", "sid", "scope", "scopes", "purpose", "iss", "aud", "exp", "iat", "nbf",
 ];
 
-struct JwtKeyMaterial {
+pub(crate) struct JwtKeyMaterial {
     encoding_key: EncodingKey,
     decoding_key: DecodingKey,
     validation: Validation,
@@ -3050,12 +3275,14 @@ struct JwtKeyMaterial {
 }
 
 impl JwtKeyMaterial {
-    fn from_config(config: &AuthConfig) -> AuthResult<Self> {
-        let signing = effective_signing_config(config);
-        let algorithm = signing.algorithm();
+    pub(crate) fn from_config(config: &AuthConfig) -> AuthResult<Self> {
+        let algorithm = match &config.jwt_signing {
+            JwtSigningConfig::Hs256 { .. } => Algorithm::HS256,
+            JwtSigningConfig::Rs256 { .. } => Algorithm::RS256,
+        };
         let mut previous_decoding_keys = Vec::new();
-        let (encoding_key, decoding_key, key_id, jwks) = match signing {
-            EffectiveJwtSigningConfig::Hs256 { secret } => {
+        let (encoding_key, decoding_key, key_id, jwks) = match &config.jwt_signing {
+            JwtSigningConfig::Hs256 { secret } => {
                 crate::keys::validate_hs256_secret(secret)?;
                 if !config.previous_verification_keys.is_empty() {
                     return Err(AuthError::InvalidConfiguration(
@@ -3070,7 +3297,7 @@ impl JwtKeyMaterial {
                     None,
                 )
             }
-            EffectiveJwtSigningConfig::Rs256 {
+            JwtSigningConfig::Rs256 {
                 private_key_pem,
                 public_key_pem,
                 key_id,
@@ -3089,13 +3316,14 @@ impl JwtKeyMaterial {
                     DecodingKey::from_rsa_pem(public_key_pem.as_bytes()).map_err(|_| {
                         AuthError::InvalidConfiguration("invalid RS256 public key PEM".to_string())
                     })?;
+                let current_jwk = rs256_jwk(&decoding_key, key_id)?;
                 validate_rs256_key_pair(&encoding_key, &decoding_key)?;
                 if config.previous_verification_keys.len() > MAX_PREVIOUS_VERIFICATION_KEYS {
                     return Err(AuthError::InvalidConfiguration(format!(
                         "at most {MAX_PREVIOUS_VERIFICATION_KEYS} previous verification keys are allowed"
                     )));
                 }
-                let mut jwk_entries = vec![rs256_jwk(&decoding_key, key_id)?];
+                let mut jwk_entries = vec![current_jwk];
                 for previous in &config.previous_verification_keys {
                     let previous_kid = previous.key_id();
                     if previous_kid.trim().is_empty()
@@ -3155,48 +3383,12 @@ impl JwtKeyMaterial {
     }
 }
 
-enum EffectiveJwtSigningConfig<'a> {
-    Hs256 {
-        secret: &'a str,
-    },
-    Rs256 {
-        private_key_pem: &'a str,
-        public_key_pem: &'a str,
-        key_id: &'a str,
-    },
-}
-
-impl EffectiveJwtSigningConfig<'_> {
-    fn algorithm(&self) -> Algorithm {
-        match self {
-            Self::Hs256 { .. } => Algorithm::HS256,
-            Self::Rs256 { .. } => Algorithm::RS256,
-        }
-    }
-}
-
-fn effective_signing_config(config: &AuthConfig) -> EffectiveJwtSigningConfig<'_> {
-    match &config.jwt_signing {
-        JwtSigningConfig::Hs256 { secret } => EffectiveJwtSigningConfig::Hs256 { secret },
-        JwtSigningConfig::Rs256 {
-            private_key_pem,
-            public_key_pem,
-            key_id,
-        } => EffectiveJwtSigningConfig::Rs256 {
-            private_key_pem,
-            public_key_pem,
-            key_id,
-        },
-    }
-}
-
 fn validate_rs256_key_pair(
     encoding_key: &EncodingKey,
     decoding_key: &DecodingKey,
 ) -> AuthResult<()> {
     let probe = json!({
         "sub": "agql-auth-key-validation",
-        "exp": OffsetDateTime::now_utc().unix_timestamp() + 60,
     });
     let token = encode(&Header::new(Algorithm::RS256), &probe, encoding_key).map_err(|_| {
         AuthError::InvalidConfiguration("invalid RS256 private key PEM".to_string())
@@ -3220,6 +3412,7 @@ fn rs256_jwk(decoding_key: &DecodingKey, key_id: &str) -> AuthResult<JsonValue> 
     let jsonwebtoken::jwk::AlgorithmParameters::RSA(rsa) = jwk.algorithm else {
         return Err(invalid());
     };
+    crate::keys::validate_rsa_modulus_b64(&rsa.n)?;
     Ok(json!({
         "kty": "RSA",
         "use": "sig",

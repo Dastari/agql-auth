@@ -932,3 +932,38 @@ async fn facade_creates_no_refresh_row_or_idle_extension_and_cannot_chain() {
         Err(AuthError::Forbidden)
     ));
 }
+
+#[tokio::test]
+async fn cnf_bound_fixed_audience_delegation_requires_confirmation() {
+    let sessions = active_store(OffsetDateTime::now_utc());
+    let (_owner, facade) = owner_and_facade(rs256_config(), &sessions);
+    let request = facade_request(&facade, &sessions)
+        .await
+        .with_confirmation(ConfirmationClaims {
+            x5t_s256: None,
+            jkt: Some("delegated-tool-jkt".to_string()),
+        });
+    let grant = facade
+        .issue_session_bound_access_token_only(request)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        facade.authenticate_access_token(&grant.access_token),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        facade.authenticate_access_token_with_confirmation(
+            &grant.access_token,
+            &PresentedConfirmation::jwk_thumbprint("wrong-jkt"),
+        ),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    let decoded = facade
+        .authenticate_access_token_with_confirmation(
+            &grant.access_token,
+            &PresentedConfirmation::jwk_thumbprint("delegated-tool-jkt"),
+        )
+        .unwrap();
+    assert_eq!(decoded.user_id, "user-1");
+}

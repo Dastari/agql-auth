@@ -8,6 +8,12 @@
 //! principals are not delegations and are unaffected.
 //!
 //! Guards built from an empty role or scope list deny every request.
+//!
+//! Guards read identity with [`crate::principal_ref_from_ctx_strict`] (the
+//! zero-clone counterpart of [`crate::principal_from_ctx_strict`] /
+//! [`crate::auth_user_from_ctx_strict`]), rejecting schema-only principals and
+//! conflicting `AuthPrincipal`/`AuthUser`/`ApiTokenPrincipal` entries across
+//! `async-graphql` context layers.
 
 use std::borrow::Cow;
 
@@ -620,7 +626,10 @@ impl Guard for RequireChannelScheme {
 }
 
 fn user_from_ctx<'a>(ctx: &'a Context<'_>, allow_delegated: bool) -> GraphqlResult<&'a AuthUser> {
-    let user = crate::auth_user_from_ctx(ctx)?;
+    let user = match crate::principal_ref_from_ctx_strict(ctx)? {
+        AuthPrincipalRef::User(user) => user,
+        AuthPrincipalRef::ApiToken(_) => return Err(AuthError::Forbidden.extend()),
+    };
     if !allow_delegated && user.token_claims.is_delegated() {
         return Err(AuthError::Forbidden.extend());
     }
@@ -631,7 +640,7 @@ fn principal_ref_from_ctx<'a>(
     ctx: &'a Context<'_>,
     allow_delegated: bool,
 ) -> GraphqlResult<AuthPrincipalRef<'a>> {
-    let principal = crate::principal_ref_from_ctx(ctx)?;
+    let principal = crate::principal_ref_from_ctx_strict(ctx)?;
     if !allow_delegated
         && principal
             .access_token_metadata()

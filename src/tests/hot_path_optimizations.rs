@@ -96,6 +96,10 @@ fn rotating_jwks_guard_blocks_while_in_flight_and_clears_on_parse_failure_and_dr
     assert!(set.begin_forced_refresh().is_none());
     guard_two.replace_jwks(&jwks).unwrap();
     assert!(set.resolve(Some("auth-key-1")).is_ok());
+    assert_eq!(
+        set.known_algorithms(),
+        Some(vec![jsonwebtoken::Algorithm::RS256])
+    );
 }
 
 #[test]
@@ -139,8 +143,12 @@ fn auth_principal_is_boxed_and_principal_ref_matches_owned() {
         scopes: vec!["orders.read".to_string(), "orders.write".to_string()],
         session: SessionContext::for_auth_method(AuthMethod::Password),
         token_claims: AccessTokenMetadata {
+            issuer: Some("https://issuer.test".to_string()),
+            audience: Some("api-a".to_string()),
             jti: Some("jti-99".to_string()),
             tenant_id: Some("tenant-1".to_string()),
+            resource_type: Some("project".to_string()),
+            resource_id: Some("proj-99".to_string()),
             expires_at: Some(expires_at),
             ..AccessTokenMetadata::default()
         },
@@ -154,6 +162,10 @@ fn auth_principal_is_boxed_and_principal_ref_matches_owned() {
     assert!(borrowed.has_any_scope(&["missing", "orders.write"]));
     assert!(borrowed.has_all_scopes(&["orders.read", "orders.write"]));
     assert!(borrowed.has_scope_with(&ExactScopeMatch, "orders.read"));
+    assert_eq!(borrowed.issuer(), Some("https://issuer.test"));
+    assert_eq!(borrowed.audience(), Some("api-a"));
+    assert_eq!(borrowed.resource_type(), Some("project"));
+    assert_eq!(borrowed.resource_id(), Some("proj-99"));
     assert_eq!(borrowed.tenant_id(), Some("tenant-1"));
     assert_eq!(borrowed.expires_at(), Some(expires_at));
     assert_eq!(borrowed.as_user(), Some(&user));
@@ -191,7 +203,11 @@ struct PrincipalRefQuery;
 impl PrincipalRefQuery {
     #[graphql(guard = "RequirePrincipal::new()")]
     async fn subject(&self, ctx: &Context<'_>) -> async_graphql::Result<String> {
-        Ok(principal_ref_from_ctx(ctx)?.subject().to_string())
+        Ok(principal_ref_from_ctx_strict(ctx)?.subject().to_string())
+    }
+
+    async fn strict_subject_opt(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<String>> {
+        Ok(principal_ref_from_ctx_strict_opt(ctx)?.map(|p| p.subject().to_string()))
     }
 
     async fn has_injected_principal(&self, ctx: &Context<'_>) -> bool {
@@ -334,12 +350,32 @@ async fn principal_ref_helpers_static_guards_and_auth_service_injection_work() {
         expires_at: OffsetDateTime::now_utc() + Duration::hours(1),
     };
     let api_only_resp = schema
-        .execute(Request::new("{ subject staticAnyPrincipalScope }").data(api_only))
+        .execute(
+            Request::new("{ subject strictSubjectOpt staticAnyPrincipalScope }").data(api_only),
+        )
         .await;
     assert!(api_only_resp.errors.is_empty());
     let api_data = api_only_resp.data.into_json().unwrap();
     assert_eq!(api_data["subject"], "svc-1");
+    assert_eq!(api_data["strictSubjectOpt"], "svc-1");
     assert_eq!(api_data["staticAnyPrincipalScope"], true);
+
+    // Schema-only identity must be rejected by principal_ref_from_ctx_strict_opt.
+    let schema_only = Schema::build(PrincipalRefQuery, EmptyMutation, EmptySubscription)
+        .data(payload.user.clone())
+        .finish();
+    let schema_only_resp = schema_only
+        .execute(Request::new("{ strictSubjectOpt }"))
+        .await;
+    assert_eq!(schema_only_resp.errors.len(), 1);
+    assert_eq!(
+        schema_only_resp.errors[0]
+            .extensions
+            .as_ref()
+            .unwrap()
+            .get("code"),
+        Some(&async_graphql::Value::from("FORBIDDEN"))
+    );
 }
 
 #[test]

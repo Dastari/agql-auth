@@ -528,3 +528,283 @@ fn private_key_jwt_requires_client_id_issuer_subject_and_a_short_lifetime() {
     );
     apple.validate().unwrap();
 }
+
+#[tokio::test]
+async fn oidc_allowed_issuers_is_authoritative_and_not_bypassed_by_discovery_issuer() {
+    // Multi-tenant Entra discovery returns `https://login.microsoftonline.com/{tenantid}/v2.0`.
+    // When `allowed_issuers` is restricted to one tenant, tokens from another tenant must fail.
+    let client = organizations_client(None);
+    let mut entra_config = MicrosoftEntraConfig::organizations(CLIENT_ID, REDIRECT_URI)
+        .into_oidc_provider_config()
+        .unwrap();
+    entra_config.allowed_issuers = vec![ISSUER.to_string()];
+    let provider = OidcProvider::new(entra_config, Arc::new(client.clone())).unwrap();
+    let store = MemoryOAuthStateStore::default();
+
+    let allowed_req = provider.create_authorization_request(&store).await.unwrap();
+    client.set_post(Ok(token_response(signed_id_token(
+        valid_claims(&allowed_req.nonce),
+        "rsa01",
+    ))));
+    provider
+        .handle_callback(&store, callback_with_code(&allowed_req, "auth-code"))
+        .await
+        .unwrap();
+
+    let blocked_req = provider.create_authorization_request(&store).await.unwrap();
+    let mut other_claims = valid_claims(&blocked_req.nonce);
+    other_claims["tid"] = json!(OTHER_TENANT_ID);
+    other_claims["iss"] = json!(format!(
+        "https://login.microsoftonline.com/{OTHER_TENANT_ID}/v2.0"
+    ));
+    client.set_post(Ok(token_response(signed_id_token(other_claims, "rsa01"))));
+    let err = provider
+        .handle_callback(&store, callback_with_code(&blocked_req, "auth-code"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AuthError::OidcTokenValidation(_)));
+
+    // Generic OIDC with explicit allowed_issuers that omits discovery.issuer rejects discovery.issuer.
+    let generic_http = oidc_client();
+    let mut generic = generic_config(DISCOVERY_URL);
+    generic.allowed_issuers = vec!["https://other-issuer.example.test".to_string()];
+    let generic_provider = OidcProvider::new(generic, Arc::new(generic_http.clone())).unwrap();
+    let req = generic_provider
+        .create_authorization_request(&store)
+        .await
+        .unwrap();
+    generic_http.set_post(Ok(token_response(signed_id_token(
+        valid_claims(&req.nonce),
+        "rsa01",
+    ))));
+    let err = generic_provider
+        .handle_callback(&store, callback_with_code(&req, "auth-code"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AuthError::OidcTokenValidation(_)));
+
+    // Empty allowed_issuers still falls back to discovery.issuer.
+    let fallback_http = oidc_client();
+    let fallback_provider = OidcProvider::new(
+        generic_config(DISCOVERY_URL),
+        Arc::new(fallback_http.clone()),
+    )
+    .unwrap();
+    let req = fallback_provider
+        .create_authorization_request(&store)
+        .await
+        .unwrap();
+    fallback_http.set_post(Ok(token_response(signed_id_token(
+        valid_claims(&req.nonce),
+        "rsa01",
+    ))));
+    fallback_provider
+        .handle_callback(&store, callback_with_code(&req, "auth-code"))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn endpoint_url_validation_rejects_loopback_bypass_fragments_backslashes_and_bad_ports() {
+    for bad_url in [
+        "http://[::1].evil.com/cb",
+        "http://[::1]evil.com/",
+        "http://[::1",
+        "http://[::1]:99999/cb",
+        "http://[::1]:abc/cb",
+        "http://[::1]:/cb",
+        "http://[::1]:+80/cb",
+        "http://[not-ipv6]/cb",
+        "https://[not-ipv6]/cb",
+        "http://localhost:80\\evil.com",
+        "https://idp.example.test\\evil",
+        "http://localhost:80:80/cb",
+        "http://localhost:+80/cb",
+        "http://localhost:/cb",
+        "https://idp.example.test:65536/cb",
+        "https://idp.example.test:+443/cb",
+        "https://idp.example.test:/cb",
+        "https://idp.example.test/auth#frag",
+        "http://localhost:8080/auth#frag",
+        "https://foo[bar]/cb",
+    ] {
+        let mut discovery = generic_config(bad_url);
+        discovery.issuer = Some("https://idp.example.test".to_string());
+        assert!(
+            matches!(
+                discovery.validate(),
+                Err(AuthError::InvalidConfiguration(_))
+            ),
+            "discovery_url {bad_url:?} was accepted"
+        );
+
+        let mut redirect = generic_config(DISCOVERY_URL);
+        redirect.redirect_uri = bad_url.to_string();
+        assert!(
+            matches!(redirect.validate(), Err(AuthError::InvalidConfiguration(_))),
+            "redirect_uri {bad_url:?} was accepted"
+        );
+    }
+
+    for good_url in [
+        "http://localhost:8080/cb",
+        "http://127.0.0.1:3000/cb",
+        "http://[::1]/cb",
+        "http://[::1]:8080/cb",
+        "https://[::1]:8443/cb",
+        "https://[2001:db8::1]:8443/cb",
+        "https://idp.example.test:443/cb",
+    ] {
+        let mut redirect = generic_config(DISCOVERY_URL);
+        redirect.redirect_uri = good_url.to_string();
+        redirect
+            .validate()
+            .unwrap_or_else(|err| panic!("valid redirect_uri {good_url:?} failed: {err:?}"));
+    }
+}
+
+#[tokio::test]
+async fn https_discovery_rejects_loopback_http_and_fragment_endpoints() {
+    for bad_endpoint in [
+        "http://localhost/endpoint",
+        "http://localhost:8080/endpoint",
+        "http://127.0.0.1:8080/endpoint",
+        "http://[::1]:8080/endpoint",
+        "http://[::1].evil.com/endpoint",
+        "https://idp.example.test/endpoint#frag",
+        "https://idp.example.test\\endpoint",
+    ] {
+        for field in [
+            "authorization_endpoint",
+            "token_endpoint",
+            "jwks_uri",
+            "userinfo_endpoint",
+        ] {
+            let mut document = discovery_document();
+            document[field] = json!(bad_endpoint);
+            assert!(
+                matches!(
+                    discovery_result(document).await,
+                    Err(AuthError::OidcDiscovery(_))
+                ),
+                "HTTPS discovery accepted {field}={bad_endpoint:?}"
+            );
+        }
+    }
+
+    // A loopback HTTP discovery_url continues to permit loopback HTTP endpoints for local tests.
+    let local_discovery = "http://localhost:8080/.well-known/openid-configuration";
+    let local_doc = json!({
+        "issuer": "http://localhost:8080",
+        "authorization_endpoint": "http://localhost:8080/authorize",
+        "token_endpoint": "http://127.0.0.1:8080/token",
+        "jwks_uri": "http://[::1]:8080/jwks",
+        "userinfo_endpoint": "http://localhost:8080/userinfo"
+    });
+    let client = RecordingHttpClient::new(true);
+    client.set_get(local_discovery, Ok(local_doc));
+    OidcProvider::new(generic_config(local_discovery), Arc::new(client))
+        .unwrap()
+        .discover()
+        .await
+        .unwrap();
+
+    // Even loopback discovery rejects non-loopback HTTP, malformed IPv6, and fragments.
+    for bad_endpoint in [
+        "http://idp.example.test/token",
+        "http://[::1].evil.com/token",
+        "http://localhost:8080/token#frag",
+    ] {
+        let client = RecordingHttpClient::new(true);
+        client.set_get(
+            local_discovery,
+            Ok(json!({
+                "issuer": "http://localhost:8080",
+                "authorization_endpoint": "http://localhost:8080/authorize",
+                "token_endpoint": bad_endpoint,
+                "jwks_uri": "http://localhost:8080/jwks"
+            })),
+        );
+        assert!(
+            matches!(
+                OidcProvider::new(generic_config(local_discovery), Arc::new(client))
+                    .unwrap()
+                    .discover()
+                    .await,
+                Err(AuthError::OidcDiscovery(_))
+            ),
+            "loopback discovery accepted {bad_endpoint:?}"
+        );
+    }
+}
+
+#[test]
+fn microsoft_entra_tenant_id_validation_blocks_injection_and_reserved_keywords() {
+    for bad_tenant in [
+        "",
+        " ",
+        ".",
+        "..",
+        "common",
+        "Common",
+        "organizations",
+        "ORGANIZATIONS",
+        "consumers",
+        "Consumers",
+        "foo/../consumers",
+        "foo?bar=1#baz",
+        "foo/bar",
+        "foo\\bar",
+        "foo%2fbar",
+        "foo@bar",
+        "foo bar",
+        "foo\nbar",
+        &"a".repeat(256),
+    ] {
+        let err = MicrosoftEntraConfig::single_tenant(bad_tenant, CLIENT_ID, REDIRECT_URI)
+            .into_oidc_provider_config()
+            .unwrap_err();
+        assert!(
+            matches!(err, AuthError::InvalidConfiguration(_)),
+            "tenant_id {bad_tenant:?} was accepted"
+        );
+    }
+
+    for good_tenant in [TENANT_ID, "contoso.onmicrosoft.com", "tenant_1.example-org"] {
+        MicrosoftEntraConfig::single_tenant(good_tenant, CLIENT_ID, REDIRECT_URI)
+            .into_oidc_provider_config()
+            .unwrap_or_else(|err| panic!("valid tenant_id {good_tenant:?} failed: {err:?}"));
+    }
+}
+
+#[test]
+fn oidc_config_rejects_empty_client_secret_and_invalid_requested_scopes() {
+    for method in [
+        TokenEndpointAuthMethod::ClientSecretPost,
+        TokenEndpointAuthMethod::ClientSecretBasic,
+        TokenEndpointAuthMethod::PrivateKeyJwt,
+    ] {
+        let mut config = generic_config(DISCOVERY_URL);
+        config.token_endpoint_auth_method = method;
+        config.client_secret = Some(String::new());
+        assert!(
+            matches!(config.validate(), Err(AuthError::InvalidConfiguration(_))),
+            "{method:?} accepted empty client_secret"
+        );
+    }
+
+    for scopes in [
+        vec!["openid", ""],
+        vec!["openid", "profile email"],
+        vec!["openid", "profile\t"],
+        vec!["openid", "email\n"],
+        vec!["openid", "a\u{0000}b"],
+    ] {
+        let mut config = generic_config(DISCOVERY_URL);
+        config.requested_scopes = scopes.into_iter().map(str::to_string).collect();
+        assert!(
+            matches!(config.validate(), Err(AuthError::InvalidConfiguration(_))),
+            "malformed scopes were accepted"
+        );
+    }
+}

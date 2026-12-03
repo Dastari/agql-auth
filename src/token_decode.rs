@@ -393,7 +393,7 @@ pub(crate) struct AccessTokenDecodeConfig<'a> {
     pub(crate) legacy_scope_claims: LegacyScopeClaims,
     pub(crate) claim_requirements: &'a ClaimRequirements,
     /// Key or certificate the host verified for this request, compared with
-    /// `cnf` when [`ClaimRequirements::require_cnf`] is set.
+    /// `cnf` whenever the token carries a confirmation binding.
     pub(crate) presented_confirmation: Option<&'a PresentedConfirmation>,
     pub(crate) clock: &'a dyn Clock,
 }
@@ -440,14 +440,21 @@ pub(crate) fn decode_access_token_claims(
 
     let expires_at = validate_time_claims(&claims, config)?;
     validate_type_and_purpose(&claims, config.purpose_policy)?;
+    if claims.sub.trim().is_empty() || claims.sub.chars().any(char::is_control) {
+        return Err(AuthError::InvalidAccessToken);
+    }
     let session_id = Uuid::parse_str(&claims.sid).map_err(|_| AuthError::InvalidAccessToken)?;
     let scopes = parse_access_token_scopes(
         claims.scope.as_deref(),
         claims.legacy_scopes.take(),
         config.legacy_scope_claims,
     )?;
+    let issuer = (!claims.iss.trim().is_empty()).then_some(claims.iss);
+    let audience = resolve_verified_audience(claims.aud, config.validation);
 
     let metadata = AccessTokenMetadata {
+        issuer,
+        audience,
         jti: claims.jti,
         tenant_id: claims.tenant_id,
         organization_id: claims.organization_id,
@@ -473,14 +480,12 @@ pub(crate) fn decode_access_token_claims(
         .claim_requirements
         .validate_with_confirmation(&metadata, config.presented_confirmation)
         .map_err(|_| AuthError::InvalidAccessToken)?;
-    // A caller that presents proof-of-possession material always gets the
-    // binding checked when the token carries one, even without require_cnf.
-    // When require_cnf is set, validate_with_confirmation already ran the
-    // constant-time check above.
-    if !config.claim_requirements.require_cnf
-        && let Some(presented) = config.presented_confirmation
-        && metadata.cnf.is_some()
-    {
+    // Any token carrying `cnf` is sender-constrained and must prove possession,
+    // regardless of `require_cnf` (which only rejects tokens *without* `cnf`).
+    if metadata.cnf.is_some() {
+        let presented = config
+            .presented_confirmation
+            .ok_or(AuthError::InvalidAccessToken)?;
         metadata
             .verify_confirmation(presented)
             .map_err(|_| AuthError::InvalidAccessToken)?;
@@ -553,14 +558,30 @@ fn validate_type_and_purpose(
     }
 }
 
+fn resolve_verified_audience(aud: JsonValue, validation: &Validation) -> Option<String> {
+    let expected = validation.aud.as_ref();
+    match aud {
+        JsonValue::String(aud) => (!aud.trim().is_empty()
+            && expected.is_none_or(|allowed| allowed.contains(&aud)))
+        .then_some(aud),
+        JsonValue::Array(items) => items.into_iter().find_map(|item| match item {
+            JsonValue::String(aud)
+                if !aud.trim().is_empty()
+                    && expected.is_none_or(|allowed| allowed.contains(&aud)) =>
+            {
+                Some(aud)
+            }
+            _ => None,
+        }),
+        _ => None,
+    }
+}
 pub(crate) fn valid_authorization_role_set(roles: &[String]) -> bool {
     roles.len() <= MAX_ACCESS_TOKEN_AUTHORIZATION_ROLES
         && roles.iter().all(|role| {
             !role.is_empty()
                 && role.len() <= MAX_ACCESS_TOKEN_AUTHORIZATION_ROLE_LENGTH
-                && !role
-                    .bytes()
-                    .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+                && !role.chars().any(|ch| ch.is_whitespace() || ch.is_control())
         })
 }
 
@@ -668,7 +689,7 @@ fn valid_scope_token(scope: &str) -> bool {
             .all(|byte| matches!(byte, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
 }
 
-fn valid_scope_set(scopes: &[String]) -> bool {
+pub(crate) fn valid_scope_set(scopes: &[String]) -> bool {
     scopes.len() <= MAX_ACCESS_TOKEN_SCOPES
         && scopes.iter().all(|scope| valid_scope_token(scope))
         && scopes

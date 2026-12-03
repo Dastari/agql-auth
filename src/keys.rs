@@ -4,8 +4,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration as StdDuration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::jwk::{
-    AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, PublicKeyUse,
+    AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse,
 };
 use jsonwebtoken::{Algorithm, DecodingKey};
 use time::OffsetDateTime;
@@ -17,11 +19,60 @@ use crate::errors::AuthError;
 /// Minimum HS256 secret length in bytes, enforced on every HS256 path.
 pub(crate) const MIN_HS256_SECRET_BYTES: usize = 32;
 
+/// Minimum RSA modulus length in bits, enforced on signing and verification keys.
+pub(crate) const MIN_RSA_MODULUS_BITS: usize = 2048;
+
 /// Refuses an HS256 secret shorter than [`MIN_HS256_SECRET_BYTES`].
 pub(crate) fn validate_hs256_secret(secret: &str) -> AuthResult<()> {
     if secret.len() < MIN_HS256_SECRET_BYTES {
         return Err(AuthError::InvalidConfiguration(
             "HS256 secret must be at least 32 bytes".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses an RSA modulus encoded as base64url if its bit length is smaller
+/// than [`MIN_RSA_MODULUS_BITS`].
+pub(crate) fn validate_rsa_modulus_b64(modulus_b64: &str) -> AuthResult<()> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(modulus_b64)
+        .map_err(|_| AuthError::InvalidConfiguration("invalid RSA key modulus".to_string()))?;
+    let first_nonzero = bytes
+        .iter()
+        .position(|&byte| byte != 0)
+        .unwrap_or(bytes.len());
+    let significant = &bytes[first_nonzero..];
+    let bits = significant
+        .first()
+        .map(|&msb| (significant.len() - 1) * 8 + (8 - msb.leading_zeros() as usize))
+        .unwrap_or(0);
+    if bits < MIN_RSA_MODULUS_BITS {
+        return Err(AuthError::InvalidConfiguration(format!(
+            "RSA key modulus must be at least {MIN_RSA_MODULUS_BITS} bits"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses an RS256 public decoding key whose RSA modulus is shorter than
+/// [`MIN_RSA_MODULUS_BITS`].
+pub(crate) fn validate_rsa_decoding_key(decoding_key: &DecodingKey) -> AuthResult<()> {
+    let invalid = || AuthError::InvalidConfiguration("invalid RS256 public key PEM".to_string());
+    let jwk =
+        Jwk::from_decoding_key(decoding_key, Some(Algorithm::RS256)).map_err(|_| invalid())?;
+    let AlgorithmParameters::RSA(rsa) = jwk.algorithm else {
+        return Err(invalid());
+    };
+    validate_rsa_modulus_b64(&rsa.n)
+}
+
+fn validate_optional_kid(kid: Option<&str>) -> AuthResult<()> {
+    if let Some(kid) = kid
+        && kid.trim().is_empty()
+    {
+        return Err(AuthError::InvalidConfiguration(
+            "key id must not be empty".to_string(),
         ));
     }
     Ok(())
@@ -62,6 +113,17 @@ impl std::fmt::Debug for ResolvedKey {
 pub trait AccessTokenKeyResolver: Send + Sync + std::fmt::Debug {
     /// Resolves a key for the token header `kid`.
     fn resolve(&self, kid: Option<&str>) -> AuthResult<ResolvedKey>;
+
+    /// Returns the verification algorithms known to this resolver when they can
+    /// be enumerated without a token `kid`.
+    ///
+    /// `AccessTokenValidatorBuilder` uses this to derive the default
+    /// `allowed_algorithms` allowlist when none is specified explicitly.
+    /// Returning `None` indicates the resolver cannot enumerate its algorithms
+    /// ahead of time.
+    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
+        None
+    }
 }
 
 /// Single static RS256 public PEM key.
@@ -74,9 +136,11 @@ pub struct StaticRs256Key {
 impl StaticRs256Key {
     /// Creates a static RS256 public-key resolver.
     pub fn from_pem(public_key_pem: &str, kid: Option<String>) -> AuthResult<Self> {
+        validate_optional_kid(kid.as_deref())?;
         let decoding_key = DecodingKey::from_rsa_pem(public_key_pem.as_bytes()).map_err(|_| {
             AuthError::InvalidConfiguration("invalid RS256 public key PEM".to_string())
         })?;
+        validate_rsa_decoding_key(&decoding_key)?;
         Ok(Self {
             decoding_key: Arc::new(decoding_key),
             kid,
@@ -109,6 +173,10 @@ impl AccessTokenKeyResolver for StaticRs256Key {
             kid: self.kid.clone(),
         })
     }
+
+    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
+        Some(vec![Algorithm::RS256])
+    }
 }
 
 /// Static JWKS document with key selection by `kid`.
@@ -116,14 +184,16 @@ impl AccessTokenKeyResolver for StaticRs256Key {
 /// Each key keeps the algorithm its JWK declares (`alg`), or the one implied by
 /// its key type when `alg` is absent: RSA as RS256, EC P-256 as ES256, EC
 /// P-384 as ES384 and OKP Ed25519 as EdDSA. A key verifies only tokens whose
-/// header `alg` matches. Keys with `use` other than `sig` are skipped.
+/// header `alg` matches. Keys with `use` other than `sig` or with `key_ops`
+/// that do not include `verify` are skipped.
 ///
 /// Parsing refuses symmetric (`oct`) keys, HMAC or encryption `alg` values,
-/// duplicate `kid`s and, in a document with more than one signing key, any key
-/// without a `kid`. A multi-key set resolves only by token `kid`, so it can
-/// hold the outgoing and incoming keys during a rotation overlap. A one-key set
-/// whose JWK has a `kid` requires tokens to carry that `kid`; a one-key set
-/// without a `kid` accepts only tokens without one.
+/// RSA keys smaller than 2048 bits, blank/whitespace or duplicate `kid`s and,
+/// in a document with more than one signing key, any key without a `kid`. A
+/// multi-key set resolves only by token `kid`, so it can hold the outgoing and
+/// incoming keys during a rotation overlap. A one-key set whose JWK has a `kid`
+/// requires tokens to carry that `kid`; a one-key set without a `kid` accepts
+/// only tokens without one.
 #[derive(Clone)]
 pub struct StaticJwksKeySet {
     keys_by_kid: HashMap<String, (Algorithm, Arc<DecodingKey>)>,
@@ -141,10 +211,17 @@ impl StaticJwksKeySet {
             .keys
             .iter()
             .filter(|jwk| {
-                jwk.common
+                let use_ok = jwk
+                    .common
                     .public_key_use
                     .as_ref()
-                    .is_none_or(|key_use| *key_use == PublicKeyUse::Signature)
+                    .is_none_or(|key_use| *key_use == PublicKeyUse::Signature);
+                let ops_ok = jwk
+                    .common
+                    .key_operations
+                    .as_ref()
+                    .is_none_or(|ops| ops.contains(&KeyOperations::Verify));
+                use_ok && ops_ok
             })
             .collect::<Vec<_>>();
         if signing_keys.is_empty() {
@@ -155,10 +232,15 @@ impl StaticJwksKeySet {
         let mut unnamed_key = None;
         for jwk in &signing_keys {
             let algorithm = jwk_algorithm(jwk)?;
+            if let AlgorithmParameters::RSA(rsa) = &jwk.algorithm {
+                validate_rsa_modulus_b64(&rsa.n)?;
+            }
             let key =
                 Arc::new(DecodingKey::from_jwk(jwk).map_err(|_| invalid("unsupported JWKS key"))?);
             match jwk.common.key_id.as_deref() {
-                Some("") => return Err(invalid("JWKS key id must not be empty")),
+                Some(kid) if kid.trim().is_empty() => {
+                    return Err(invalid("JWKS key id must not be empty"));
+                }
                 Some(kid) => {
                     if keys_by_kid
                         .insert(kid.to_string(), (algorithm, key))
@@ -184,6 +266,34 @@ impl StaticJwksKeySet {
 
     pub(crate) fn has_key_id(&self, kid: &str) -> bool {
         self.keys_by_kid.contains_key(kid)
+    }
+
+    pub(crate) fn algorithms_for_kids(&self, kids: &[String]) -> Vec<Algorithm> {
+        let mut algorithms = Vec::new();
+        if kids.is_empty() {
+            let mut sorted_kids = self.keys_by_kid.keys().collect::<Vec<_>>();
+            sorted_kids.sort();
+            for kid in sorted_kids {
+                let alg = self.keys_by_kid[kid].0;
+                if !algorithms.contains(&alg) {
+                    algorithms.push(alg);
+                }
+            }
+            if let Some((alg, _)) = &self.unnamed_key
+                && !algorithms.contains(alg)
+            {
+                algorithms.push(*alg);
+            }
+        } else {
+            for kid in kids {
+                if let Some((alg, _)) = self.keys_by_kid.get(kid)
+                    && !algorithms.contains(alg)
+                {
+                    algorithms.push(*alg);
+                }
+            }
+        }
+        algorithms
     }
 }
 
@@ -252,6 +362,11 @@ impl AccessTokenKeyResolver for StaticJwksKeySet {
             kid,
         })
     }
+
+    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
+        let algorithms = self.algorithms_for_kids(&[]);
+        (!algorithms.is_empty()).then_some(algorithms)
+    }
 }
 
 /// Static HS256 secret resolver. Requires explicit enablement by the host.
@@ -266,6 +381,7 @@ impl StaticHs256Key {
     ///
     /// An `AccessTokenValidator` uses it only with `accept_hs256(true)`.
     pub fn from_secret(secret: &str, kid: Option<String>) -> AuthResult<Self> {
+        validate_optional_kid(kid.as_deref())?;
         validate_hs256_secret(secret)?;
         Ok(Self {
             decoding_key: Arc::new(DecodingKey::from_secret(secret.as_bytes())),
@@ -290,11 +406,18 @@ impl AccessTokenKeyResolver for StaticHs256Key {
         {
             return Err(AuthError::InvalidAccessToken);
         }
+        if self.kid.is_some() && kid.is_none() {
+            return Err(AuthError::InvalidAccessToken);
+        }
         Ok(ResolvedKey {
             decoding_key: Arc::clone(&self.decoding_key),
             algorithm: Algorithm::HS256,
             kid: self.kid.clone(),
         })
+    }
+
+    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
+        Some(vec![Algorithm::HS256])
     }
 }
 
@@ -561,5 +684,12 @@ impl AccessTokenKeyResolver for RotatingJwksKeySet {
             return Err(AuthError::AuthServiceUnavailable);
         }
         snapshot.key_set.resolve(kid)
+    }
+
+    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
+        self.snapshot
+            .read()
+            .ok()
+            .and_then(|guard| guard.key_set.known_algorithms())
     }
 }

@@ -861,6 +861,146 @@ where
     .unwrap()
 }
 
+#[derive(Clone, Default)]
+struct CountingRateLimitStore {
+    inner: MemoryAuthRateLimitStore,
+    finds: Arc<std::sync::atomic::AtomicUsize>,
+    cas_writes: Arc<std::sync::atomic::AtomicUsize>,
+    clears: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingRateLimitStore {
+    fn reset(&self) {
+        self.finds.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.cas_writes
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.clears.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.finds.load(std::sync::atomic::Ordering::SeqCst),
+            self.cas_writes.load(std::sync::atomic::Ordering::SeqCst),
+            self.clears.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+}
+
+#[async_trait]
+impl AuthRateLimitStore for CountingRateLimitStore {
+    async fn find_auth_rate_limit_state(
+        &self,
+        key: &AuthRateLimitKey,
+    ) -> crate::AuthResult<Option<AuthRateLimitSnapshot>> {
+        self.finds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.find_auth_rate_limit_state(key).await
+    }
+
+    async fn compare_exchange_auth_rate_limit_state(
+        &self,
+        key: &AuthRateLimitKey,
+        expected_revision: Option<Uuid>,
+        replacement: AuthRateLimitSnapshot,
+    ) -> crate::AuthResult<bool> {
+        self.cas_writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .compare_exchange_auth_rate_limit_state(key, expected_revision, replacement)
+            .await
+    }
+
+    async fn clear_auth_rate_limit_state(
+        &self,
+        key: &AuthRateLimitKey,
+        expected_revision: Option<Uuid>,
+    ) -> crate::AuthResult<bool> {
+        self.clears
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .clear_auth_rate_limit_state(key, expected_revision)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_flows_avoid_redundant_store_round_trips() {
+    let users = MemoryUserStore::default();
+    let refresh = MemoryRefreshTokenStore::default();
+    let rate_store = Arc::new(CountingRateLimitStore::default());
+    let clock = Arc::new(FixedClock::new(OffsetDateTime::now_utc()));
+    let defaults = AuthRateLimitConfig::default();
+    let service = service_with_clock(
+        users.clone(),
+        refresh,
+        rate_store.clone(),
+        clock,
+        defaults.credential,
+        defaults.request,
+    );
+    users.insert(stored_user(
+        &service,
+        "user-1",
+        "Alice@Example.com",
+        "secret-pass",
+    ));
+    let meta = ClientMetadata {
+        ip_address: Some("198.51.100.42".to_string()),
+        ..ClientMetadata::default()
+    };
+
+    // Password login: 2 reads (principal + client), 1 seeded CAS write (principal), 1 clear.
+    rate_store.reset();
+    service
+        .login("Alice@Example.com", "secret-pass", meta.clone())
+        .await
+        .unwrap();
+    assert_eq!(rate_store.counts(), (2, 1, 1));
+
+    // Login challenge verification: 2 reads (client + principal), 1 seeded CAS write, 1 clear.
+    let challenge_store = MemoryLoginChallengeStore::default();
+    let issued = service
+        .create_login_challenge(
+            &challenge_store,
+            "Alice@Example.com",
+            LoginChallengeOptions::default(),
+        )
+        .await
+        .unwrap();
+    rate_store.reset();
+    service
+        .verify_login_challenge_with_metadata(
+            &challenge_store,
+            issued.challenge_id,
+            &issued.code,
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rate_store.counts(), (2, 1, 1));
+
+    // Password reset consumption: 2 reads (client + principal), 1 seeded CAS write (principal), 1 clear.
+    let reset_store = MemoryPasswordResetStore::default();
+    let reset = service
+        .issue_password_reset_token(&reset_store, "user-1")
+        .await
+        .unwrap();
+    rate_store.reset();
+    service
+        .consume_password_reset_token_with_metadata(&reset_store, &reset.token, meta.clone())
+        .await
+        .unwrap();
+    assert_eq!(rate_store.counts(), (2, 1, 1));
+
+    // Replayed password reset consumption: 2 reads (client + principal), 2 seeded CAS writes.
+    rate_store.reset();
+    let err = service
+        .consume_password_reset_token_with_metadata(&reset_store, &reset.token, meta)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AuthError::PasswordResetTokenReplayed));
+    assert_eq!(rate_store.counts(), (2, 2, 0));
+}
+
 fn high_contention_policy() -> AuthRateLimitPolicy {
     AuthRateLimitPolicy {
         enabled: true,

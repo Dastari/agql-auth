@@ -40,10 +40,17 @@ where
         &self,
         user_id: impl Into<String>,
         ttl: Duration,
-    ) -> AuthResult<PasswordResetToken> {
+    ) -> AuthResult<(PasswordResetToken, OffsetDateTime)> {
         let user_id = user_id.into();
+        if user_id.trim().is_empty() {
+            return Err(AuthError::InvalidConfiguration(
+                "password-reset user_id must not be empty".to_string(),
+            ));
+        }
         let issued_at = self.session_clock.now();
         let expires_at = crate::util::checked_jwt_expiry(issued_at, ttl, "password-reset ttl")?;
+        let expires_at = OffsetDateTime::from_unix_timestamp(expires_at.unix_timestamp())
+            .map_err(|_| AuthError::TokenCreation("invalid password-reset expiry".to_string()))?;
         let token_id = Uuid::new_v4();
         let claims = PasswordResetTokenClaims {
             sub: user_id.clone(),
@@ -58,21 +65,26 @@ where
 
         let token = self.encode_local_jwt(&claims)?;
 
-        Ok(PasswordResetToken {
-            user_id,
-            token_id,
-            token,
-            expires_at,
-        })
+        Ok((
+            PasswordResetToken {
+                user_id,
+                token_id,
+                token,
+                expires_at,
+            },
+            issued_at,
+        ))
     }
 
-    /// Issues a password-reset token, records its token ID in a store, and
-    /// invalidates the user's other outstanding reset tokens.
+    /// Issues a password-reset token, atomically replacing the user's other
+    /// outstanding reset tokens in `store`.
     ///
-    /// Only the newest token for a user can be consumed. If invalidation fails
-    /// the error is returned and the new token must not be delivered. This does
-    /// not send delivery, check user state or apply request admission; call
-    /// [`Self::should_process_password_reset_request`] first.
+    /// Only the newest token for a user can be consumed. Concurrent issuances
+    /// serialize in [`PasswordResetTokenStore::replace_password_reset_token`],
+    /// so they cannot mutually invalidate each other or leave orphan tokens on
+    /// partial failure. This does not send delivery, check user state or apply
+    /// request admission; call [`Self::should_process_password_reset_request`]
+    /// first.
     pub async fn issue_password_reset_token_with_store<S>(
         &self,
         store: &S,
@@ -82,15 +94,13 @@ where
     where
         S: PasswordResetTokenStore,
     {
-        let issued = self.sign_password_reset_token(user_id, ttl)?;
+        let (issued, issued_at) = self.sign_password_reset_token(user_id, ttl)?;
         store
-            .insert_password_reset_token(issued.token_id, &issued.user_id, issued.expires_at)
-            .await?;
-        store
-            .invalidate_password_reset_tokens_for_user(
+            .replace_password_reset_token(
+                issued.token_id,
                 &issued.user_id,
-                Some(issued.token_id),
-                self.session_clock.now(),
+                issued.expires_at,
+                issued_at,
             )
             .await?;
         Ok(issued)
@@ -118,6 +128,7 @@ where
         let claims = token_data.claims;
         if claims.typ.as_deref() != Some(PASSWORD_RESET_TOKEN_TYPE)
             || claims.purpose != PASSWORD_RESET_TOKEN_PURPOSE
+            || claims.sub.trim().is_empty()
         {
             return Err(AuthError::InvalidPasswordResetToken);
         }
@@ -204,41 +215,54 @@ where
     where
         S: PasswordResetTokenStore,
     {
+        let policy = &self.config.rate_limits.credential;
         let client_keys = self.rate_limit_keys(
             AuthRateLimitFlow::PasswordResetTokenConsumption,
             None,
             &metadata,
         );
-        self.reject_if_rate_limited(&self.config.rate_limits.credential, &client_keys)
-            .await?;
+        let client_permit = self.reject_if_rate_limited(policy, &client_keys).await?;
 
         let verified = match self.authenticate_password_reset_token(token) {
             Ok(verified) => verified,
             Err(err) => {
-                self.record_rate_limit_attempt(&self.config.rate_limits.credential, &client_keys)
+                self.record_rate_limit_attempt_with_permit(policy, client_permit)
                     .await?;
                 return Err(err);
             }
         };
-        let rate_limit_keys = self.rate_limit_keys(
+        let principal_keys = self.principal_rate_limit_keys(
             AuthRateLimitFlow::PasswordResetTokenConsumption,
-            Some(&verified.user_id),
-            &metadata,
+            &verified.user_id,
         );
-        let rate_limit_permit = self
-            .reject_if_rate_limited(&self.config.rate_limits.credential, &rate_limit_keys)
+        let mut rate_limit_permit = self.reject_if_rate_limited(policy, &principal_keys).await?;
+        rate_limit_permit.extend(client_permit);
+        let reservation = self
+            .reserve_credential_attempt_with_permit(policy, rate_limit_permit)
             .await?;
 
+        let now = self.session_clock.now();
+        if verified.expires_at <= now {
+            self.settle_rate_limit_failure(policy, reservation).await?;
+            return Err(AuthError::PasswordResetTokenExpired);
+        }
+
         let consumed = store
-            .consume_password_reset_token(verified.token_id, self.session_clock.now())
+            .consume_password_reset_token(verified.token_id, now)
             .await?;
         if !consumed {
-            self.record_rate_limit_attempt(&self.config.rate_limits.credential, &rate_limit_keys)
-                .await?;
+            let expired = verified.expires_at <= self.session_clock.now();
+            self.settle_rate_limit_failure(policy, reservation).await?;
+            if expired {
+                return Err(AuthError::PasswordResetTokenExpired);
+            }
             return Err(AuthError::PasswordResetTokenReplayed);
         }
-        self.clear_rate_limit_attempts(&self.config.rate_limits.credential, &rate_limit_permit)
-            .await?;
+        if verified.expires_at <= self.session_clock.now() {
+            self.settle_rate_limit_failure(policy, reservation).await?;
+            return Err(AuthError::PasswordResetTokenExpired);
+        }
+        self.settle_rate_limit_success(policy, reservation).await?;
         Ok(verified)
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Matches granted scopes against required scopes.
@@ -148,13 +149,24 @@ impl HierarchicalScopeOptions {
 
     /// Validates the options and returns non-fatal configuration warnings.
     ///
-    /// A bare wildcard exact-only pattern is rejected because, when universal
-    /// wildcard behavior is enabled, it selects every required scope. Other
-    /// wildcard-bearing exact-only patterns are valid but reported so hosts can
-    /// make the resulting subtree policy visible during configuration loading.
+    /// Rejects a wildcard containing the configured separator (which breaks
+    /// segmented wildcard matching) and a bare wildcard exact-only pattern
+    /// (which, when universal wildcard behavior is enabled, selects every
+    /// required scope). Other patterns containing a whole-segment wildcard are
+    /// valid but reported so hosts can make the resulting subtree policy
+    /// visible during configuration loading.
     pub fn validate(
         &self,
     ) -> Result<Vec<HierarchicalScopeValidationWarning>, HierarchicalScopeValidationError> {
+        if self.wildcard.contains(self.separator) {
+            return Err(
+                HierarchicalScopeValidationError::WildcardContainsSeparator {
+                    wildcard: self.wildcard.clone(),
+                    separator: self.separator,
+                },
+            );
+        }
+
         let mut warnings = Vec::new();
 
         for pattern in &self.exact_only_scope_patterns {
@@ -166,7 +178,11 @@ impl HierarchicalScopeOptions {
                 );
             }
 
-            if !self.wildcard.is_empty() && pattern.contains(&self.wildcard) {
+            if !self.wildcard.is_empty()
+                && pattern
+                    .split(self.separator)
+                    .any(|segment| segment == self.wildcard)
+            {
                 warnings.push(
                     HierarchicalScopeValidationWarning::WildcardExactOnlyPattern {
                         pattern: pattern.clone(),
@@ -183,6 +199,14 @@ impl HierarchicalScopeOptions {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum HierarchicalScopeValidationError {
+    /// The configured wildcard contains the configured segment separator.
+    #[error("wildcard {wildcard:?} must not contain separator {separator:?}")]
+    WildcardContainsSeparator {
+        /// Rejected wildcard string.
+        wildcard: String,
+        /// Configured segment separator.
+        separator: char,
+    },
     /// An exact-only pattern is exactly the configured wildcard.
     #[error("exact-only scope pattern {pattern:?} must not be the bare wildcard")]
     BareWildcardExactOnlyPattern {
@@ -195,7 +219,7 @@ pub enum HierarchicalScopeValidationError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HierarchicalScopeValidationWarning {
-    /// An exact-only pattern contains the configured wildcard.
+    /// An exact-only pattern contains a whole-segment wildcard.
     WildcardExactOnlyPattern {
         /// Pattern whose subtree becomes exact-only.
         pattern: String,
@@ -219,14 +243,23 @@ impl std::fmt::Display for HierarchicalScopeValidationWarning {
 /// trailing wildcard segment (`orders.*`) matches one or more further
 /// non-empty segments (exactly one when
 /// [`HierarchicalScopeOptions::wildcard_matches_multi_segment`] is `false`)
-/// after literally equal prefix segments, so `tenant.1.*` never covers
-/// `tenant.10.read`. Interior wildcard segments match exactly one segment with
-/// equal segment counts. A wildcard inside a segment (`tenant.1*`) has no
-/// wildcard meaning. The crate's golden vectors pin these rules.
-#[derive(Debug, Clone)]
-pub struct HierarchicalScopeMatch {
+/// after prefix segments that match literally or via whole-segment interior
+/// wildcards (`tenant.*.admin.*`), so `tenant.1.*` never covers
+/// `tenant.10.read`. Interior wildcard segments match exactly one non-empty
+/// segment; without a trailing wildcard, segment counts must be equal. A
+/// wildcard inside a segment (`tenant.1*`) has no wildcard meaning. The
+/// crate's golden vectors pin these rules.
+#[derive(Debug)]
+struct HierarchicalScopeMatchInner {
     options: HierarchicalScopeOptions,
     validation_warnings: Vec<HierarchicalScopeValidationWarning>,
+    super_scopes_set: HashSet<String>,
+    exact_only_scopes_set: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HierarchicalScopeMatch {
+    inner: Arc<HierarchicalScopeMatchInner>,
 }
 
 impl HierarchicalScopeMatch {
@@ -238,9 +271,15 @@ impl HierarchicalScopeMatch {
         options: HierarchicalScopeOptions,
     ) -> Result<Self, HierarchicalScopeValidationError> {
         let validation_warnings = options.validate()?;
+        let super_scopes_set = options.super_scopes.iter().cloned().collect();
+        let exact_only_scopes_set = options.exact_only_scopes.iter().cloned().collect();
         Ok(Self {
-            options,
-            validation_warnings,
+            inner: Arc::new(HierarchicalScopeMatchInner {
+                options,
+                validation_warnings,
+                super_scopes_set,
+                exact_only_scopes_set,
+            }),
         })
     }
 
@@ -252,49 +291,52 @@ impl HierarchicalScopeMatch {
 
     /// Returns the configured options.
     pub fn options(&self) -> &HierarchicalScopeOptions {
-        &self.options
+        &self.inner.options
     }
 
     /// Returns non-fatal diagnostics found while validating the options.
     pub fn validation_warnings(&self) -> &[HierarchicalScopeValidationWarning] {
-        &self.validation_warnings
+        &self.inner.validation_warnings
     }
 }
 
 impl ScopeMatch for HierarchicalScopeMatch {
     fn matches(&self, granted: &str, required: &str) -> bool {
+        if granted == required {
+            return true;
+        }
         let exact_only = self.is_exact_only_requirement(required);
-        self.matches_with_exact_only(granted, required, exact_only)
+        self.matches_non_exact(granted, required, exact_only)
     }
 
     fn has_scope(&self, granted: &[String], required: &str) -> bool {
+        if granted.is_empty() {
+            return false;
+        }
+        if granted.iter().any(|scope| scope == required) {
+            return true;
+        }
         let exact_only = self.is_exact_only_requirement(required);
         granted
             .iter()
-            .any(|scope| self.matches_with_exact_only(scope, required, exact_only))
+            .any(|scope| self.matches_non_exact(scope, required, exact_only))
     }
 }
 
 impl HierarchicalScopeMatch {
     fn is_exact_only_requirement(&self, required: &str) -> bool {
-        self.options
-            .exact_only_scopes
-            .iter()
-            .any(|scope| scope == required)
+        self.inner.exact_only_scopes_set.contains(required)
             || self
+                .inner
                 .options
                 .exact_only_scope_patterns
                 .iter()
                 .any(|pattern| self.matches_hierarchy(pattern, required))
     }
 
-    fn matches_with_exact_only(&self, granted: &str, required: &str, exact_only: bool) -> bool {
-        if granted == required {
-            return true;
-        }
-
+    fn matches_non_exact(&self, granted: &str, required: &str, exact_only: bool) -> bool {
         if exact_only {
-            return self.options.allow_super_scopes_for_exact_only
+            return self.inner.options.allow_super_scopes_for_exact_only
                 && self.is_configured_super_scope(granted);
         }
 
@@ -306,10 +348,7 @@ impl HierarchicalScopeMatch {
     }
 
     fn is_configured_super_scope(&self, granted: &str) -> bool {
-        self.options
-            .super_scopes
-            .iter()
-            .any(|scope| scope == granted)
+        self.inner.super_scopes_set.contains(granted)
     }
 
     fn matches_hierarchy(&self, granted: &str, required: &str) -> bool {
@@ -317,45 +356,69 @@ impl HierarchicalScopeMatch {
             return true;
         }
 
-        if granted.is_empty() || required.is_empty() || self.options.wildcard.is_empty() {
+        let options = &self.inner.options;
+        if granted.is_empty() || required.is_empty() || options.wildcard.is_empty() {
             return false;
         }
 
-        if granted == self.options.wildcard {
-            return self.options.allow_universal_wildcard;
+        let wildcard = options.wildcard.as_str();
+        if granted == wildcard {
+            return options.allow_universal_wildcard;
         }
-
-        let granted_segments: Vec<&str> = granted.split(self.options.separator).collect();
-        let required_segments: Vec<&str> = required.split(self.options.separator).collect();
 
         // A trailing wildcard is a whole final segment ("orders.*"). Its
-        // prefix segments match literally, so "tenant.1.*" never covers
-        // "tenant.10.read". A wildcard inside a segment ("tenant.1*") has no
-        // wildcard meaning and matches only itself (handled above).
-        if let Some((last, prefix)) = granted_segments.split_last()
-            && *last == self.options.wildcard
-            && !prefix.is_empty()
-        {
-            let consumed = required_segments.get(prefix.len()..).unwrap_or_default();
-            let width_ok = if self.options.wildcard_matches_multi_segment {
-                !consumed.is_empty()
-            } else {
-                consumed.len() == 1
-            };
-            return width_ok
-                && consumed.iter().all(|segment| !segment.is_empty())
-                && prefix.iter().zip(required_segments.iter()).all(
-                    |(granted_segment, required_segment)| granted_segment == required_segment,
-                );
+        // prefix segments match literally or via whole-segment interior
+        // wildcards against non-empty segments ("tenant.*.admin.*"), so
+        // "tenant.1.*" never covers "tenant.10.read". A wildcard inside a
+        // segment ("tenant.1*") has no wildcard meaning and matches only
+        // itself (handled above).
+        let mut granted_prefix = granted.split(options.separator);
+        if granted_prefix.next_back() == Some(wildcard) {
+            let mut required_iter = required.split(options.separator);
+            let mut has_prefix = false;
+            for granted_segment in granted_prefix {
+                has_prefix = true;
+                match required_iter.next() {
+                    Some(required_segment)
+                        if self.segment_matches(granted_segment, required_segment) => {}
+                    _ => return false,
+                }
+            }
+            if has_prefix {
+                let Some(first_consumed) = required_iter.next() else {
+                    return false;
+                };
+                if first_consumed.is_empty() {
+                    return false;
+                }
+                return if options.wildcard_matches_multi_segment {
+                    required_iter.all(|segment| !segment.is_empty())
+                } else {
+                    required_iter.next().is_none()
+                };
+            }
         }
 
-        // Middle wildcards are supported only as whole segments with equal counts.
-        granted_segments.len() == required_segments.len()
-            && granted_segments.iter().zip(required_segments.iter()).all(
-                |(granted_segment, required_segment)| {
-                    *granted_segment == self.options.wildcard || granted_segment == required_segment
-                },
-            )
+        // Middle wildcards are supported only as whole segments with equal counts
+        // and only match non-empty required segments.
+        let mut granted_iter = granted.split(options.separator);
+        let mut required_iter = required.split(options.separator);
+        loop {
+            match (granted_iter.next(), required_iter.next()) {
+                (Some(granted_segment), Some(required_segment)) => {
+                    if !self.segment_matches(granted_segment, required_segment) {
+                        return false;
+                    }
+                }
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    }
+
+    fn segment_matches(&self, granted_segment: &str, required_segment: &str) -> bool {
+        (granted_segment == self.inner.options.wildcard && !required_segment.is_empty())
+            || granted_segment == required_segment
     }
 }
 

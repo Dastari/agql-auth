@@ -40,9 +40,11 @@ pub use crate::grant::{
 pub use crate::graphql::{
     GraphqlRefreshCookieConfig, GraphqlRefreshCookieDirective, GraphqlTopLevelField,
     auth_runtime_from_ctx_opt, auth_user_from_ctx, auth_user_from_ctx_opt,
-    channel_identity_from_ctx, channel_identity_from_ctx_opt, graphql_refresh_cookie_directive,
-    principal_from_ctx, principal_from_ctx_opt, principal_ref_from_ctx, principal_ref_from_ctx_opt,
-    scope_matcher_from_ctx,
+    auth_user_from_ctx_strict, auth_user_from_ctx_strict_opt, channel_identity_from_ctx,
+    channel_identity_from_ctx_opt, graphql_refresh_cookie_directive, principal_from_ctx,
+    principal_from_ctx_opt, principal_from_ctx_strict, principal_from_ctx_strict_opt,
+    principal_ref_from_ctx, principal_ref_from_ctx_opt, principal_ref_from_ctx_strict,
+    principal_ref_from_ctx_strict_opt, scope_matcher_from_ctx,
 };
 pub use crate::guards::{
     RequireAllPrincipalScopes, RequireAllRoles, RequireAllScopes, RequireAnyPrincipalScope,
@@ -89,12 +91,14 @@ pub use crate::principal_reference::{
     PrincipalReference, PrincipalReferenceKind, ResolvedPrincipal, VerifiedActiveUserSession,
     VerifiedActiveUserSessionResolver,
 };
-pub use crate::purpose_grant::{PurposeBoundGrantReference, PurposeGrantStatus};
+pub use crate::purpose_grant::{
+    PurposeBoundGrantReference, PurposeGrantBoundary, PurposeGrantStatus,
+};
 pub use crate::role_scope::{
     ROLE_SCOPE_CATALOGUE_PURPOSE, RoleScopeCatalogue, RoleScopeCatalogueClaims,
     RoleScopeCatalogueValidationOptions, RoleScopeDefinition, RoleScopeExpansion,
     RoleScopeExpansionError, RoleScopeExpansionProvider, RoleScopeGrant, SignedRoleScopeCatalogue,
-    StaticRoleScopeExpansion, effective_scopes,
+    StaticRoleScopeExpansion, VerifiedRoleScopeCatalogue, effective_scopes,
 };
 pub use crate::scope_match::{
     AuthRuntime, ExactScopeMatch, HierarchicalScopeMatch, HierarchicalScopeOptions,
@@ -110,12 +114,15 @@ pub use crate::stores::{
     UserStore,
 };
 pub use crate::token_decode::{
-    BearerParseMode, MAX_ACCESS_TOKEN_SCOPE_CLAIM_LENGTH, MAX_ACCESS_TOKEN_SCOPE_LENGTH,
-    MAX_ACCESS_TOKEN_SCOPES, PurposePolicy,
+    BearerParseMode, MAX_ACCESS_TOKEN_AUTHORIZATION_ROLE_LENGTH,
+    MAX_ACCESS_TOKEN_AUTHORIZATION_ROLES, MAX_ACCESS_TOKEN_SCOPE_CLAIM_LENGTH,
+    MAX_ACCESS_TOKEN_SCOPE_LENGTH, MAX_ACCESS_TOKEN_SCOPES, PurposePolicy,
 };
 pub use crate::token_status::{
-    AlwaysActiveTokenStatus, ReauthorizationPolicy, StatusCheckFailureMode, TokenStatus,
-    TokenStatusChecker, TokenStatusRequest, revalidate_sensitive_principal,
+    AlwaysActiveTokenStatus, ReauthorizationPolicy, RevalidatedPrincipal, StatusCheckFailureMode,
+    TokenStatus, TokenStatusChecker, TokenStatusRequest, revalidate_sensitive_principal,
+    revalidate_sensitive_principal_with_deadline,
+    revalidate_sensitive_principal_with_scope_matcher,
 };
 pub use crate::validator::{AccessTokenValidator, AccessTokenValidatorBuilder};
 

@@ -274,3 +274,89 @@ async fn default_guards_refuse_delegated_and_actor_tokens() {
         }
     }
 }
+
+#[tokio::test]
+async fn user_only_guards_return_forbidden_for_authenticated_api_tokens() {
+    let schema = Schema::build(DefaultGuardQuery, EmptyMutation, EmptySubscription).finish();
+    let api_principal = ApiTokenPrincipal {
+        token_id: uuid::Uuid::new_v4(),
+        subject: "svc-sync".to_string(),
+        principal_kind: ApiTokenPrincipalKind::service(),
+        scopes: vec!["orders.read".to_string()],
+        audience: None,
+        resource_type: None,
+        resource_id: None,
+        expires_at: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+    };
+
+    let user_only_fields = [
+        "auth",
+        "scope",
+        "anyScope",
+        "allScopes",
+        "anyRole",
+        "allRoles",
+    ];
+    let principal_fields = [
+        "principal",
+        "principalScope",
+        "anyPrincipalScope",
+        "allPrincipalScopes",
+    ];
+
+    // Both AuthPrincipal + ApiTokenPrincipal (as injected by CombinedAuth / ApiTokenService),
+    // as well as each one alone, must yield FORBIDDEN on user-only guards.
+    for (label, inject_mode) in [
+        ("combined/api-token-service", 0u8),
+        ("auth-principal-only", 1u8),
+        ("api-token-principal-only", 2u8),
+    ] {
+        for field in user_only_fields {
+            let mut req = Request::new(format!("{{ {field} }}"));
+            match inject_mode {
+                0 => {
+                    req = req
+                        .data(api_principal.clone())
+                        .data(AuthPrincipal::ApiToken(api_principal.clone()));
+                }
+                1 => {
+                    req = req.data(AuthPrincipal::ApiToken(api_principal.clone()));
+                }
+                _ => {
+                    req = req.data(api_principal.clone());
+                }
+            }
+            let response = schema.execute(req).await;
+            assert_eq!(response.errors.len(), 1, "{label}: {field} should fail");
+            assert_eq!(
+                response.errors[0].extensions.as_ref().unwrap().get("code"),
+                Some(&async_graphql::Value::from("FORBIDDEN")),
+                "{label}: {field} should return FORBIDDEN for valid API token"
+            );
+        }
+    }
+
+    // Principal guards continue to accept the API token.
+    for field in principal_fields {
+        let req = Request::new(format!("{{ {field} }}"))
+            .data(api_principal.clone())
+            .data(AuthPrincipal::ApiToken(api_principal.clone()));
+        let response = schema.execute(req).await;
+        assert!(response.errors.is_empty(), "{field}: {:?}", response.errors);
+    }
+
+    // Unauthenticated requests (no principal at all) still return UNAUTHENTICATED.
+    for field in user_only_fields {
+        let response = schema.execute(Request::new(format!("{{ {field} }}"))).await;
+        assert_eq!(
+            response.errors.len(),
+            1,
+            "unauthenticated {field} should fail"
+        );
+        assert_eq!(
+            response.errors[0].extensions.as_ref().unwrap().get("code"),
+            Some(&async_graphql::Value::from("UNAUTHENTICATED")),
+            "unauthenticated {field} should return UNAUTHENTICATED"
+        );
+    }
+}

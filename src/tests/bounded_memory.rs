@@ -332,3 +332,90 @@ async fn capacity_failure_denies_request_admission_without_issuing_authority() {
         "the partially recorded principal bucket is refunded"
     );
 }
+
+#[tokio::test]
+async fn capacity_one_admits_single_request_flow_entry_when_empty() {
+    let (store, clock) = store(1);
+    let req_key = AuthRateLimitKey {
+        flow: AuthRateLimitFlow::PasswordResetRequest,
+        bucket: AuthRateLimitBucket::Principal,
+        value_hash: "reset-user-1".into(),
+    };
+    let second_key = AuthRateLimitKey {
+        flow: AuthRateLimitFlow::LoginCodeRequest,
+        bucket: AuthRateLimitBucket::Principal,
+        value_hash: "code-user-2".into(),
+    };
+    assert!(
+        store
+            .compare_exchange_auth_rate_limit_state(
+                &req_key,
+                None,
+                snapshot(
+                    req_key.clone(),
+                    clock.now(),
+                    clock.now() + Duration::minutes(5),
+                ),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        store
+            .compare_exchange_auth_rate_limit_state(
+                &second_key,
+                None,
+                snapshot(
+                    second_key.clone(),
+                    clock.now(),
+                    clock.now() + Duration::minutes(5),
+                ),
+            )
+            .await,
+        Err(AuthError::AuthServiceUnavailable)
+    ));
+}
+
+#[tokio::test]
+async fn capacity_pressured_insert_reclaims_beyond_lazy_purge_batch_and_reads_skip_expired() {
+    let (store, clock) = store(200);
+    let now = clock.now();
+    for n in 0..200 {
+        let k = key(&format!("bulk-{n:03}"));
+        assert!(
+            store
+                .compare_exchange_auth_rate_limit_state(
+                    &k,
+                    None,
+                    snapshot(k.clone(), now, now + Duration::seconds(10)),
+                )
+                .await
+                .unwrap()
+        );
+    }
+    clock.advance_seconds(10);
+    // Reading an expired key beyond the first lazy batch still returns None.
+    assert!(
+        store
+            .find_auth_rate_limit_state(&key("bulk-199"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Inserting a new key when all remaining slots are expired reclaims space and succeeds.
+    let fresh = key("fresh-after-expiry");
+    assert!(
+        store
+            .compare_exchange_auth_rate_limit_state(
+                &fresh,
+                None,
+                snapshot(
+                    fresh.clone(),
+                    clock.now(),
+                    clock.now() + Duration::seconds(60)
+                ),
+            )
+            .await
+            .unwrap()
+    );
+}

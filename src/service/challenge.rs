@@ -26,13 +26,19 @@ where
     where
         S: LoginChallengeStore,
     {
+        let principal = principal.into();
+        if principal.trim().is_empty() {
+            return Err(AuthError::InvalidConfiguration(
+                "login challenge principal must not be empty".to_string(),
+            ));
+        }
         validate_login_challenge_options(&options)?;
         let code = generate_numeric_code(options.code_length);
         let code_hash = self.hash_password_async(&code).await?;
         let now = self.login_challenge_clock.now();
         let challenge = StoredLoginChallenge {
             id: Uuid::new_v4(),
-            principal: principal.into(),
+            principal,
             code_hash,
             created_at: now,
             expires_at: crate::util::checked_expiry(now, options.ttl, "login challenge ttl")?,
@@ -45,11 +51,11 @@ where
 
         Ok(IssuedLoginChallenge {
             challenge_id: challenge.id,
-            principal: challenge.principal,
+            principal: challenge.principal.clone(),
             code,
             expires_at: challenge.expires_at,
             max_attempts: challenge.max_attempts,
-            channel: challenge.channel,
+            channel: challenge.channel.clone(),
         })
     }
 
@@ -130,10 +136,10 @@ where
     where
         S: LoginChallengeStore,
     {
+        let policy = &self.config.rate_limits.credential;
         let client_keys =
             self.rate_limit_keys(AuthRateLimitFlow::LoginCodeVerification, None, &metadata);
-        self.reject_if_rate_limited(&self.config.rate_limits.credential, &client_keys)
-            .await?;
+        let client_permit = self.reject_if_rate_limited(policy, &client_keys).await?;
 
         let challenge = store
             .find_login_challenge(challenge_id)
@@ -144,14 +150,11 @@ where
         if expected.is_some_and(|expected| !expected.matches(&challenge)) {
             return Err(AuthError::InvalidLoginChallenge);
         }
-        let rate_limit_keys = self.rate_limit_keys(
+        let principal_keys = self.principal_rate_limit_keys(
             AuthRateLimitFlow::LoginCodeVerification,
-            Some(&challenge.principal),
-            &metadata,
+            &challenge.principal,
         );
-        let policy = &self.config.rate_limits.credential;
-        self.reject_if_rate_limited(policy, &rate_limit_keys)
-            .await?;
+        let mut permit = self.reject_if_rate_limited(policy, &principal_keys).await?;
 
         let now = self.login_challenge_clock.now();
         if challenge.is_consumed() {
@@ -182,8 +185,9 @@ where
             return Err(AuthError::LoginChallengeExpired);
         }
         // Count the guess against principal and client before any code work.
+        permit.extend(client_permit);
         let reservation = self
-            .reserve_credential_attempt(policy, &rate_limit_keys)
+            .reserve_credential_attempt_with_permit(policy, permit)
             .await?;
         let verified = self
             .verify_password_async_before(
@@ -236,9 +240,9 @@ where
         }
         Ok(VerifiedLoginChallenge {
             challenge_id,
-            principal: reserved.principal,
+            principal: reserved.principal.clone(),
             verified_at,
-            channel: reserved.channel,
+            channel: reserved.channel.clone(),
         })
     }
 }

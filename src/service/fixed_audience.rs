@@ -6,6 +6,7 @@ use serde_json::Value as JsonValue;
 
 use super::AuthService;
 use crate::AuthResult;
+use crate::claims::PresentedConfirmation;
 use crate::errors::AuthError;
 use crate::grant::{
     AccessTokenOnlyGrant, SessionBoundAccessTokenOnlyRequest, SessionBoundDelegationBinding,
@@ -226,9 +227,26 @@ where
     /// Only fully bound session-bound delegation tokens are accepted. Like every
     /// JWT validation this is signature and claim proof only: the receiver must
     /// still run its current-session/status check and enforce the bindings.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_access_token_with_confirmation`].
     pub fn authenticate_access_token(&self, token: &str) -> AuthResult<AuthUser> {
         self.owner()?
-            .authenticate_fixed_audience_access_token(token, &self.audience)
+            .authenticate_fixed_audience_access_token(token, &self.audience, None)
+    }
+
+    /// Validates a delegated token for this audience and verifies any `cnf`
+    /// binding against `presented`.
+    pub fn authenticate_access_token_with_confirmation(
+        &self,
+        token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        self.owner()?.authenticate_fixed_audience_access_token(
+            token,
+            &self.audience,
+            Some(presented),
+        )
     }
 
     /// Returns the owner's public JWKS document.

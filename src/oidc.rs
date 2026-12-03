@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -5,19 +6,18 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use jsonwebtoken::jwk::{Jwk, JwkSet, KeyOperations, PublicKeyUse};
+use jsonwebtoken::jwk::{JwkSet, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::client_auth::{
-    ClientJwtAudiences, TokenEndpointAuthMethod, client_authentication, zeroize_pairs,
+    ClientJwtAudiences, TokenEndpointAuthMethod, ZeroizingPairs, client_authentication,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::config::{
@@ -30,6 +30,7 @@ use crate::models::{
 use crate::service::AuthService;
 use crate::session::{AuthMethod, SessionContext};
 use crate::stores::{ExternalIdentityStore, OAuthStateStore, RefreshTokenStore, UserStore};
+use crate::util::fill_os_random;
 use crate::{AuthError, AuthResult};
 use crate::{OidcAuthorizationOptions, OidcAuthorizationOutcome, OidcAuthorizationPolicy};
 
@@ -64,6 +65,7 @@ const QUERY_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 pub(crate) const MICROSOFT_CONSUMER_TENANT_ID: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+const FORCED_JWKS_REFRESH_FAILURE_BACKOFF: time::Duration = time::Duration::seconds(5);
 
 #[async_trait]
 /// Minimal HTTP abstraction used by [`OidcProvider`] and [`crate::OAuth2Provider`].
@@ -467,10 +469,14 @@ impl ClaimsMapper for MicrosoftClaimsMapper {
     }
 }
 
-fn push_mapped(values: Option<&Vec<String>>, output: &mut Vec<String>, seen: &mut HashSet<String>) {
+fn push_mapped<'a>(
+    values: Option<&'a Vec<String>>,
+    output: &mut Vec<String>,
+    seen: &mut HashSet<&'a str>,
+) {
     if let Some(values) = values {
         for value in values {
-            if seen.insert(value.clone()) {
+            if seen.insert(value.as_str()) {
                 output.push(value.clone());
             }
         }
@@ -481,10 +487,11 @@ fn push_mapped(values: Option<&Vec<String>>, output: &mut Vec<String>, seen: &mu
 #[derive(Clone)]
 pub struct OidcProvider {
     config: OidcProviderConfig,
+    allowed_id_token_algs: Vec<Algorithm>,
     http_client: Arc<dyn OidcHttpClient>,
     discovery_cache: Arc<Mutex<Option<CachedDiscovery>>>,
-    jwks_cache: Arc<Mutex<Option<CachedJwks>>>,
-    last_forced_jwks_refresh: Arc<Mutex<Option<OffsetDateTime>>>,
+    jwks_cache: Arc<Mutex<Option<Arc<CachedJwks>>>>,
+    forced_jwks_refresh: Arc<Mutex<ForcedJwksRefreshState>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -504,7 +511,8 @@ impl OidcProvider {
         http_client: Arc<dyn OidcHttpClient>,
         clock: Arc<dyn Clock>,
     ) -> AuthResult<Self> {
-        config.validate()?;
+        config.validate_at(clock.now())?;
+        let allowed_id_token_algs = config.id_token_algorithms()?;
         if config.token_endpoint_auth_method == TokenEndpointAuthMethod::ClientSecretBasic
             && !http_client.supports_request_headers()
         {
@@ -515,10 +523,11 @@ impl OidcProvider {
         }
         Ok(Self {
             config,
+            allowed_id_token_algs,
             http_client,
             discovery_cache: Arc::new(Mutex::new(None)),
             jwks_cache: Arc::new(Mutex::new(None)),
-            last_forced_jwks_refresh: Arc::new(Mutex::new(None)),
+            forced_jwks_refresh: Arc::new(Mutex::new(ForcedJwksRefreshState::default())),
             clock,
         })
     }
@@ -530,6 +539,10 @@ impl OidcProvider {
 
     /// Fetches and caches the OIDC discovery document.
     pub async fn discover(&self) -> AuthResult<OidcDiscoveryDocument> {
+        Ok((*self.discover_cached().await?).clone())
+    }
+
+    async fn discover_cached(&self) -> AuthResult<Arc<OidcDiscoveryDocument>> {
         let now = self.clock.now();
         if let Some(cache) = self
             .discovery_cache
@@ -549,10 +562,9 @@ impl OidcProvider {
             .map_err(|_| {
                 AuthError::OidcDiscovery("provider discovery request failed".to_string())
             })?;
-        let mut document: OidcDiscoveryDocument =
-            serde_json::from_value(raw.clone()).map_err(|_| {
-                AuthError::OidcDiscovery("provider discovery response was invalid".to_string())
-            })?;
+        let mut document = OidcDiscoveryDocument::deserialize(&raw).map_err(|_| {
+            AuthError::OidcDiscovery("provider discovery response was invalid".to_string())
+        })?;
         document.raw = raw;
         self.validate_discovery_document(&document)?;
         let expires_at = now
@@ -560,13 +572,14 @@ impl OidcProvider {
             .ok_or_else(|| {
                 AuthError::OidcDiscovery("discovery cache expiry overflowed".to_string())
             })?;
+        let document = Arc::new(document);
 
         *self
             .discovery_cache
             .lock()
             .map_err(|_| AuthError::OidcDiscovery("discovery cache lock poisoned".to_string()))? =
             Some(CachedDiscovery {
-                document: document.clone(),
+                document: Arc::clone(&document),
                 expires_at,
             });
 
@@ -595,6 +608,11 @@ impl OidcProvider {
                 ));
             }
         };
+        let endpoint_allowed = if is_https_endpoint_url(&self.config.discovery_url) {
+            is_https_endpoint_url
+        } else {
+            is_secure_endpoint_url
+        };
         if ![
             document.authorization_endpoint.as_str(),
             document.token_endpoint.as_str(),
@@ -602,7 +620,7 @@ impl OidcProvider {
         ]
         .into_iter()
         .chain(userinfo_endpoint)
-        .all(is_secure_endpoint_url)
+        .all(endpoint_allowed)
         {
             return Err(AuthError::OidcDiscovery(
                 "provider discovery endpoint is not an https URL".to_string(),
@@ -660,7 +678,7 @@ impl OidcProvider {
     where
         S: OAuthStateStore,
     {
-        let discovery = self.discover().await?;
+        let discovery = self.discover_cached().await?;
         ensure_no_reserved_authorization_parameters(&discovery.authorization_endpoint)?;
         let state = generate_oauth_state();
         let nonce = generate_oidc_nonce();
@@ -779,18 +797,26 @@ impl OidcProvider {
             ));
         }
 
-        if let Some(error) = input.error {
-            let _ = (error, input.error_description);
+        if let Some(error) = input.error.as_deref() {
+            let _ = (error, input.error_description.as_deref());
             return Err(AuthError::OidcCallback(
                 "provider returned an authorization error".to_string(),
             ));
         }
 
-        let code = input.code.ok_or_else(|| {
-            AuthError::OidcCallback("authorization callback is missing code".to_string())
-        })?;
-        let raw_state = input.state.ok_or(AuthError::InvalidOAuthState)?;
-        let state_hash = hash_oauth_state(&raw_state);
+        let code = input
+            .code
+            .as_deref()
+            .filter(|code| !code.is_empty())
+            .ok_or_else(|| {
+                AuthError::OidcCallback("authorization callback is missing code".to_string())
+            })?;
+        let raw_state = input
+            .state
+            .as_deref()
+            .filter(|state| !state.is_empty())
+            .ok_or(AuthError::InvalidOAuthState)?;
+        let state_hash = hash_oauth_state(raw_state);
         let now = self.clock.now();
         let state = state_store
             .consume_oauth_state(&self.config.provider_name, &state_hash, now)
@@ -827,7 +853,7 @@ impl OidcProvider {
             })?;
         }
 
-        let discovery = self.discover().await?;
+        let discovery = self.discover_cached().await?;
         let advertised = discovery
             .raw
             .get("authorization_response_iss_parameter_supported")
@@ -847,9 +873,11 @@ impl OidcProvider {
             _ => {}
         }
 
-        let token_response = self.exchange_code(&code, &state).await?;
+        let token_response = self
+            .exchange_code_with_discovery(code, &state, &discovery)
+            .await?;
         let claims = self
-            .validate_id_token(&token_response.id_token, &state.nonce)
+            .validate_id_token_with_discovery(&token_response.id_token, &state.nonce, &discovery)
             .await?;
         if input.iss.as_deref().is_some_and(|iss| iss != claims.issuer) {
             return Err(AuthError::OidcCallback(
@@ -1039,13 +1067,24 @@ impl OidcProvider {
     /// Client authentication follows
     /// [`OidcProviderConfig::token_endpoint_auth_method`]. A configured
     /// [`crate::ClientJwtSigner`] mints a fresh JWT for this request only.
-    /// Only the callback path calls this, after it consumed the state.
+    #[cfg(test)]
     pub(crate) async fn exchange_code(
         &self,
         code: &str,
         state: &OAuthLoginState,
     ) -> AuthResult<OidcTokenResponse> {
         let discovery = self.discover().await?;
+        self.exchange_code_with_discovery(code, state, &discovery)
+            .await
+    }
+
+    /// Only the callback path calls this, after it consumed the state.
+    async fn exchange_code_with_discovery(
+        &self,
+        code: &str,
+        state: &OAuthLoginState,
+        discovery: &OidcDiscoveryDocument,
+    ) -> AuthResult<OidcTokenResponse> {
         let assertion_audience = match self.config.provider_kind {
             OidcProviderKind::MicrosoftEntra => discovery.token_endpoint.as_str(),
             OidcProviderKind::Generic => discovery.issuer.as_str(),
@@ -1064,13 +1103,13 @@ impl OidcProvider {
         .map_err(|_| {
             AuthError::OidcTokenExchange("client authentication could not be prepared".to_string())
         })?;
-        let mut form = vec![
+        let mut form = ZeroizingPairs::new(vec![
             ("grant_type".to_string(), "authorization_code".to_string()),
             ("code".to_string(), code.to_string()),
             ("redirect_uri".to_string(), state.redirect_uri.clone()),
             ("code_verifier".to_string(), state.code_verifier.clone()),
-        ];
-        form.extend(authentication.form);
+        ]);
+        form.extend_from(authentication.form);
 
         let response = if authentication.headers.is_empty() {
             self.http_client
@@ -1079,14 +1118,11 @@ impl OidcProvider {
         } else {
             let mut headers = authentication.headers;
             headers.push((ACCEPT_JSON.0.to_string(), ACCEPT_JSON.1.to_string()));
-            let response = self
-                .http_client
+            self.http_client
                 .post_form_json_with_headers(&discovery.token_endpoint, &headers, &form)
-                .await;
-            zeroize_pairs(&mut headers);
-            response
+                .await
         };
-        zeroize_pairs(&mut form);
+        drop(form);
         let mut raw = response.map_err(|_| {
             AuthError::OidcTokenExchange("provider token endpoint request failed".to_string())
         })?;
@@ -1098,7 +1134,7 @@ impl OidcProvider {
             ));
         }
 
-        let mut token_response: OidcTokenResponse = match serde_json::from_value(raw.clone()) {
+        let mut token_response = match OidcTokenResponse::deserialize(&raw) {
             Ok(token_response) => token_response,
             Err(_) => {
                 zeroize_json(&mut raw);
@@ -1107,6 +1143,7 @@ impl OidcProvider {
                 ));
             }
         };
+        zeroize_json(&mut token_response.raw);
         token_response.raw = raw;
         if token_response
             .expires_in
@@ -1132,38 +1169,60 @@ impl OidcProvider {
         id_token: &str,
         expected_nonce: &str,
     ) -> AuthResult<ValidatedOidcClaims> {
-        let discovery = self.discover().await?;
+        let discovery = self.discover_cached().await?;
+        self.validate_id_token_with_discovery(id_token, expected_nonce, &discovery)
+            .await
+    }
+
+    async fn validate_id_token_with_discovery(
+        &self,
+        id_token: &str,
+        expected_nonce: &str,
+        discovery: &OidcDiscoveryDocument,
+    ) -> AuthResult<ValidatedOidcClaims> {
         let header = decode_header(id_token).map_err(|_| {
             AuthError::OidcTokenValidation("ID token header is invalid".to_string())
         })?;
-        let kid = header.kid.clone().ok_or_else(|| {
+        let kid = header.kid.as_deref().ok_or_else(|| {
             AuthError::OidcTokenValidation("ID token header is missing kid".to_string())
         })?;
-        let allowed_algorithms = self.config.id_token_algorithms()?;
 
-        if !allowed_algorithms.contains(&header.alg) {
+        if !self.allowed_id_token_algs.contains(&header.alg) {
             return Err(AuthError::OidcTokenValidation(format!(
                 "ID token alg {:?} is not allowed",
                 header.alg
             )));
         }
 
-        let (jwk, key_issuer) = match self.jwk_for_kid(&kid, false).await? {
-            Some(key) => key,
-            None if self.allow_forced_jwks_refresh()? => self
-                .jwk_for_kid(&kid, true)
-                .await?
-                .ok_or_else(|| AuthError::OidcTokenValidation("unknown key ID".to_string()))?,
-            None => return Err(AuthError::OidcTokenValidation("unknown key ID".to_string())),
+        let jwks = self.jwks_with_uri(&discovery.jwks_uri, false).await?;
+        let jwks = if jwks.keys.contains_key(kid) {
+            jwks
+        } else if let Some(refresh_guard) = self.try_begin_forced_jwks_refresh()? {
+            match self.jwks_with_uri(&discovery.jwks_uri, true).await {
+                Ok(refreshed) => {
+                    refresh_guard.record_success(self.clock.now());
+                    refreshed
+                }
+                Err(error) => {
+                    refresh_guard.record_failure(self.clock.now());
+                    return Err(error);
+                }
+            }
+        } else {
+            return Err(AuthError::OidcTokenValidation("unknown key ID".to_string()));
         };
 
-        validate_jwk_for_header(&jwk, header.alg)?;
+        let entry = jwks
+            .keys
+            .get(kid)
+            .ok_or_else(|| AuthError::OidcTokenValidation("unknown key ID".to_string()))?;
 
-        let decoding_key = DecodingKey::from_jwk(&jwk).map_err(|_| {
+        validate_cached_jwk_for_header(entry, header.alg)?;
+
+        let decoding_key = entry.decoding_key.as_deref().ok_or_else(|| {
             AuthError::OidcTokenValidation("ID token verification key is invalid".to_string())
         })?;
         let mut validation = Validation::new(header.alg);
-        validation.algorithms = allowed_algorithms;
         validation.set_audience(std::slice::from_ref(&self.config.client_id));
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub", "iat"]);
         // `exp` and `nbf` are checked in `validate_claims` against the
@@ -1171,7 +1230,7 @@ impl OidcProvider {
         validation.validate_exp = false;
         validation.validate_nbf = false;
 
-        let token_data = decode::<RawOidcIdTokenClaims>(id_token, &decoding_key, &validation)
+        let token_data = decode::<RawOidcIdTokenClaims>(id_token, decoding_key, &validation)
             .map_err(|_| {
                 AuthError::OidcTokenValidation(
                     "ID token signature, time, or claim types are invalid".to_string(),
@@ -1181,25 +1240,16 @@ impl OidcProvider {
         self.validate_claims(
             token_data.claims,
             expected_nonce,
-            &discovery,
-            key_issuer.as_deref(),
+            discovery,
+            entry.issuer.as_deref(),
         )
     }
 
-    async fn jwk_for_kid(
+    async fn jwks_with_uri(
         &self,
-        kid: &str,
+        jwks_uri: &str,
         force_refresh: bool,
-    ) -> AuthResult<Option<(Jwk, Option<String>)>> {
-        let jwks = self.jwks(force_refresh).await?;
-        Ok(jwks
-            .jwks
-            .find(kid)
-            .cloned()
-            .map(|jwk| (jwk, jwks.key_issuers.get(kid).cloned())))
-    }
-
-    async fn jwks(&self, force_refresh: bool) -> AuthResult<CachedJwks> {
+    ) -> AuthResult<Arc<CachedJwks>> {
         let now = self.clock.now();
         if !force_refresh
             && let Some(cache) = self
@@ -1208,67 +1258,94 @@ impl OidcProvider {
                 .map_err(|_| AuthError::OidcDiscovery("JWKS cache lock poisoned".to_string()))?
                 .as_ref()
                 .cloned()
+            && cache.jwks_uri == jwks_uri
             && cache.expires_at > now
         {
             return Ok(cache);
         }
 
-        let discovery = self.discover().await?;
-        let raw = self
-            .http_client
-            .get_json(&discovery.jwks_uri)
-            .await
-            .map_err(|_| AuthError::OidcDiscovery("provider JWKS request failed".to_string()))?;
-        let key_issuers = jwks_key_issuers(&raw);
+        let raw =
+            self.http_client.get_json(jwks_uri).await.map_err(|_| {
+                AuthError::OidcDiscovery("provider JWKS request failed".to_string())
+            })?;
+        let mut key_issuers = jwks_key_issuers(&raw);
         let jwks: JwkSet = serde_json::from_value(raw).map_err(|_| {
             AuthError::OidcDiscovery("provider JWKS response was invalid".to_string())
         })?;
+        let mut keys = HashMap::with_capacity(jwks.keys.len());
+        for jwk in jwks.keys {
+            let Some(kid) = jwk.common.key_id.clone() else {
+                continue;
+            };
+            if let Entry::Vacant(slot) = keys.entry(kid) {
+                let issuer = key_issuers.remove(slot.key());
+                let decoding_key = DecodingKey::from_jwk(&jwk).ok().map(Arc::new);
+                slot.insert(CachedJwkEntry {
+                    public_key_use: jwk.common.public_key_use,
+                    key_operations: jwk.common.key_operations,
+                    key_algorithm: jwk.common.key_algorithm.map(|alg| alg.to_string()),
+                    decoding_key,
+                    issuer,
+                });
+            }
+        }
         let expires_at = now
             .checked_add(self.config.jwks_cache_ttl)
             .ok_or_else(|| AuthError::OidcDiscovery("JWKS cache expiry overflowed".to_string()))?;
-        let cache = CachedJwks {
-            jwks,
-            key_issuers,
+        let cache = Arc::new(CachedJwks {
+            jwks_uri: jwks_uri.to_string(),
+            keys,
             expires_at,
-        };
+        });
 
         *self
             .jwks_cache
             .lock()
             .map_err(|_| AuthError::OidcDiscovery("JWKS cache lock poisoned".to_string()))? =
-            Some(cache.clone());
+            Some(Arc::clone(&cache));
 
         Ok(cache)
     }
 
-    fn allow_forced_jwks_refresh(&self) -> AuthResult<bool> {
-        if self.config.jwks_forced_refresh_cooldown == time::Duration::ZERO {
-            return Ok(true);
-        }
-
+    fn try_begin_forced_jwks_refresh(&self) -> AuthResult<Option<ForcedJwksRefreshGuard<'_>>> {
         let now = self.clock.now();
-        let mut last_refresh = self.last_forced_jwks_refresh.lock().map_err(|_| {
+        let mut state = self.forced_jwks_refresh.lock().map_err(|_| {
             AuthError::OidcDiscovery("forced JWKS refresh lock poisoned".to_string())
         })?;
-
-        let allowed = match *last_refresh {
-            Some(last) => {
-                let next = last
+        if state.in_flight {
+            return Ok(None);
+        }
+        if self.config.jwks_forced_refresh_cooldown > time::Duration::ZERO {
+            if let Some(last_succeeded) = state.last_succeeded {
+                let next = last_succeeded
                     .checked_add(self.config.jwks_forced_refresh_cooldown)
                     .ok_or_else(|| {
                         AuthError::OidcDiscovery(
                             "forced JWKS refresh time arithmetic overflowed".to_string(),
                         )
                     })?;
-                now >= next
+                if now < next {
+                    return Ok(None);
+                }
             }
-            None => true,
-        };
-        if allowed {
-            *last_refresh = Some(now);
+            if let Some(last_failed) = state.last_failed {
+                let failure_backoff = FORCED_JWKS_REFRESH_FAILURE_BACKOFF
+                    .min(self.config.jwks_forced_refresh_cooldown);
+                let next = last_failed.checked_add(failure_backoff).ok_or_else(|| {
+                    AuthError::OidcDiscovery(
+                        "forced JWKS refresh time arithmetic overflowed".to_string(),
+                    )
+                })?;
+                if now < next {
+                    return Ok(None);
+                }
+            }
         }
-
-        Ok(allowed)
+        state.in_flight = true;
+        Ok(Some(ForcedJwksRefreshGuard {
+            state: &self.forced_jwks_refresh,
+            completed: false,
+        }))
     }
 
     fn validate_claims(
@@ -1289,6 +1366,26 @@ impl OidcProvider {
 
         let audiences = claims.aud.clone().into_vec();
         self.validate_audiences(&audiences, claims.azp.as_deref())?;
+
+        if !is_valid_oidc_subject(&claims.sub) {
+            return Err(AuthError::OidcTokenValidation(
+                "ID token sub is invalid".to_string(),
+            ));
+        }
+        if let Some(tid) = claims.tid.as_deref()
+            && !is_valid_tenant_id_claim(tid)
+        {
+            return Err(AuthError::OidcTokenValidation(
+                "ID token tid is invalid".to_string(),
+            ));
+        }
+        if let Some(oid) = claims.oid.as_deref()
+            && !is_valid_object_id_claim(oid)
+        {
+            return Err(AuthError::OidcTokenValidation(
+                "ID token oid is invalid".to_string(),
+            ));
+        }
 
         let tenant_id = claims.tid.clone();
         if !self.issuer_allowed(&claims.iss, tenant_id.as_deref(), discovery) {
@@ -1455,13 +1552,12 @@ impl OidcProvider {
                     "bound authorization requires ID token auth_time".to_string(),
                 )
             })?;
-            let skew = self.config.clock_skew.whole_seconds();
-            let latest = now.unix_timestamp().checked_add(skew).ok_or_else(|| {
+            let latest = now.checked_add(self.config.clock_skew).ok_or_else(|| {
                 AuthError::OidcTokenValidation(
                     "bound authorization future-skew arithmetic overflowed".to_string(),
                 )
             })?;
-            if auth_time.unix_timestamp() > latest {
+            if auth_time.unix_timestamp() > latest.unix_timestamp() {
                 return Err(AuthError::OidcTokenValidation(
                     "bound authorization auth_time is in the future".to_string(),
                 ));
@@ -1473,15 +1569,14 @@ impl OidcProvider {
                     )
                 })?;
                 let oldest = now
-                    .unix_timestamp()
-                    .checked_sub(max_age)
-                    .and_then(|value| value.checked_sub(skew))
+                    .checked_sub(time::Duration::seconds(max_age))
+                    .and_then(|value| value.checked_sub(self.config.clock_skew))
                     .ok_or_else(|| {
                         AuthError::OidcTokenValidation(
                             "bound authorization max-age arithmetic overflowed".to_string(),
                         )
                     })?;
-                if auth_time.unix_timestamp() < oldest {
+                if auth_time.unix_timestamp() < oldest.unix_timestamp() {
                     return Err(AuthError::OidcTokenValidation(
                         "bound authorization auth_time is too old".to_string(),
                     ));
@@ -1577,36 +1672,84 @@ impl OidcProvider {
         tenant_id: Option<&str>,
         discovery: &OidcDiscoveryDocument,
     ) -> bool {
-        let mut allowed = self.config.allowed_issuers.clone();
-        if !discovery.issuer.is_empty() && !allowed.iter().any(|issuer| issuer == &discovery.issuer)
-        {
-            allowed.push(discovery.issuer.clone());
+        if !self.config.allowed_issuers.is_empty() {
+            return self
+                .config
+                .allowed_issuers
+                .iter()
+                .any(|allowed| issuer_pattern_matches(allowed, issuer, tenant_id));
         }
 
-        allowed
-            .iter()
-            .any(|allowed| issuer_pattern_matches(allowed, issuer, tenant_id))
+        !discovery.issuer.is_empty() && issuer_pattern_matches(&discovery.issuer, issuer, tenant_id)
     }
 }
 
 #[derive(Clone)]
 struct CachedDiscovery {
-    document: OidcDiscoveryDocument,
+    document: Arc<OidcDiscoveryDocument>,
     expires_at: OffsetDateTime,
 }
 
-#[derive(Clone)]
-struct CachedJwks {
-    jwks: JwkSet,
+struct CachedJwkEntry {
+    public_key_use: Option<PublicKeyUse>,
+    key_operations: Option<Vec<KeyOperations>>,
+    key_algorithm: Option<String>,
+    decoding_key: Option<Arc<DecodingKey>>,
     /// Per-key `issuer` metadata (Microsoft Entra), keyed by the first key
     /// with each `kid`, matching [`JwkSet::find`].
-    key_issuers: HashMap<String, String>,
+    issuer: Option<String>,
+}
+
+struct CachedJwks {
+    jwks_uri: String,
+    keys: HashMap<String, CachedJwkEntry>,
     expires_at: OffsetDateTime,
+}
+
+#[derive(Default)]
+struct ForcedJwksRefreshState {
+    in_flight: bool,
+    last_succeeded: Option<OffsetDateTime>,
+    last_failed: Option<OffsetDateTime>,
+}
+
+struct ForcedJwksRefreshGuard<'a> {
+    state: &'a Mutex<ForcedJwksRefreshState>,
+    completed: bool,
+}
+
+impl ForcedJwksRefreshGuard<'_> {
+    fn record_success(mut self, now: OffsetDateTime) {
+        self.completed = true;
+        if let Ok(mut state) = self.state.lock() {
+            state.in_flight = false;
+            state.last_succeeded = Some(now);
+            state.last_failed = None;
+        }
+    }
+
+    fn record_failure(mut self, now: OffsetDateTime) {
+        self.completed = true;
+        if let Ok(mut state) = self.state.lock() {
+            state.in_flight = false;
+            state.last_failed = Some(now);
+        }
+    }
+}
+
+impl Drop for ForcedJwksRefreshGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.in_flight = false;
+        }
+    }
 }
 
 fn jwks_key_issuers(raw: &JsonValue) -> HashMap<String, String> {
     let mut issuers = HashMap::new();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for key in raw
         .get("keys")
         .and_then(JsonValue::as_array)
@@ -1616,7 +1759,7 @@ fn jwks_key_issuers(raw: &JsonValue) -> HashMap<String, String> {
         let Some(kid) = key.get("kid").and_then(JsonValue::as_str) else {
             continue;
         };
-        if !seen.insert(kid.to_string()) {
+        if !seen.insert(kid) {
             continue;
         }
         if let Some(issuer) = key.get("issuer").and_then(JsonValue::as_str) {
@@ -1645,9 +1788,9 @@ struct RawOidcIdTokenClaims {
     email: Option<String>,
     name: Option<String>,
     preferred_username: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     roles: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     groups: Vec<String>,
     #[serde(flatten)]
     extra: HashMap<String, JsonValue>,
@@ -1671,9 +1814,9 @@ impl OneOrMany {
 
 /// Generates a random PKCE verifier and S256 challenge.
 pub fn generate_pkce_pair() -> PkcePair {
-    let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    let code_verifier = URL_SAFE_NO_PAD.encode(bytes);
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    fill_os_random(bytes.as_mut_slice());
+    let code_verifier = URL_SAFE_NO_PAD.encode(bytes.as_slice());
     let code_challenge = pkce_s256_challenge(&code_verifier);
     PkcePair {
         code_verifier,
@@ -1716,7 +1859,10 @@ pub fn stable_external_subject(
 ) -> String {
     match provider_kind {
         OidcProviderKind::MicrosoftEntra => {
-            if let (Some(tenant_id), Some(object_id)) = (tenant_id, object_id) {
+            if let (Some(tenant_id), Some(object_id)) = (
+                tenant_id.filter(|value| !value.trim().is_empty()),
+                object_id.filter(|value| !value.trim().is_empty()),
+            ) {
                 return format!("{tenant_id}:{object_id}");
             }
             format!("{issuer}:{subject}")
@@ -1725,8 +1871,8 @@ pub fn stable_external_subject(
     }
 }
 
-fn validate_jwk_for_header(jwk: &Jwk, alg: Algorithm) -> AuthResult<()> {
-    if let Some(public_key_use) = &jwk.common.public_key_use
+fn validate_cached_jwk_for_header(entry: &CachedJwkEntry, alg: Algorithm) -> AuthResult<()> {
+    if let Some(public_key_use) = &entry.public_key_use
         && public_key_use != &PublicKeyUse::Signature
     {
         return Err(AuthError::OidcTokenValidation(
@@ -1734,7 +1880,7 @@ fn validate_jwk_for_header(jwk: &Jwk, alg: Algorithm) -> AuthResult<()> {
         ));
     }
 
-    if let Some(key_operations) = &jwk.common.key_operations
+    if let Some(key_operations) = &entry.key_operations
         && !key_operations.iter().any(|op| op == &KeyOperations::Verify)
     {
         return Err(AuthError::OidcTokenValidation(
@@ -1742,44 +1888,111 @@ fn validate_jwk_for_header(jwk: &Jwk, alg: Algorithm) -> AuthResult<()> {
         ));
     }
 
-    if let Some(key_algorithm) = &jwk.common.key_algorithm {
-        let key_alg = key_algorithm.to_string();
-        let token_alg = format!("{alg:?}");
-        if key_alg != token_alg {
-            return Err(AuthError::OidcTokenValidation(
-                "JWK alg does not match ID token header alg".to_string(),
-            ));
-        }
+    if let Some(key_alg) = &entry.key_algorithm
+        && !algorithm_matches(key_alg, alg)
+    {
+        return Err(AuthError::OidcTokenValidation(
+            "JWK alg does not match ID token header alg".to_string(),
+        ));
     }
 
     Ok(())
 }
 
+fn algorithm_matches(key_alg: &str, alg: Algorithm) -> bool {
+    match alg {
+        Algorithm::HS256 => key_alg == "HS256",
+        Algorithm::HS384 => key_alg == "HS384",
+        Algorithm::HS512 => key_alg == "HS512",
+        Algorithm::ES256 => key_alg == "ES256",
+        Algorithm::ES384 => key_alg == "ES384",
+        Algorithm::RS256 => key_alg == "RS256",
+        Algorithm::RS384 => key_alg == "RS384",
+        Algorithm::RS512 => key_alg == "RS512",
+        Algorithm::PS256 => key_alg == "PS256",
+        Algorithm::PS384 => key_alg == "PS384",
+        Algorithm::PS512 => key_alg == "PS512",
+        Algorithm::EdDSA => key_alg == "EdDSA",
+        _ => key_alg == format!("{alg:?}"),
+    }
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn is_valid_oidc_subject(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= crate::MAX_OAUTH2_SUBJECT_LENGTH
+        && !value.chars().any(char::is_control)
+}
+
+fn is_valid_tenant_id_claim(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= crate::MAX_OAUTH2_SUBJECT_LENGTH
+        && value != "."
+        && value != ".."
+        && !value.chars().any(|character| {
+            character.is_whitespace()
+                || character.is_control()
+                || matches!(character, '/' | '?' | '#' | '{' | '}' | ':')
+        })
+}
+
+fn is_valid_object_id_claim(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= crate::MAX_OAUTH2_SUBJECT_LENGTH
+        && !value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
 fn issuer_pattern_matches(pattern: &str, issuer: &str, tenant_id: Option<&str>) -> bool {
-    if pattern == issuer {
-        return true;
+    let has_placeholder = pattern.contains("{tenantid}") || pattern.contains("{tid}");
+    if !has_placeholder {
+        return !pattern.is_empty() && pattern == issuer;
     }
 
-    let Some(tenant_id) = tenant_id else {
+    let Some(tenant_id) = tenant_id.filter(|tid| is_valid_tenant_id_claim(tid)) else {
         return false;
     };
+    let Some((prefix, suffix)) = pattern
+        .split_once("{tenantid}")
+        .or_else(|| pattern.split_once("{tid}"))
+    else {
+        return false;
+    };
+    if prefix.contains("{tenantid}")
+        || prefix.contains("{tid}")
+        || suffix.contains("{tenantid}")
+        || suffix.contains("{tid}")
+    {
+        return false;
+    }
 
-    pattern
-        .replace("{tenantid}", tenant_id)
-        .replace("{tid}", tenant_id)
-        == issuer
+    issuer.len() == prefix.len() + tenant_id.len() + suffix.len()
+        && issuer.starts_with(prefix)
+        && issuer.ends_with(suffix)
+        && &issuer[prefix.len()..prefix.len() + tenant_id.len()] == tenant_id
 }
 
 /// Whether `value` equals `pattern`, where a `{tenantid}` placeholder in
 /// `pattern` stands for one non-empty path segment.
 fn issuer_template_matches(pattern: &str, value: &str) -> bool {
     let Some((prefix, suffix)) = pattern.split_once("{tenantid}") else {
-        return pattern == value;
+        return !pattern.is_empty() && pattern == value;
     };
+    if suffix.contains("{tenantid}") {
+        return false;
+    }
     value.len() > prefix.len() + suffix.len()
         && value.starts_with(prefix)
         && value.ends_with(suffix)
-        && !value[prefix.len()..value.len() - suffix.len()].contains(['/', '?', '#', '{', '}'])
+        && is_valid_tenant_id_claim(&value[prefix.len()..value.len() - suffix.len()])
 }
 
 /// Creates the browser-binding secret and its stored hash.
@@ -1863,55 +2076,110 @@ pub(crate) fn parse_email_verified(value: &JsonValue) -> Option<bool> {
 }
 
 fn generate_urlsafe_secret() -> String {
-    let mut bytes = [0u8; 48];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
+    let mut bytes = Zeroizing::new([0u8; 48]);
+    fill_os_random(bytes.as_mut_slice());
+    URL_SAFE_NO_PAD.encode(bytes.as_slice())
 }
 
 /// Longest accepted OAuth state lifetime (one hour) for
 /// [`OidcProviderConfig::state_ttl`] and [`crate::OAuth2ProviderConfig::state_ttl`].
 pub const MAX_OAUTH_STATE_TTL_SECONDS: i64 = 3_600;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndpointScheme {
+    Https,
+    LoopbackHttp,
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+fn classify_secure_endpoint_url(value: &str) -> Option<EndpointScheme> {
+    if value.chars().any(|character| {
+        character.is_whitespace() || character.is_control() || matches!(character, '\\' | '#')
+    }) {
+        return None;
+    }
+    let (scheme, remainder) = value.split_once("://")?;
+    let authority = remainder
+        .split(['/', '?'])
+        .next()
+        .filter(|authority| !authority.is_empty() && !authority.contains('@'))?;
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, rest) = bracketed.split_once(']')?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        if !rest.is_empty() && !rest.strip_prefix(':').is_some_and(is_valid_port) {
+            return None;
+        }
+        host
+    } else {
+        let host = if let Some((host, port)) = authority.split_once(':') {
+            if !is_valid_port(port) {
+                return None;
+            }
+            host
+        } else {
+            authority
+        };
+        if host.is_empty() || host.contains(['[', ']']) {
+            return None;
+        }
+        host
+    };
+    if scheme.eq_ignore_ascii_case("https") {
+        return Some(EndpointScheme::Https);
+    }
+    if scheme.eq_ignore_ascii_case("http")
+        && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1")
+    {
+        return Some(EndpointScheme::LoopbackHttp);
+    }
+    None
+}
+
 /// Whether `value` is an absolute `https://` URL, or an `http://` URL on a
 /// loopback host (`localhost`, `127.0.0.1`, `[::1]`) for development and tests.
-/// User information in the authority, whitespace and control characters are
-/// refused.
+/// User information in the authority, fragments, backslashes, whitespace and
+/// control characters are refused.
 pub(crate) fn is_secure_endpoint_url(value: &str) -> bool {
-    if value
-        .chars()
-        .any(|character| character.is_whitespace() || character.is_control())
-    {
-        return false;
-    }
-    let Some((scheme, remainder)) = value.split_once("://") else {
-        return false;
-    };
-    let Some(authority) = remainder
-        .split(['/', '?', '#'])
-        .next()
-        .filter(|authority| !authority.is_empty() && !authority.contains('@'))
-    else {
-        return false;
-    };
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or_default()
-    };
-    if host.is_empty() {
-        return false;
-    }
-    if scheme.eq_ignore_ascii_case("https") {
-        return true;
-    }
-    scheme.eq_ignore_ascii_case("http")
-        && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1")
+    classify_secure_endpoint_url(value).is_some()
+}
+
+/// Whether `value` is an absolute `https://` endpoint URL without user
+/// information, fragments, backslashes, whitespace or control characters.
+pub(crate) fn is_https_endpoint_url(value: &str) -> bool {
+    classify_secure_endpoint_url(value) == Some(EndpointScheme::Https)
 }
 
 /// Whether `value` is an acceptable redirect URI: a secure endpoint URL
 /// without a fragment (RFC 6749 section 3.1.2).
 pub(crate) fn is_valid_redirect_uri(value: &str) -> bool {
     is_secure_endpoint_url(value) && !value.contains('#')
+}
+
+/// Validates OAuth/OIDC scope tokens, rejecting empty, whitespace, or
+/// control-character-bearing elements.
+pub(crate) fn validate_oauth_scopes(
+    prefix: &str,
+    field: &str,
+    scopes: &[String],
+) -> AuthResult<()> {
+    if scopes.iter().any(|scope| {
+        scope.is_empty()
+            || scope
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+    }) {
+        return Err(AuthError::InvalidConfiguration(format!(
+            "{prefix} {field} must be non-empty tokens without whitespace or control characters"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn ensure_no_reserved_authorization_parameters(endpoint: &str) -> AuthResult<()> {
