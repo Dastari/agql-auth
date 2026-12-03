@@ -595,6 +595,11 @@ impl OidcProvider {
                 ));
             }
         };
+        let endpoint_allowed = if is_https_endpoint_url(&self.config.discovery_url) {
+            is_https_endpoint_url
+        } else {
+            is_secure_endpoint_url
+        };
         if ![
             document.authorization_endpoint.as_str(),
             document.token_endpoint.as_str(),
@@ -602,7 +607,7 @@ impl OidcProvider {
         ]
         .into_iter()
         .chain(userinfo_endpoint)
-        .all(is_secure_endpoint_url)
+        .all(endpoint_allowed)
         {
             return Err(AuthError::OidcDiscovery(
                 "provider discovery endpoint is not an https URL".to_string(),
@@ -786,10 +791,13 @@ impl OidcProvider {
             ));
         }
 
-        let code = input.code.ok_or_else(|| {
+        let code = input.code.filter(|code| !code.is_empty()).ok_or_else(|| {
             AuthError::OidcCallback("authorization callback is missing code".to_string())
         })?;
-        let raw_state = input.state.ok_or(AuthError::InvalidOAuthState)?;
+        let raw_state = input
+            .state
+            .filter(|state| !state.is_empty())
+            .ok_or(AuthError::InvalidOAuthState)?;
         let state_hash = hash_oauth_state(&raw_state);
         let now = self.clock.now();
         let state = state_store
@@ -1290,6 +1298,26 @@ impl OidcProvider {
         let audiences = claims.aud.clone().into_vec();
         self.validate_audiences(&audiences, claims.azp.as_deref())?;
 
+        if !is_valid_oidc_subject(&claims.sub) {
+            return Err(AuthError::OidcTokenValidation(
+                "ID token sub is invalid".to_string(),
+            ));
+        }
+        if let Some(tid) = claims.tid.as_deref()
+            && !is_valid_tenant_id_claim(tid)
+        {
+            return Err(AuthError::OidcTokenValidation(
+                "ID token tid is invalid".to_string(),
+            ));
+        }
+        if let Some(oid) = claims.oid.as_deref()
+            && !is_valid_object_id_claim(oid)
+        {
+            return Err(AuthError::OidcTokenValidation(
+                "ID token oid is invalid".to_string(),
+            ));
+        }
+
         let tenant_id = claims.tid.clone();
         if !self.issuer_allowed(&claims.iss, tenant_id.as_deref(), discovery) {
             return Err(AuthError::OidcTokenValidation(
@@ -1455,13 +1483,12 @@ impl OidcProvider {
                     "bound authorization requires ID token auth_time".to_string(),
                 )
             })?;
-            let skew = self.config.clock_skew.whole_seconds();
-            let latest = now.unix_timestamp().checked_add(skew).ok_or_else(|| {
+            let latest = now.checked_add(self.config.clock_skew).ok_or_else(|| {
                 AuthError::OidcTokenValidation(
                     "bound authorization future-skew arithmetic overflowed".to_string(),
                 )
             })?;
-            if auth_time.unix_timestamp() > latest {
+            if auth_time.unix_timestamp() > latest.unix_timestamp() {
                 return Err(AuthError::OidcTokenValidation(
                     "bound authorization auth_time is in the future".to_string(),
                 ));
@@ -1473,15 +1500,14 @@ impl OidcProvider {
                     )
                 })?;
                 let oldest = now
-                    .unix_timestamp()
-                    .checked_sub(max_age)
-                    .and_then(|value| value.checked_sub(skew))
+                    .checked_sub(time::Duration::seconds(max_age))
+                    .and_then(|value| value.checked_sub(self.config.clock_skew))
                     .ok_or_else(|| {
                         AuthError::OidcTokenValidation(
                             "bound authorization max-age arithmetic overflowed".to_string(),
                         )
                     })?;
-                if auth_time.unix_timestamp() < oldest {
+                if auth_time.unix_timestamp() < oldest.unix_timestamp() {
                     return Err(AuthError::OidcTokenValidation(
                         "bound authorization auth_time is too old".to_string(),
                     ));
@@ -1577,15 +1603,15 @@ impl OidcProvider {
         tenant_id: Option<&str>,
         discovery: &OidcDiscoveryDocument,
     ) -> bool {
-        let mut allowed = self.config.allowed_issuers.clone();
-        if !discovery.issuer.is_empty() && !allowed.iter().any(|issuer| issuer == &discovery.issuer)
-        {
-            allowed.push(discovery.issuer.clone());
+        if !self.config.allowed_issuers.is_empty() {
+            return self
+                .config
+                .allowed_issuers
+                .iter()
+                .any(|allowed| issuer_pattern_matches(allowed, issuer, tenant_id));
         }
 
-        allowed
-            .iter()
-            .any(|allowed| issuer_pattern_matches(allowed, issuer, tenant_id))
+        !discovery.issuer.is_empty() && issuer_pattern_matches(&discovery.issuer, issuer, tenant_id)
     }
 }
 
@@ -1645,9 +1671,9 @@ struct RawOidcIdTokenClaims {
     email: Option<String>,
     name: Option<String>,
     preferred_username: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     roles: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     groups: Vec<String>,
     #[serde(flatten)]
     extra: HashMap<String, JsonValue>,
@@ -1716,7 +1742,10 @@ pub fn stable_external_subject(
 ) -> String {
     match provider_kind {
         OidcProviderKind::MicrosoftEntra => {
-            if let (Some(tenant_id), Some(object_id)) = (tenant_id, object_id) {
+            if let (Some(tenant_id), Some(object_id)) = (
+                tenant_id.filter(|value| !value.trim().is_empty()),
+                object_id.filter(|value| !value.trim().is_empty()),
+            ) {
                 return format!("{tenant_id}:{object_id}");
             }
             format!("{issuer}:{subject}")
@@ -1755,31 +1784,82 @@ fn validate_jwk_for_header(jwk: &Jwk, alg: Algorithm) -> AuthResult<()> {
     Ok(())
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn is_valid_oidc_subject(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= crate::MAX_OAUTH2_SUBJECT_LENGTH
+        && !value.chars().any(char::is_control)
+}
+
+fn is_valid_tenant_id_claim(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= crate::MAX_OAUTH2_SUBJECT_LENGTH
+        && value != "."
+        && value != ".."
+        && !value.chars().any(|character| {
+            character.is_whitespace()
+                || character.is_control()
+                || matches!(character, '/' | '?' | '#' | '{' | '}' | ':')
+        })
+}
+
+fn is_valid_object_id_claim(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= crate::MAX_OAUTH2_SUBJECT_LENGTH
+        && !value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
 fn issuer_pattern_matches(pattern: &str, issuer: &str, tenant_id: Option<&str>) -> bool {
-    if pattern == issuer {
-        return true;
+    let has_placeholder = pattern.contains("{tenantid}") || pattern.contains("{tid}");
+    if !has_placeholder {
+        return !pattern.is_empty() && pattern == issuer;
     }
 
-    let Some(tenant_id) = tenant_id else {
+    let Some(tenant_id) = tenant_id.filter(|tid| is_valid_tenant_id_claim(tid)) else {
         return false;
     };
+    let Some((prefix, suffix)) = pattern
+        .split_once("{tenantid}")
+        .or_else(|| pattern.split_once("{tid}"))
+    else {
+        return false;
+    };
+    if prefix.contains("{tenantid}")
+        || prefix.contains("{tid}")
+        || suffix.contains("{tenantid}")
+        || suffix.contains("{tid}")
+    {
+        return false;
+    }
 
-    pattern
-        .replace("{tenantid}", tenant_id)
-        .replace("{tid}", tenant_id)
-        == issuer
+    issuer.len() == prefix.len() + tenant_id.len() + suffix.len()
+        && issuer.starts_with(prefix)
+        && issuer.ends_with(suffix)
+        && &issuer[prefix.len()..prefix.len() + tenant_id.len()] == tenant_id
 }
 
 /// Whether `value` equals `pattern`, where a `{tenantid}` placeholder in
 /// `pattern` stands for one non-empty path segment.
 fn issuer_template_matches(pattern: &str, value: &str) -> bool {
     let Some((prefix, suffix)) = pattern.split_once("{tenantid}") else {
-        return pattern == value;
+        return !pattern.is_empty() && pattern == value;
     };
+    if suffix.contains("{tenantid}") {
+        return false;
+    }
     value.len() > prefix.len() + suffix.len()
         && value.starts_with(prefix)
         && value.ends_with(suffix)
-        && !value[prefix.len()..value.len() - suffix.len()].contains(['/', '?', '#', '{', '}'])
+        && is_valid_tenant_id_claim(&value[prefix.len()..value.len() - suffix.len()])
 }
 
 /// Creates the browser-binding secret and its stored hash.
@@ -1872,46 +1952,101 @@ fn generate_urlsafe_secret() -> String {
 /// [`OidcProviderConfig::state_ttl`] and [`crate::OAuth2ProviderConfig::state_ttl`].
 pub const MAX_OAUTH_STATE_TTL_SECONDS: i64 = 3_600;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndpointScheme {
+    Https,
+    LoopbackHttp,
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+fn classify_secure_endpoint_url(value: &str) -> Option<EndpointScheme> {
+    if value.chars().any(|character| {
+        character.is_whitespace() || character.is_control() || matches!(character, '\\' | '#')
+    }) {
+        return None;
+    }
+    let (scheme, remainder) = value.split_once("://")?;
+    let authority = remainder
+        .split(['/', '?'])
+        .next()
+        .filter(|authority| !authority.is_empty() && !authority.contains('@'))?;
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, rest) = bracketed.split_once(']')?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        if !rest.is_empty() && !rest.strip_prefix(':').is_some_and(is_valid_port) {
+            return None;
+        }
+        host
+    } else {
+        let host = if let Some((host, port)) = authority.split_once(':') {
+            if !is_valid_port(port) {
+                return None;
+            }
+            host
+        } else {
+            authority
+        };
+        if host.is_empty() || host.contains(['[', ']']) {
+            return None;
+        }
+        host
+    };
+    if scheme.eq_ignore_ascii_case("https") {
+        return Some(EndpointScheme::Https);
+    }
+    if scheme.eq_ignore_ascii_case("http")
+        && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1")
+    {
+        return Some(EndpointScheme::LoopbackHttp);
+    }
+    None
+}
+
 /// Whether `value` is an absolute `https://` URL, or an `http://` URL on a
 /// loopback host (`localhost`, `127.0.0.1`, `[::1]`) for development and tests.
-/// User information in the authority, whitespace and control characters are
-/// refused.
+/// User information in the authority, fragments, backslashes, whitespace and
+/// control characters are refused.
 pub(crate) fn is_secure_endpoint_url(value: &str) -> bool {
-    if value
-        .chars()
-        .any(|character| character.is_whitespace() || character.is_control())
-    {
-        return false;
-    }
-    let Some((scheme, remainder)) = value.split_once("://") else {
-        return false;
-    };
-    let Some(authority) = remainder
-        .split(['/', '?', '#'])
-        .next()
-        .filter(|authority| !authority.is_empty() && !authority.contains('@'))
-    else {
-        return false;
-    };
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or_default()
-    };
-    if host.is_empty() {
-        return false;
-    }
-    if scheme.eq_ignore_ascii_case("https") {
-        return true;
-    }
-    scheme.eq_ignore_ascii_case("http")
-        && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1")
+    classify_secure_endpoint_url(value).is_some()
+}
+
+/// Whether `value` is an absolute `https://` endpoint URL without user
+/// information, fragments, backslashes, whitespace or control characters.
+pub(crate) fn is_https_endpoint_url(value: &str) -> bool {
+    classify_secure_endpoint_url(value) == Some(EndpointScheme::Https)
 }
 
 /// Whether `value` is an acceptable redirect URI: a secure endpoint URL
 /// without a fragment (RFC 6749 section 3.1.2).
 pub(crate) fn is_valid_redirect_uri(value: &str) -> bool {
     is_secure_endpoint_url(value) && !value.contains('#')
+}
+
+/// Validates OAuth/OIDC scope tokens, rejecting empty, whitespace, or
+/// control-character-bearing elements.
+pub(crate) fn validate_oauth_scopes(
+    prefix: &str,
+    field: &str,
+    scopes: &[String],
+) -> AuthResult<()> {
+    if scopes.iter().any(|scope| {
+        scope.is_empty()
+            || scope
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+    }) {
+        return Err(AuthError::InvalidConfiguration(format!(
+            "{prefix} {field} must be non-empty tokens without whitespace or control characters"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn ensure_no_reserved_authorization_parameters(endpoint: &str) -> AuthResult<()> {
