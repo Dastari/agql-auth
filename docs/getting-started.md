@@ -195,16 +195,20 @@ if let Some(directive) =
 
 The helper extracts `session.refreshToken` and `session.refreshTokenExpiresAt`
 and leaves cookie name/path, SameSite, Secure, and Max-Age formatting to the host.
-It returns `Set` only when both fields are selected under their schema names, also
-when another field of the request failed, and `Clear` only for a response without
-errors.
+It evaluates selected fields in order, returning `Set` for a non-empty refresh
+token and non-empty expiry (also when another field of the request failed) and
+`Clear` for clearing fields only when the response has no errors. The last
+effective action in `selected_fields` order wins.
 
 Whenever an issuing field is selected, the helper also removes raw refresh tokens
 from the body, whatever the response shape: aliased fields, nested selections, an
-omitted expiry and partial errors included. Run it on every response, including
-error responses. `sanitize_response = false` turns this off for clients that must
-read the token from the body. To keep the token out of the body by construction,
-leave `refreshToken` out of the schema and set the cookie from the resolver, for
+omitted or blank expiry, and partial errors included. Provide a non-empty
+`response_key` on every selected issuing field to scope heuristic token wiping to
+those entries; omitting `response_key` on any issuing field falls back to scanning
+all top-level entries. Run it on every response, including error responses.
+`sanitize_response = false` turns this off for clients that must read the token
+from the body. To keep the token out of the body by construction, leave
+`refreshToken` out of the schema and set the cookie from the resolver, for
 example with `async_graphql::Context::insert_http_header`.
 
 ## Issuing Sessions For Verified Users
