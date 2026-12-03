@@ -1614,6 +1614,8 @@ where
             scopes: dedupe_stable(request.scopes),
             session,
             token_claims: AccessTokenMetadata {
+                issuer: Some(self.config.issuer.clone()),
+                audience: Some(self.config.audience.clone()),
                 jti: Some(jti),
                 tenant_id: request.tenant_id,
                 organization_id: request.organization_id,
@@ -1803,6 +1805,8 @@ where
             scopes: request.scopes,
             session,
             token_claims: AccessTokenMetadata {
+                issuer: Some(self.config.issuer.clone()),
+                audience: Some(audience.to_string()),
                 jti: Some(jti),
                 tenant_id: current.token_claims.tenant_id.clone(),
                 organization_id: current.token_claims.organization_id.clone(),
@@ -2118,6 +2122,8 @@ where
             .jti
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+        auth_user.token_claims.issuer = Some(self.config.issuer.clone());
+        auth_user.token_claims.audience = Some(audience.to_string());
         auth_user.token_claims.jti = Some(jti.clone());
         auth_user.token_claims.purpose = Some(ACCESS_TOKEN_PURPOSE.to_string());
         // JWT exp is second-precision; keep principal metadata aligned with claims.

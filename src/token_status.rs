@@ -204,6 +204,19 @@ impl ReauthorizationPolicy {
     }
 }
 
+/// Result of [`revalidate_sensitive_principal_with_deadline`], pairing the
+/// narrowed principal with its authoritative effective deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevalidatedPrincipal {
+    /// Narrowed principal whose `expires_at()` is guaranteed to equal
+    /// [`Self::effective_expires_at`].
+    pub principal: AuthPrincipal,
+    /// Authoritative effective deadline: the minimum of the accepted
+    /// credential's expiry and the resolved current principal's expiry
+    /// (including a delegation parent's expiry when present).
+    pub effective_expires_at: OffsetDateTime,
+}
+
 /// Revalidates an accepted credential immediately before a sensitive operation
 /// using [`ExactScopeMatch`].
 ///
@@ -222,12 +235,15 @@ impl ReauthorizationPolicy {
 /// read current grants. Errors propagate without fail-open or periodic caching.
 ///
 /// The result preserves the accepted credential's bindings while clamping its
-/// expiry to `min(accepted, current)`, reconciling assurance and MFA against
-/// current authority (so downgrades take effect immediately and upgrades never
-/// widen the credential), and intersecting its roles/scopes with current
-/// authority. Resolvers must retain the exact credential reference for this
-/// operation, including token identity; a replacement credential is not proof
-/// that the accepted token is active. For ordinary sessions,
+/// expiry to `min(accepted.expires_at, current.expires_at, resolved.principal().expires_at())`,
+/// reconciling assurance and MFA against current authority (so downgrades take
+/// effect immediately and upgrades never widen the credential), and intersecting
+/// its roles/scopes with current authority. Call
+/// [`revalidate_sensitive_principal_with_deadline`] when you also want that
+/// deadline returned directly as a non-optional [`OffsetDateTime`]. Resolvers
+/// must retain the exact credential reference for this operation, including
+/// token identity; a replacement credential is not proof that the accepted
+/// token is active. For ordinary sessions,
 /// [`crate::ResolvedPrincipal::from_current_session`] explicitly permits a
 /// separately verified current session projection, retaining the exact original
 /// reference and independent current expiry. The legacy
@@ -247,14 +263,24 @@ pub async fn revalidate_sensitive_principal(
     checker: &dyn TokenStatusChecker,
     now: OffsetDateTime,
 ) -> AuthResult<AuthPrincipal> {
-    revalidate_sensitive_principal_with_scope_matcher(
-        accepted,
-        resolver,
-        checker,
-        now,
-        &ExactScopeMatch,
-    )
-    .await
+    revalidate_sensitive_principal_inner(accepted, resolver, checker, now, &ExactScopeMatch)
+        .await
+        .map(|revalidated| revalidated.principal)
+}
+
+/// Like [`revalidate_sensitive_principal`], returning both the narrowed
+/// principal and its authoritative effective deadline
+/// `min(accepted.expires_at, current.expires_at, resolved.principal().expires_at())`.
+///
+/// The returned `principal.expires_at()` is guaranteed to be
+/// `Some(effective_expires_at)` and strictly greater than `now`.
+pub async fn revalidate_sensitive_principal_with_deadline(
+    accepted: &AuthPrincipal,
+    resolver: &dyn crate::CurrentPrincipalResolver,
+    checker: &dyn TokenStatusChecker,
+    now: OffsetDateTime,
+) -> AuthResult<RevalidatedPrincipal> {
+    revalidate_sensitive_principal_inner(accepted, resolver, checker, now, &ExactScopeMatch).await
 }
 
 /// Revalidates an accepted credential immediately before a sensitive operation,
@@ -280,6 +306,18 @@ pub async fn revalidate_sensitive_principal_with_scope_matcher(
     now: OffsetDateTime,
     scope_matcher: &dyn ScopeMatch,
 ) -> AuthResult<AuthPrincipal> {
+    revalidate_sensitive_principal_inner(accepted, resolver, checker, now, scope_matcher)
+        .await
+        .map(|revalidated| revalidated.principal)
+}
+
+async fn revalidate_sensitive_principal_inner(
+    accepted: &AuthPrincipal,
+    resolver: &dyn crate::CurrentPrincipalResolver,
+    checker: &dyn TokenStatusChecker,
+    now: OffsetDateTime,
+    scope_matcher: &dyn ScopeMatch,
+) -> AuthResult<RevalidatedPrincipal> {
     let reference = accepted.reference();
     if reference.subject.trim().is_empty()
         || reference
@@ -322,7 +360,7 @@ pub async fn revalidate_sensitive_principal_with_scope_matcher(
     if current_expires_at <= now {
         return Err(expired_error_for_principal(accepted));
     }
-    let clamped_expires_at = accepted_expires_at.min(current_expires_at);
+    let effective_expires_at = accepted_expires_at.min(current_expires_at);
     let mut narrowed = accepted.clone();
     match (&mut narrowed, current) {
         (AuthPrincipal::User(accepted), AuthPrincipal::User(current)) => {
@@ -351,18 +389,21 @@ pub async fn revalidate_sensitive_principal_with_scope_matcher(
                 .token_claims
                 .authorization_roles
                 .retain(|role| current.token_claims.authorization_roles.contains(role));
-            accepted.token_claims.expires_at = Some(clamped_expires_at);
+            accepted.token_claims.expires_at = Some(effective_expires_at);
             reconcile_user_assurance(accepted, current);
         }
         (AuthPrincipal::ApiToken(accepted), AuthPrincipal::ApiToken(current)) => {
             accepted
                 .scopes
                 .retain(|scope| scope_matcher.has_scope(&current.scopes, scope));
-            accepted.expires_at = clamped_expires_at;
+            accepted.expires_at = effective_expires_at;
         }
         _ => return Err(AuthError::Forbidden),
     }
-    Ok(narrowed)
+    Ok(RevalidatedPrincipal {
+        principal: narrowed,
+        effective_expires_at,
+    })
 }
 
 fn expired_error_for_principal(principal: &AuthPrincipal) -> AuthError {

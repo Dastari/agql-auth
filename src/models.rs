@@ -7,6 +7,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
+use crate::assurance::{MfaAcceptance, SessionAssurance};
 use crate::claims::{AccessTokenGrantKind, AccessTokenMetadata};
 use crate::config::zeroize_secret;
 use crate::scope_match::ScopeMatch;
@@ -58,6 +59,23 @@ impl AuthUser {
                 AccessTokenGrantKind::Sessionless | AccessTokenGrantKind::SessionBoundDelegation,
             ) => Err(crate::AuthError::Forbidden),
         }
+    }
+
+    /// Returns the session assurance only when it is structurally valid and
+    /// consistent with the session MFA flag and top-level JWT assurance claims
+    /// (`auth_time`, `amr`, `acr`).
+    ///
+    /// Prefer this over reading `self.session.assurance` directly whenever
+    /// bridging into an authorization engine (such as `graphql-orm`) so
+    /// tampered, malformed, or partially rewritten credentials fail closed.
+    pub fn verified_assurance(&self) -> Option<&SessionAssurance> {
+        self.session.assurance.as_ref().filter(|assurance| {
+            assurance.validate().is_ok()
+                && self.session.mfa.satisfied == (assurance.mfa == MfaAcceptance::Satisfied)
+                && self.token_claims.auth_time == Some(assurance.auth_time())
+                && self.token_claims.amr.as_deref() == Some(assurance.methods.as_slice())
+                && self.token_claims.acr.as_deref() == assurance.acr.as_deref()
+        })
     }
 
     /// Returns `true` when the exact required scope is present.
@@ -314,11 +332,19 @@ impl AuthPrincipal {
                 .all(|scope| self.has_scope_with(matcher, scope.as_ref()))
     }
 
-    /// Returns the API-token audience, if this is an API-token principal.
+    /// Returns the verified audience for this principal, when present.
     pub fn audience(&self) -> Option<&str> {
         match self {
-            Self::User(_) => None,
+            Self::User(user) => user.token_claims.audience.as_deref(),
             Self::ApiToken(token) => token.audience.as_deref(),
+        }
+    }
+
+    /// Returns the verified JWT issuer for a user principal, when present.
+    pub fn issuer(&self) -> Option<&str> {
+        match self {
+            Self::User(user) => user.token_claims.issuer.as_deref(),
+            Self::ApiToken(_) => None,
         }
     }
 

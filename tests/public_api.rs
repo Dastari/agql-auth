@@ -272,6 +272,64 @@ fn errors_display_only_public_messages() {
     assert!(!graphql.message.contains("hunter2"));
 }
 
+#[test]
+fn graphql_orm_integration_exports_are_available_through_public_api() {
+    // Authorization-role bounds are exported from both root and prelude.
+    assert_eq!(
+        agql_auth::MAX_ACCESS_TOKEN_AUTHORIZATION_ROLES,
+        MAX_ACCESS_TOKEN_AUTHORIZATION_ROLES
+    );
+    assert_eq!(
+        agql_auth::MAX_ACCESS_TOKEN_AUTHORIZATION_ROLE_LENGTH,
+        MAX_ACCESS_TOKEN_AUTHORIZATION_ROLE_LENGTH
+    );
+
+    // Public type/function surface check for strict context helpers, deadline
+    // revalidation, verified_assurance, and catalogue verification.
+    let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<AuthPrincipal> =
+        principal_from_ctx_strict;
+    let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<Option<AuthPrincipal>> =
+        principal_from_ctx_strict_opt;
+    let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<AuthUser> =
+        auth_user_from_ctx_strict;
+    let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<Option<AuthUser>> =
+        auth_user_from_ctx_strict_opt;
+    let _: fn(&AuthUser) -> Option<&SessionAssurance> = AuthUser::verified_assurance;
+    let _: fn(&AuthPrincipal) -> Option<&str> = AuthPrincipal::issuer;
+    let _: fn(&AuthPrincipal) -> Option<&str> = AuthPrincipal::audience;
+
+    // Catalogue verification via StaticHs256Key using only public API.
+    let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+    let catalogue = RoleScopeCatalogue::new(
+        "v1",
+        [RoleScopeDefinition::new("orders.read")],
+        [RoleScopeGrant::new("viewer", "Viewer", ["orders.read"])],
+    );
+    let claims = RoleScopeCatalogueClaims::new(
+        catalogue.clone(),
+        "https://issuer.test",
+        "router",
+        now.unix_timestamp(),
+        now.unix_timestamp() + 300,
+    );
+    let _ = claims;
+    let resolver = agql_auth::StaticHs256Key::from_secret(SECRET, None).unwrap();
+    let invalid = SignedRoleScopeCatalogue::new(catalogue, "not-a-jwt");
+    let err = invalid.verify_with_key_resolver(
+        &resolver,
+        "https://issuer.test",
+        "router",
+        now,
+        RoleScopeCatalogueValidationOptions::default(),
+    );
+    assert!(err.is_err());
+
+    // RevalidatedPrincipal & revalidate_sensitive_principal_with_deadline are exported.
+    let _ = revalidate_sensitive_principal_with_deadline;
+    let _ = std::any::type_name::<RevalidatedPrincipal>();
+    let _ = std::any::type_name::<VerifiedRoleScopeCatalogue>();
+}
+
 #[derive(Clone)]
 struct PasswordResetRecord {
     user_id: String,

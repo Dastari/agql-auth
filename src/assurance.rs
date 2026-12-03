@@ -475,18 +475,11 @@ impl SessionAssuranceStatus {
                 mfa_satisfied: false,
             };
         };
-        let assurance = user.session.assurance.as_ref().filter(|assurance| {
-            assurance.validate().is_ok()
-                && user.token_claims.auth_time == Some(assurance.auth_time())
-                && user.token_claims.amr.as_ref() == Some(&assurance.methods)
-                && user.token_claims.acr == assurance.acr
-        });
+        let assurance = user.verified_assurance();
         Self {
             authenticated: true,
             authenticated_at: assurance.map(|value| AuthenticatedAt(value.authenticated_at)),
-            mfa_satisfied: assurance.is_some_and(|value| {
-                value.mfa == MfaAcceptance::Satisfied && user.session.mfa.satisfied
-            }),
+            mfa_satisfied: assurance.is_some_and(|value| value.mfa == MfaAcceptance::Satisfied),
         }
     }
 }

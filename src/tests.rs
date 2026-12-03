@@ -20,6 +20,7 @@ mod current_authority;
 mod delegation_reference;
 mod error_display;
 mod grant;
+mod graphql_orm_integration;
 mod graphql_refresh_cookie;
 mod graphql_transport;
 mod guard_edges;
