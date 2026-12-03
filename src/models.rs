@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::claims::{AccessTokenGrantKind, AccessTokenMetadata};
+use crate::config::zeroize_secret;
 use crate::scope_match::ScopeMatch;
 use crate::scopes::{
     has_all_scopes as scopes_include_all, has_any_scope as scopes_include_any,
@@ -44,8 +46,12 @@ impl AuthUser {
     /// an interactive user session.
     ///
     /// Legacy tokens without a classification remain eligible for migration
-    /// compatibility. Newly issued sessionless and delegated grants fail.
+    /// compatibility unless they carry an impersonation/delegation `actor`
+    /// claim. Sessionless, delegated, and actor-bearing grants fail.
     pub fn require_session_management_eligible(&self) -> crate::AuthResult<()> {
+        if self.token_claims.is_delegated() {
+            return Err(crate::AuthError::Forbidden);
+        }
         match self.token_claims.grant_kind {
             None | Some(AccessTokenGrantKind::UserSession) => Ok(()),
             Some(
@@ -316,18 +322,18 @@ impl AuthPrincipal {
         }
     }
 
-    /// Returns the API-token resource type, if this is an API-token principal.
+    /// Returns the principal's resource type binding, if present.
     pub fn resource_type(&self) -> Option<&str> {
         match self {
-            Self::User(_) => None,
+            Self::User(user) => user.token_claims.resource_type.as_deref(),
             Self::ApiToken(token) => token.resource_type.as_deref(),
         }
     }
 
-    /// Returns the API-token resource ID, if this is an API-token principal.
+    /// Returns the principal's resource ID binding, if present.
     pub fn resource_id(&self) -> Option<&str> {
         match self {
-            Self::User(_) => None,
+            Self::User(user) => user.token_claims.resource_id.as_deref(),
             Self::ApiToken(token) => token.resource_id.as_deref(),
         }
     }
@@ -592,7 +598,16 @@ impl fmt::Debug for StoredApiToken {
     }
 }
 
+impl Drop for StoredApiToken {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 impl StoredApiToken {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.token_hash.zeroize();
+    }
     /// Returns `true` when the token has expired.
     pub fn is_expired(&self, now: OffsetDateTime) -> bool {
         self.expires_at <= now
@@ -660,6 +675,18 @@ impl fmt::Debug for IssuedApiToken {
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .finish()
+    }
+}
+
+impl IssuedApiToken {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+impl Drop for IssuedApiToken {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
     }
 }
 
@@ -774,6 +801,18 @@ impl fmt::Debug for StoredUser {
     }
 }
 
+impl StoredUser {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.password_hash.zeroize();
+    }
+}
+
+impl Drop for StoredUser {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 /// Reason a refresh token was revoked.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RefreshTokenRevocationReason {
@@ -874,7 +913,16 @@ impl fmt::Debug for StoredRefreshToken {
     }
 }
 
+impl Drop for StoredRefreshToken {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 impl StoredRefreshToken {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.token_hash.zeroize();
+    }
     /// Returns `true` when the record has expired.
     pub fn is_expired(&self, now: OffsetDateTime) -> bool {
         self.expires_at <= now
@@ -910,6 +958,19 @@ impl fmt::Debug for AuthPayload {
             .field("refresh_token", &"[redacted]")
             .field("refresh_token_expires_at", &self.refresh_token_expires_at)
             .finish()
+    }
+}
+
+impl AuthPayload {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.access_token.zeroize();
+        self.refresh_token.zeroize();
+    }
+}
+
+impl Drop for AuthPayload {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
     }
 }
 
@@ -1035,6 +1096,18 @@ impl fmt::Debug for IssuedPurposeToken {
     }
 }
 
+impl IssuedPurposeToken {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+impl Drop for IssuedPurposeToken {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 /// Validated short-lived purpose token.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VerifiedPurposeToken {
@@ -1081,6 +1154,18 @@ impl fmt::Debug for PasswordResetToken {
             .field("token", &"[redacted]")
             .field("expires_at", &self.expires_at)
             .finish()
+    }
+}
+
+impl PasswordResetToken {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+impl Drop for PasswordResetToken {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
     }
 }
 
@@ -1139,7 +1224,16 @@ impl fmt::Debug for StoredLoginChallenge {
     }
 }
 
+impl Drop for StoredLoginChallenge {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 impl StoredLoginChallenge {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.code_hash.zeroize();
+    }
     /// Returns `true` when the challenge has expired.
     pub fn is_expired(&self, now: OffsetDateTime) -> bool {
         self.expires_at <= now
@@ -1280,6 +1374,18 @@ impl fmt::Debug for IssuedLoginChallenge {
     }
 }
 
+impl IssuedLoginChallenge {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.code.zeroize();
+    }
+}
+
+impl Drop for IssuedLoginChallenge {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 /// Result of a successfully verified login challenge.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VerifiedLoginChallenge {
@@ -1311,6 +1417,19 @@ impl fmt::Debug for TotpSecret {
     }
 }
 
+impl TotpSecret {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.raw_secret.zeroize();
+        self.base32_secret.zeroize();
+    }
+}
+
+impl Drop for TotpSecret {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 /// TOTP provisioning details for authenticator apps.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TotpProvisioning {
@@ -1332,6 +1451,19 @@ impl fmt::Debug for TotpProvisioning {
             .field("secret", &"[redacted]")
             .field("uri", &"[redacted]")
             .finish()
+    }
+}
+
+impl TotpProvisioning {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.secret.zeroize();
+        self.uri.zeroize();
+    }
+}
+
+impl Drop for TotpProvisioning {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
     }
 }
 
@@ -1404,6 +1536,21 @@ impl fmt::Debug for OidcAuthorizationRequest {
     }
 }
 
+impl OidcAuthorizationRequest {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.authorization_url.zeroize();
+        self.state.zeroize();
+        self.nonce.zeroize();
+        zeroize_secret(&mut self.browser_binding);
+    }
+}
+
+impl Drop for OidcAuthorizationRequest {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 /// Host-provided OIDC or OAuth 2.0 callback data.
 ///
 /// `code`, `state`, `iss`, `error` and `error_description` come from the
@@ -1449,7 +1596,18 @@ impl fmt::Debug for OidcCallbackInput {
     }
 }
 
+impl Drop for OidcCallbackInput {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 impl OidcCallbackInput {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        zeroize_secret(&mut self.code);
+        zeroize_secret(&mut self.state);
+        zeroize_secret(&mut self.browser_binding);
+    }
     /// Creates callback input for a successful authorization-code callback.
     pub fn code_and_state(code: impl Into<String>, state: impl Into<String>) -> Self {
         Self {
@@ -1724,7 +1882,19 @@ impl fmt::Debug for OAuthLoginState {
     }
 }
 
+impl Drop for OAuthLoginState {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 impl OAuthLoginState {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.code_verifier.zeroize();
+        self.nonce.zeroize();
+        self.state_hash.zeroize();
+        zeroize_secret(&mut self.browser_binding_hash);
+    }
     /// Returns `true` when the state has expired.
     pub fn is_expired(&self, now: OffsetDateTime) -> bool {
         self.expires_at <= now

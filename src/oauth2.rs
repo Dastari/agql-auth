@@ -15,8 +15,8 @@ use serde_json::Value as JsonValue;
 use time::{Duration, OffsetDateTime};
 
 use crate::client_auth::{
-    ClientJwtAudiences, ClientJwtSigner, TokenEndpointAuthMethod, client_authentication,
-    validate_client_authentication, zeroize_pairs,
+    ClientJwtAudiences, ClientJwtSigner, TokenEndpointAuthMethod, ZeroizingPairs,
+    client_authentication, validate_client_authentication,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::config::{ClientMetadata, OAuthBrowserBinding, OAuthResponseMode, zeroize_secret};
@@ -25,7 +25,8 @@ use crate::oidc::{
     ACCEPT_JSON, OidcHttpClient, ProvisionedExternalUser, append_query,
     ensure_no_reserved_authorization_parameters, generate_oauth_state, generate_pkce_pair,
     hash_oauth_state, is_secure_endpoint_url, is_valid_redirect_uri, new_browser_binding,
-    parse_email_verified, verify_browser_binding, zeroize_json, zeroize_provider_tokens,
+    parse_email_verified, validate_oauth_scopes, verify_browser_binding, zeroize_json,
+    zeroize_provider_tokens,
 };
 use crate::service::AuthService;
 use crate::session::{AuthMethod, SessionContext};
@@ -357,11 +358,6 @@ impl OAuth2ProviderConfig {
                 )
             },
         )?;
-        if self.client_secret.as_deref().is_some_and(str::is_empty) {
-            return Err(AuthError::InvalidConfiguration(
-                "OAuth 2.0 client_secret must not be empty when set".to_string(),
-            ));
-        }
         validate_client_authentication(
             "OAuth 2.0",
             self.token_endpoint_auth_method,
@@ -369,16 +365,7 @@ impl OAuth2ProviderConfig {
             self.client_secret.as_deref(),
             self.client_jwt.as_ref(),
         )?;
-        if self.scopes.iter().any(|scope| {
-            scope.is_empty()
-                || scope
-                    .chars()
-                    .any(|character| character.is_whitespace() || character.is_control())
-        }) {
-            return Err(AuthError::InvalidConfiguration(
-                "OAuth 2.0 scopes must be non-empty tokens without whitespace".to_string(),
-            ));
-        }
+        validate_oauth_scopes("OAuth 2.0", "scopes", &self.scopes)?;
         if self.state_ttl <= Duration::ZERO
             || self.state_ttl > Duration::seconds(crate::MAX_OAUTH_STATE_TTL_SECONDS)
         {
@@ -442,6 +429,14 @@ fn validate_pointer(name: &str, pointer: &str) -> AuthResult<()> {
         return Err(AuthError::InvalidConfiguration(format!(
             "OAuth 2.0 {name} must be a non-root JSON pointer"
         )));
+    }
+    let mut bytes = pointer.as_bytes().iter();
+    while let Some(&byte) = bytes.next() {
+        if byte == b'~' && !matches!(bytes.next(), Some(b'0' | b'1')) {
+            return Err(AuthError::InvalidConfiguration(format!(
+                "OAuth 2.0 {name} contains an invalid RFC 6901 escape sequence"
+            )));
+        }
     }
     Ok(())
 }
@@ -757,18 +752,23 @@ impl OAuth2Provider {
         if input.error.is_some() {
             return Err(AuthError::OAuthProviderError);
         }
-        let code = input.code.filter(|code| !code.is_empty()).ok_or_else(|| {
-            AuthError::OAuthCallback("authorization callback is missing code".to_string())
-        })?;
+        let code = input
+            .code
+            .as_deref()
+            .filter(|code| !code.is_empty())
+            .ok_or_else(|| {
+                AuthError::OAuthCallback("authorization callback is missing code".to_string())
+            })?;
         let raw_state = input
             .state
+            .as_deref()
             .filter(|state| !state.is_empty())
             .ok_or(AuthError::InvalidOAuthState)?;
         let now = self.clock.now();
         let state = state_store
             .consume_oauth_state(
                 &self.config.provider_name,
-                &hash_oauth_state(&raw_state),
+                &hash_oauth_state(raw_state),
                 now,
             )
             .await?
@@ -800,7 +800,7 @@ impl OAuth2Provider {
             }
         }
 
-        let token_response = self.exchange_code(&code, &state).await?;
+        let token_response = self.exchange_code(code, &state).await?;
         let profile = self.fetch_profile(&token_response.access_token).await?;
         Ok(OAuth2CallbackOutcome {
             state,
@@ -941,13 +941,13 @@ impl OAuth2Provider {
         .map_err(|_| {
             AuthError::OAuthTokenExchange("client authentication could not be prepared".to_string())
         })?;
-        let mut form = vec![
+        let mut form = ZeroizingPairs::new(vec![
             ("grant_type".to_string(), "authorization_code".to_string()),
             ("code".to_string(), code.to_string()),
             ("redirect_uri".to_string(), state.redirect_uri.clone()),
             ("code_verifier".to_string(), state.code_verifier.clone()),
-        ];
-        form.extend(authentication.form);
+        ]);
+        form.extend_from(authentication.form);
         let mut headers = authentication.headers;
         headers.push((ACCEPT_JSON.0.to_string(), ACCEPT_JSON.1.to_string()));
 
@@ -955,8 +955,8 @@ impl OAuth2Provider {
             .http_client
             .post_form_json_with_headers(&self.config.token_endpoint, &headers, &form)
             .await;
-        zeroize_pairs(&mut headers);
-        zeroize_pairs(&mut form);
+        drop(headers);
+        drop(form);
         let mut raw = response.map_err(|_| {
             AuthError::OAuthTokenExchange("provider token endpoint request failed".to_string())
         })?;
@@ -991,10 +991,15 @@ impl OAuth2Provider {
         let access_token = object
             .get("access_token")
             .and_then(JsonValue::as_str)
-            .filter(|token| !token.is_empty())
+            .filter(|token| {
+                !token.is_empty()
+                    && !token
+                        .chars()
+                        .any(|character| character.is_whitespace() || character.is_control())
+            })
             .ok_or_else(|| {
                 AuthError::OAuthTokenExchange(
-                    "provider token response is missing access_token".to_string(),
+                    "provider token response is missing a valid access_token".to_string(),
                 )
             })?
             .to_string();
@@ -1128,15 +1133,15 @@ impl OAuth2Provider {
     }
 
     async fn bearer_get(&self, url: &str, access_token: &str) -> AuthResult<JsonValue> {
-        let mut headers = [
+        let headers = ZeroizingPairs::new(vec![
             (
                 "Authorization".to_string(),
                 format!("Bearer {access_token}"),
             ),
             (ACCEPT_JSON.0.to_string(), ACCEPT_JSON.1.to_string()),
-        ];
+        ]);
         let response = self.http_client.get_json_with_headers(url, &headers).await;
-        zeroize_pairs(&mut headers);
+        drop(headers);
         response
             .map_err(|_| AuthError::OAuthUserInfo("provider profile request failed".to_string()))
     }
@@ -1148,7 +1153,7 @@ fn profile_subject(raw: &JsonValue, pointer: &str) -> AuthResult<String> {
         Some(JsonValue::Number(number)) if number.is_i64() || number.is_u64() => number.to_string(),
         _ => return Err(AuthError::OAuthMissingSubject),
     };
-    if subject.is_empty()
+    if subject.trim().is_empty()
         || subject.len() > MAX_OAUTH2_SUBJECT_LENGTH
         || subject.chars().any(char::is_control)
     {
@@ -1160,6 +1165,10 @@ fn profile_subject(raw: &JsonValue, pointer: &str) -> AuthResult<String> {
 fn pointer_string(raw: &JsonValue, pointer: &str, max_length: usize) -> Option<String> {
     raw.pointer(pointer)
         .and_then(JsonValue::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= max_length)
+        .filter(|value| {
+            !value.trim().is_empty()
+                && value.len() <= max_length
+                && !value.chars().any(char::is_control)
+        })
         .map(str::to_string)
 }

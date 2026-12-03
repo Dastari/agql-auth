@@ -30,7 +30,11 @@ let user = users.find_user_by_principal(&verified.principal).await?
     .ok_or(AuthError::InvalidCredentials)?;
 if user.disabled { return Err(AuthError::UserDisabled); }
 let payload = auth.issue_verified_user_session_with_scopes(
-    user.id, user.roles, user.scopes, AuthMethod::EmailCode, metadata,
+    user.id.clone(),
+    user.roles.clone(),
+    user.scopes.clone(),
+    AuthMethod::EmailCode,
+    metadata,
 ).await?;
 ```
 

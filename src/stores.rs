@@ -122,18 +122,6 @@ pub trait RefreshTokenStore: Send + Sync {
         reason: RefreshTokenRevocationReason,
     ) -> AuthResult<u64>;
 
-    /// Records metadata for a refresh-token use outside the rotation path.
-    ///
-    /// [`RefreshTokenStore::rotate_refresh_token`] handles use metadata during
-    /// refresh rotation.
-    async fn touch_refresh_token(
-        &self,
-        token_id: Uuid,
-        used_at: OffsetDateTime,
-        ip_address: Option<String>,
-        user_agent: Option<String>,
-    ) -> AuthResult<()>;
-
     /// Atomically replaces one refresh token with a new token record.
     ///
     /// Implementations must perform the full operation as one all-or-nothing
@@ -241,26 +229,49 @@ pub use crate::memory_rate_limit::MemoryAuthRateLimitStore;
 /// Every reset token the crate issues has a record here; a token without one
 /// can never be consumed.
 pub trait PasswordResetTokenStore: Send + Sync {
-    /// Inserts a password-reset token ID with its owning user and expiry.
+    /// Atomically invalidates every existing unconsumed, uninvalidated reset
+    /// token of `user_id` and inserts the new reset token ID, returning how
+    /// many prior tokens were invalidated.
     ///
-    /// Persist `user_id` with the record; sibling invalidation selects by it.
-    async fn insert_password_reset_token(
+    /// Persist `user_id` and `expires_at` with the new record. Both steps must
+    /// run in one atomic transaction serialized per `user_id` so concurrent
+    /// issuances for the same user cannot mutually invalidate each other or
+    /// leave multiple live tokens, and a partial failure leaves no orphan
+    /// token:
+    ///
+    /// ```sql
+    /// BEGIN;
+    /// -- Serialize per user_id (e.g. SELECT ... FOR UPDATE on the user row,
+    /// -- an advisory lock, or SQLite BEGIN IMMEDIATE).
+    /// UPDATE password_reset_tokens SET invalidated_at = ?
+    /// WHERE user_id = ? AND consumed_at IS NULL AND invalidated_at IS NULL;
+    /// INSERT INTO password_reset_tokens (id, user_id, expires_at)
+    /// VALUES (?, ?, ?);
+    /// COMMIT;
+    /// ```
+    ///
+    /// A partial unique index on `(user_id) WHERE consumed_at IS NULL AND
+    /// invalidated_at IS NULL` enforces at most one live token per user at the
+    /// database level.
+    async fn replace_password_reset_token(
         &self,
         token_id: Uuid,
         user_id: &str,
         expires_at: OffsetDateTime,
-    ) -> AuthResult<()>;
+        issued_at: OffsetDateTime,
+    ) -> AuthResult<u64>;
 
     /// Consumes a password-reset token exactly once.
     ///
-    /// Must atomically require an existing record that is neither consumed nor
-    /// invalidated, then mark it consumed. Return `true` only for the first
-    /// successful consume operation, and `false` for a missing, consumed or
-    /// invalidated record, for example:
+    /// Must atomically require an existing record that is neither consumed,
+    /// invalidated, nor expired, then mark it consumed. Return `true` only for
+    /// the first successful consume operation, and `false` for a missing,
+    /// consumed, invalidated, or expired record, for example:
     ///
     /// ```sql
     /// UPDATE password_reset_tokens SET consumed_at = ?
-    /// WHERE id = ? AND consumed_at IS NULL AND invalidated_at IS NULL;
+    /// WHERE id = ? AND consumed_at IS NULL AND invalidated_at IS NULL
+    ///   AND expires_at > ?;
     /// -- true exactly when one row changed
     /// ```
     async fn consume_password_reset_token(
@@ -272,8 +283,8 @@ pub trait PasswordResetTokenStore: Send + Sync {
     /// Invalidates every unconsumed reset token of `user_id`, except
     /// `keep_token_id` when given, and returns how many it changed.
     ///
-    /// Called after issuing a new token (keeping that one) and after a token is
-    /// consumed (keeping none). Afterwards
+    /// Called after a token is consumed (keeping none), and available to hosts
+    /// invalidating outstanding reset tokens directly. Afterwards
     /// [`Self::consume_password_reset_token`] must return `false` for every
     /// invalidated token. Return `Err` if this cannot be done; never succeed
     /// without invalidating. One statement is enough:
@@ -363,8 +374,9 @@ pub trait OAuthStateStore: Send + Sync {
     ///   AND state_hash = ?
     ///   AND consumed_at IS NULL
     /// RETURNING provider_name, state_hash, nonce, code_verifier, redirect_uri,
-    ///           scopes, authorization_policy, response_mode, created_at,
-    ///           expires_at, NULL AS consumed_at;
+    ///           scopes, authorization_policy, response_mode,
+    ///           browser_binding_hash, created_at, expires_at,
+    ///           NULL AS consumed_at;
     /// ```
     async fn consume_oauth_state(
         &self,

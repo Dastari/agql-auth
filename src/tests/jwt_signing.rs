@@ -208,23 +208,30 @@ fn hs256_accepts_32_byte_secret() {
 }
 
 #[tokio::test]
-async fn legacy_jwt_secret_field_no_longer_overrides_signing_config() {
+async fn set_jwt_signing_updates_single_authoritative_signing_config() {
     let mut config = AuthConfig::with_hs256_secret(TEST_HS256_SECRET);
-    config.jwt_secret = OTHER_HS256_SECRET.to_string();
+    config.set_jwt_signing(JwtSigningConfig::Hs256 {
+        secret: OTHER_HS256_SECRET.to_string(),
+    });
+    let diagnostics = format!("{config:?}");
+    assert!(!diagnostics.contains("jwt_secret"));
+    assert!(!diagnostics.contains(TEST_HS256_SECRET));
+    assert!(!diagnostics.contains(OTHER_HS256_SECRET));
+
     let auth = auth_service(config);
     let payload = auth
         .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
         .await
         .unwrap();
 
-    let expected_secret_verifier = auth_service(AuthConfig::new(TEST_HS256_SECRET));
-    expected_secret_verifier
+    let updated_secret_verifier = auth_service(AuthConfig::new(OTHER_HS256_SECRET));
+    updated_secret_verifier
         .authenticate_access_token(&payload.access_token)
         .unwrap();
 
-    let legacy_field_verifier = auth_service(AuthConfig::new(OTHER_HS256_SECRET));
+    let previous_secret_verifier = auth_service(AuthConfig::new(TEST_HS256_SECRET));
     assert!(matches!(
-        legacy_field_verifier
+        previous_secret_verifier
             .authenticate_access_token(&payload.access_token)
             .unwrap_err(),
         AuthError::InvalidAccessToken
@@ -383,7 +390,17 @@ async fn populated_optional_access_token_metadata_serializes_and_round_trips() {
     assert_eq!(claims["correlation_id"], "correlation-1");
     assert!(claims.get("nbf").is_none());
 
-    let decoded = auth.authenticate_access_token(&grant.access_token).unwrap();
+    assert!(matches!(
+        auth.authenticate_access_token(&grant.access_token),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    let decoded = auth
+        .authenticate_access_token_with_confirmation(
+            &grant.access_token,
+            &PresentedConfirmation::certificate_thumbprint("certificate-thumbprint")
+                .with_jwk_thumbprint("jwk-thumbprint"),
+        )
+        .unwrap();
     assert_eq!(decoded.session.assurance, Some(assurance));
     assert_eq!(decoded.token_claims.tenant_id.as_deref(), Some("tenant-1"));
     assert_eq!(
