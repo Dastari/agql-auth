@@ -65,10 +65,6 @@ lanes and the protected release gate when maintaining workflows, following
    additive consumers and resolved-graph assertions in
    [GraphQL feature selection](graphql-features.md).
 6. Review the diff, open a PR, and merge after CI succeeds. Do not tag locally.
-   On Gema's shared host, launch every compiling Cargo command, including
-   installation, rustdoc and SemVer checks, through
-   `/home/toby/projects/gema-2026/scripts/run-cargo-bounded.sh`, with an explicit
-   disk-backed `CARGO_TARGET_DIR=/home/toby/.gema/cargo-target/agql-auth`.
 
 The first release stays 0.19.0 if the preparation only changes release machinery,
 lockfile and documentation. Its commit is the merged workflow commit, not the
@@ -105,7 +101,7 @@ Toby dispatches `release.yml` as `Dastari`, from `main`, supplying `version`
 `breaking` defaults to `false`, and then any cargo-semver-checks failure blocks
 publication. Set it to `true` only for a release that declares breaking changes.
 The guard then runs `python3 scripts/release.py check-breaking`, which requires the
-next breaking version after the last tag (`0.y+1.0` before 1.0, `x+1.0.0` after),
+next breaking version after the last tag (`0.y+1.0` or `1.0.0` before 1.0, `x+1.0.0` after),
 a `### Breaking changes` section in the top changelog entry, and a `MIGRATION.md`
 section naming the version. The SemVer job still runs every lint and uploads its
 report as the `semver-report` artifact, but its findings no longer block the

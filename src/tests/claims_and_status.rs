@@ -299,10 +299,69 @@ fn rotating_jwks_supports_unknown_kid_cooldown_and_replace() {
 }
 
 #[test]
+fn validator_session_management_bearer_rejects_actor_impersonation_tokens() {
+    let now = OffsetDateTime::now_utc();
+    let validator = AccessTokenValidator::builder()
+        .issuer("agql-auth")
+        .audience("agql-auth-clients")
+        .rs256_public_pem(RSA_PUBLIC_KEY_A)
+        .key_id("auth-key-1")
+        .build()
+        .unwrap();
+
+    for grant_kind in [None, Some("user_session")] {
+        let mut claims = json!({
+            "typ": "access",
+            "purpose": "access_token",
+            "sub": "user-1",
+            "sid": Uuid::new_v4().to_string(),
+            "roles": ["Editor"],
+            "iss": "agql-auth",
+            "aud": "agql-auth-clients",
+            "exp": (now + Duration::minutes(15)).unix_timestamp(),
+            "iat": now.unix_timestamp(),
+            "jti": "jti-actor",
+            "actor": { "sub": "support-admin" },
+        });
+        if let Some(kind) = grant_kind {
+            claims["grant_kind"] = json!(kind);
+        }
+        let token = encode_rs256(claims);
+        let bearer = format!("Bearer {token}");
+        let authenticated = validator.authenticate_bearer(&bearer).unwrap();
+        assert!(authenticated.token_claims.is_delegated());
+        assert!(matches!(
+            validator.authenticate_session_management_bearer(&bearer),
+            Err(AuthError::Forbidden)
+        ));
+    }
+
+    let ordinary = encode_rs256(json!({
+        "typ": "access",
+        "purpose": "access_token",
+        "sub": "user-1",
+        "sid": Uuid::new_v4().to_string(),
+        "roles": ["Editor"],
+        "iss": "agql-auth",
+        "aud": "agql-auth-clients",
+        "exp": (now + Duration::minutes(15)).unix_timestamp(),
+        "iat": now.unix_timestamp(),
+        "jti": "jti-ordinary",
+        "grant_kind": "user_session",
+    }));
+    assert!(
+        validator
+            .authenticate_session_management_bearer(&format!("Bearer {ordinary}"))
+            .is_ok()
+    );
+}
+
+#[test]
 fn reauthorization_deadline_uses_token_expiry_and_policy() {
     let now = OffsetDateTime::now_utc();
     let policy = ReauthorizationPolicy {
-        min_interval: Duration::minutes(1),
+        min_interval: Duration::seconds(10),
+        max_interval: Duration::minutes(1),
         lifetime_fraction: 0.5,
         max_connection_ttl: Some(Duration::hours(1)),
         failure_mode: StatusCheckFailureMode::FailClosed,
@@ -312,8 +371,20 @@ fn reauthorization_deadline_uses_token_expiry_and_policy() {
         ..AccessTokenMetadata::default()
     };
     let deadline = policy.next_deadline(now, &metadata, now);
-    assert!(deadline >= now + Duration::minutes(1));
-    assert!(deadline <= now + Duration::minutes(5) + Duration::seconds(1));
+    assert_eq!(deadline, now + Duration::minutes(1));
+
+    // When max_interval is wider than remaining * lifetime_fraction, the fraction governs.
+    let wider_policy = ReauthorizationPolicy {
+        min_interval: Duration::seconds(10),
+        max_interval: Duration::minutes(10),
+        lifetime_fraction: 0.5,
+        max_connection_ttl: Some(Duration::hours(1)),
+        failure_mode: StatusCheckFailureMode::FailClosed,
+    };
+    assert_eq!(
+        wider_policy.next_deadline(now, &metadata, now),
+        now + Duration::minutes(5)
+    );
 }
 
 #[tokio::test]

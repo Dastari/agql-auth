@@ -978,7 +978,7 @@ async fn rate_limit_flows_avoid_redundant_store_round_trips() {
         .unwrap();
     assert_eq!(rate_store.counts(), (2, 1, 1));
 
-    // Password reset consumption: 2 reads (client + principal), 0 CAS writes, 1 clear.
+    // Password reset consumption: 2 reads (client + principal), 1 seeded CAS write (principal), 1 clear.
     let reset_store = MemoryPasswordResetStore::default();
     let reset = service
         .issue_password_reset_token(&reset_store, "user-1")
@@ -989,7 +989,7 @@ async fn rate_limit_flows_avoid_redundant_store_round_trips() {
         .consume_password_reset_token_with_metadata(&reset_store, &reset.token, meta.clone())
         .await
         .unwrap();
-    assert_eq!(rate_store.counts(), (2, 0, 1));
+    assert_eq!(rate_store.counts(), (2, 1, 1));
 
     // Replayed password reset consumption: 2 reads (client + principal), 2 seeded CAS writes.
     rate_store.reset();

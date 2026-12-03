@@ -43,6 +43,7 @@ async fn access_token(auth: &AuthService<MemoryUserStore, MemoryRefreshTokenStor
         .await
         .unwrap()
         .access_token
+        .clone()
 }
 
 fn jwks_keys(auth: &AuthService<MemoryUserStore, MemoryRefreshTokenStore>) -> Vec<JsonValue> {
@@ -401,13 +402,15 @@ async fn issuer_previous_verification_keys_allow_rotation_overlap() {
             Duration::minutes(5),
         ))
         .unwrap()
-        .token;
+        .token
+        .clone();
     let reset_store = crate::tests::MemoryPasswordResetStore::default();
     let old_reset = old
         .issue_password_reset_token(&reset_store, "user-1")
         .await
         .unwrap()
-        .token;
+        .token
+        .clone();
 
     let rotated = service(
         AuthConfig::with_rs256_pem(RSA_PRIVATE_KEY_B, RSA_PUBLIC_KEY_B, "auth-key-2")
@@ -507,4 +510,374 @@ fn previous_verification_keys_are_validated() {
         build(too_many),
         Err(AuthError::InvalidConfiguration(_))
     ));
+}
+
+// Test-only 1024-bit RSA key pair used strictly to verify rejection of weak RSA keys.
+const WEAK_RSA_1024_PRIVATE_KEY: &str = r#"-----BEGIN RSA PRIVATE KEY-----
+MIICWwIBAAKBgQDioCKCPeljJJUzzkv1Y/VJHy5f8bukAKTVtN5g7e6O9avF2Zmn
+8htCtSl4Rbo74IFcOxCX93TxqJnZw/mwd0t2G4A0QK+A3owgRdO3t+VVtfbZNsJo
+kfyGc/qI2ZjF2Jf7HxbC7W6BOfEfuQQx8oteAG77RUVEsxsaJ8tFPlv4twIDAQAB
+AoGAHfP4W6p/LGFrbvt3QqnBg7ahVIEIwfZr0usi8UDBZRfHalEGZBI11C1Jm+Hr
+aXqU3nHYEZ3dUQttukCSweYijOwCcsJ9uGGOUIJX3jBxBZrO42CxLx5ehBhJIMUa
+dpYjf8ErvC1l/UL7p8xAM5/y4DDfAzDzMq0LFAvesIVlWGECQQD6BCgYa80fpEVT
+1BUSLRzGZ6qO28g3EaVHYUopoYyHWhoJ9jx2THpPEmqVZzNSchQ4/xJlk35VcXH9
+N01mW8b5AkEA6Ayp8yutnqu9Xxoo0KfoMsBa8NMRJdlAX+2P1jtTizmRRBMRVmG6
+DB7+rFTx2nvCXk5kpg1JSN0bwUiXyh05LwJAaByxAbJqgeGrSQRJHf+ROwHSYZke
+X+hGNlpKQtnWJkscCsfyV6TzTdgycDLAiXWd/Doj1A6+jiAmwrZz0csoKQJAALRh
+I7rjORMebRaAPznzS4wn+ok5iRrixifLgwQFGewf08wXBmMflH/XmCBd56LukSi9
+x39M1KrPNcQJqfRywwJAKjjZh5Bz4wh/8RSUoxcNk5Mv6SEBgFTKyVCMcVfNtYvW
+oB41aheLMJOu/xnMxaypid0u6NSmGzhhc2AzSMftBQ==
+-----END RSA PRIVATE KEY-----"#;
+
+const WEAK_RSA_1024_PUBLIC_KEY: &str = r#"-----BEGIN PUBLIC KEY-----
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDioCKCPeljJJUzzkv1Y/VJHy5f
+8bukAKTVtN5g7e6O9avF2Zmn8htCtSl4Rbo74IFcOxCX93TxqJnZw/mwd0t2G4A0
+QK+A3owgRdO3t+VVtfbZNsJokfyGc/qI2ZjF2Jf7HxbC7W6BOfEfuQQx8oteAG77
+RUVEsxsaJ8tFPlv4twIDAQAB
+-----END PUBLIC KEY-----"#;
+
+#[test]
+fn static_hs256_and_rs256_keys_enforce_kid_pin_and_reject_blank_kids() {
+    // Blank / whitespace kids are rejected at construction time.
+    for blank in ["", " ", "   \t\n"] {
+        assert!(matches!(
+            StaticRs256Key::from_pem(RSA_PUBLIC_KEY_A, Some(blank.to_string())),
+            Err(AuthError::InvalidConfiguration(_))
+        ));
+        assert!(matches!(
+            StaticHs256Key::from_secret(TEST_HS256_SECRET, Some(blank.to_string())),
+            Err(AuthError::InvalidConfiguration(_))
+        ));
+    }
+
+    // StaticHs256Key with configured kid rejects missing kid (matching StaticRs256Key).
+    let hs_pinned =
+        StaticHs256Key::from_secret(TEST_HS256_SECRET, Some("hs-1".to_string())).unwrap();
+    assert!(hs_pinned.resolve(Some("hs-1")).is_ok());
+    assert!(matches!(
+        hs_pinned.resolve(Some("hs-other")),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        hs_pinned.resolve(None),
+        Err(AuthError::InvalidAccessToken)
+    ));
+
+    // End-to-end validator with pinned StaticHs256Key rejects tokens without kid.
+    let validator = validator_builder()
+        .key_resolver(Arc::new(hs_pinned))
+        .accept_hs256(true)
+        .build()
+        .unwrap();
+    let no_kid_token = sign(
+        header(Algorithm::HS256, None),
+        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+    );
+    assert!(matches!(
+        validator.authenticate_access_token(&no_kid_token),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    let with_kid_token = sign(
+        header(Algorithm::HS256, Some("hs-1")),
+        &EncodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+    );
+    assert_eq!(
+        validator
+            .authenticate_access_token(&with_kid_token)
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+
+    // Pinned StaticHs256Key without accept_hs256 is refused at build time even without key_id pin.
+    let hs_pinned_for_gate =
+        Arc::new(StaticHs256Key::from_secret(TEST_HS256_SECRET, Some("hs-1".to_string())).unwrap());
+    assert!(matches!(
+        validator_builder().key_resolver(hs_pinned_for_gate).build(),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+}
+
+#[test]
+fn static_jwks_enforces_key_ops_and_rejects_whitespace_kid() {
+    let rsa = issuer(RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A, "sig-key-1");
+    let rsa_key = jwks_keys(&rsa)[0].clone();
+
+    // Encryption key without `use: "enc"` but with `key_ops: ["encrypt"]` is skipped cleanly.
+    let mut enc_only_ops = rsa_key.clone();
+    enc_only_ops.as_object_mut().unwrap().remove("use");
+    enc_only_ops
+        .as_object_mut()
+        .unwrap()
+        .insert("kid".to_string(), json!("enc-key-1"));
+    enc_only_ops
+        .as_object_mut()
+        .unwrap()
+        .insert("key_ops".to_string(), json!(["encrypt"]));
+
+    let mut sign_without_verify = rsa_key.clone();
+    sign_without_verify.as_object_mut().unwrap().remove("use");
+    sign_without_verify
+        .as_object_mut()
+        .unwrap()
+        .insert("kid".to_string(), json!("sign-only-1"));
+    sign_without_verify
+        .as_object_mut()
+        .unwrap()
+        .insert("key_ops".to_string(), json!(["sign"]));
+
+    let mut empty_ops = rsa_key.clone();
+    empty_ops
+        .as_object_mut()
+        .unwrap()
+        .insert("kid".to_string(), json!("empty-ops-1"));
+    empty_ops
+        .as_object_mut()
+        .unwrap()
+        .insert("key_ops".to_string(), json!([]));
+
+    let mut verify_ops = rsa_key.clone();
+    verify_ops.as_object_mut().unwrap().remove("use");
+    verify_ops
+        .as_object_mut()
+        .unwrap()
+        .insert("kid".to_string(), json!("verify-key-1"));
+    verify_ops
+        .as_object_mut()
+        .unwrap()
+        .insert("key_ops".to_string(), json!(["sign", "verify"]));
+
+    // Mixed document keeps only keys with absent key_ops or `verify`, and skips the rest.
+    let mixed = json!({
+        "keys": [rsa_key.clone(), enc_only_ops.clone(), sign_without_verify.clone(), empty_ops.clone(), verify_ops]
+    })
+    .to_string();
+    let set = StaticJwksKeySet::from_jwks_json(&mixed).unwrap();
+    assert!(set.resolve(Some("sig-key-1")).is_ok());
+    assert!(set.resolve(Some("verify-key-1")).is_ok());
+    assert!(set.resolve(Some("enc-key-1")).is_err());
+    assert!(set.resolve(Some("sign-only-1")).is_err());
+    assert!(set.resolve(Some("empty-ops-1")).is_err());
+
+    // Document with only non-verify `key_ops` has no signing keys.
+    let no_verify_doc =
+        json!({ "keys": [enc_only_ops, sign_without_verify, empty_ops] }).to_string();
+    assert!(matches!(
+        StaticJwksKeySet::from_jwks_json(&no_verify_doc),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+
+    // Whitespace-only `kid` is rejected.
+    for blank in ["", "   ", "\t\n"] {
+        let mut blank_kid = rsa_key.clone();
+        blank_kid
+            .as_object_mut()
+            .unwrap()
+            .insert("kid".to_string(), json!(blank));
+        let doc = json!({ "keys": [blank_kid] }).to_string();
+        assert!(
+            matches!(
+                StaticJwksKeySet::from_jwks_json(&doc),
+                Err(AuthError::InvalidConfiguration(_))
+            ),
+            "blank kid {blank:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn weak_rsa_keys_under_2048_bits_are_rejected_everywhere() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    // AuthService rejects weak 1024-bit primary RSA signing key.
+    assert!(matches!(
+        AuthService::new(
+            AuthConfig::with_rs256_pem(
+                WEAK_RSA_1024_PRIVATE_KEY,
+                WEAK_RSA_1024_PUBLIC_KEY,
+                "weak-1",
+            ),
+            Arc::new(MemoryUserStore::default()),
+            Arc::new(MemoryRefreshTokenStore::default()),
+        ),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+
+    // AuthService rejects weak 1024-bit previous verification key.
+    assert!(matches!(
+        AuthService::new(
+            AuthConfig::with_rs256_pem(RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A, "auth-key-1")
+                .with_previous_verification_key("weak-prev", WEAK_RSA_1024_PUBLIC_KEY),
+            Arc::new(MemoryUserStore::default()),
+            Arc::new(MemoryRefreshTokenStore::default()),
+        ),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+
+    // StaticRs256Key and AccessTokenValidator reject weak 1024-bit public PEM.
+    assert!(matches!(
+        StaticRs256Key::from_pem(WEAK_RSA_1024_PUBLIC_KEY, Some("weak-1".to_string())),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+    assert!(matches!(
+        validator_builder()
+            .rs256_public_pem(WEAK_RSA_1024_PUBLIC_KEY)
+            .build(),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+
+    // StaticJwksKeySet rejects weak 1024-bit RSA JWK and zero-padded 256-byte weak modulus.
+    let weak_key = DecodingKey::from_rsa_pem(WEAK_RSA_1024_PUBLIC_KEY.as_bytes()).unwrap();
+    let weak_jwk =
+        jsonwebtoken::jwk::Jwk::from_decoding_key(&weak_key, Some(Algorithm::RS256)).unwrap();
+    let jsonwebtoken::jwk::AlgorithmParameters::RSA(rsa_params) = &weak_jwk.algorithm else {
+        panic!("expected RSA JWK");
+    };
+    let weak_jwks = json!({
+        "keys": [{
+            "kty": "RSA",
+            "use": "sig",
+            "alg": "RS256",
+            "kid": "weak-1",
+            "n": rsa_params.n,
+            "e": rsa_params.e,
+        }]
+    })
+    .to_string();
+    assert!(matches!(
+        StaticJwksKeySet::from_jwks_json(&weak_jwks),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+
+    let raw_n = URL_SAFE_NO_PAD.decode(&rsa_params.n).unwrap();
+    let mut padded_n = vec![0u8; 256 - raw_n.len()];
+    padded_n.extend_from_slice(&raw_n);
+    let padded_jwks = json!({
+        "keys": [{
+            "kty": "RSA",
+            "use": "sig",
+            "alg": "RS256",
+            "kid": "weak-padded",
+            "n": URL_SAFE_NO_PAD.encode(&padded_n),
+            "e": rsa_params.e,
+        }]
+    })
+    .to_string();
+    assert!(matches!(
+        StaticJwksKeySet::from_jwks_json(&padded_jwks),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+}
+
+#[test]
+fn validator_builder_rejects_silent_fallbacks_and_handles_non_rs256_resolvers() {
+    // Explicit empty allowed_algorithms fails fast with InvalidConfiguration.
+    assert!(matches!(
+        validator_builder()
+            .rs256_public_pem(RSA_PUBLIC_KEY_A)
+            .allowed_algorithms([])
+            .build(),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+
+    // Configuring both key_resolver and static key material fails fast.
+    let static_resolver = Arc::new(StaticRs256Key::from_pem(RSA_PUBLIC_KEY_A, None).unwrap());
+    let jwks = issuer(RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A, "auth-key-1")
+        .jwks()
+        .unwrap()
+        .to_string();
+    assert!(matches!(
+        validator_builder()
+            .key_resolver(static_resolver.clone())
+            .rs256_public_pem(RSA_PUBLIC_KEY_A)
+            .build(),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+    assert!(matches!(
+        validator_builder()
+            .key_resolver(static_resolver.clone())
+            .jwks_json(jwks)
+            .build(),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+    assert!(matches!(
+        validator_builder()
+            .key_resolver(static_resolver)
+            .hs256_secret(TEST_HS256_SECRET)
+            .accept_hs256(true)
+            .build(),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+
+    // ES256 StaticJwksKeySet / RotatingJwksKeySet works without explicit allowed_algorithms
+    // (does not silently fall back to RS256 when resolve(None) fails).
+    let ec_jwks = json!({
+        "keys": [{
+            "kty": "EC",
+            "crv": "P-256",
+            "use": "sig",
+            "kid": "ec-key-1",
+            "x": EC_X,
+            "y": EC_Y,
+        }]
+    })
+    .to_string();
+    let ec_token = sign(
+        header(Algorithm::ES256, Some("ec-key-1")),
+        &EncodingKey::from_ec_pem(EC_PRIVATE_KEY_PKCS8.as_bytes()).unwrap(),
+    );
+    let static_ec = Arc::new(StaticJwksKeySet::from_jwks_json(&ec_jwks).unwrap());
+    let ec_from_resolver = validator_builder().key_resolver(static_ec).build().unwrap();
+    assert_eq!(
+        ec_from_resolver
+            .authenticate_access_token(&ec_token)
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+    let rotating_ec =
+        Arc::new(RotatingJwksKeySet::new(&ec_jwks, KeyRefreshPolicy::default()).unwrap());
+    let ec_from_rotating = validator_builder()
+        .key_resolver(rotating_ec)
+        .build()
+        .unwrap();
+    assert_eq!(
+        ec_from_rotating
+            .authenticate_access_token(&ec_token)
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+
+    // A custom resolver that cannot be probed without a kid requires explicit allowed_algorithms
+    // instead of silently guessing RS256.
+    #[derive(Debug)]
+    struct KidRequiredEcResolver {
+        inner: StaticJwksKeySet,
+    }
+    impl AccessTokenKeyResolver for KidRequiredEcResolver {
+        fn resolve(&self, kid: Option<&str>) -> AuthResult<ResolvedKey> {
+            self.inner.resolve(kid)
+        }
+    }
+    let custom = Arc::new(KidRequiredEcResolver {
+        inner: StaticJwksKeySet::from_jwks_json(&ec_jwks).unwrap(),
+    });
+    assert!(matches!(
+        validator_builder().key_resolver(custom.clone()).build(),
+        Err(AuthError::InvalidConfiguration(_))
+    ));
+    let explicit_custom = validator_builder()
+        .key_resolver(custom)
+        .allowed_algorithms([Algorithm::ES256])
+        .build()
+        .unwrap();
+    assert_eq!(
+        explicit_custom
+            .authenticate_access_token(&ec_token)
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
 }

@@ -34,7 +34,6 @@ Important refresh-token behavior:
   for `AuthService::revoke_user_sessions`. It is required and has no default, so
   a store cannot appear to support it without doing it. Return the number of
   tokens revoked and index `user_id`.
-- `touch_refresh_token` records use metadata outside refresh rotation.
 - `rotate_refresh_token` atomically revokes the current token and inserts the
   replacement during refresh.
 
@@ -282,14 +281,38 @@ let verified = auth
     .await?;
 ```
 
+`replace_password_reset_token` must invalidate the user's prior unconsumed,
+uninvalidated reset tokens and insert the new record in one atomic transaction
+serialized per `user_id`, returning the count of invalidated prior tokens. This
+prevents concurrent issuances from mutually invalidating each other or leaving
+orphan live tokens on partial failure. A partial unique index on
+`(user_id) WHERE consumed_at IS NULL AND invalidated_at IS NULL` enforces at
+most one live token per user at the database level:
+
+```sql
+BEGIN;
+-- Serialize per user_id (e.g. SELECT ... FOR UPDATE on the user row,
+-- an advisory lock, or SQLite BEGIN IMMEDIATE).
+UPDATE password_reset_tokens SET invalidated_at = ?
+WHERE user_id = ? AND consumed_at IS NULL AND invalidated_at IS NULL;
+INSERT INTO password_reset_tokens (id, user_id, expires_at)
+VALUES (?, ?, ?);
+COMMIT;
+```
+
 `consume_password_reset_token` must be atomic. If two requests try to consume
 the same token ID, exactly one may return `true`. It must return `false` for a
-missing, consumed or invalidated record.
+missing, consumed, invalidated, or expired record:
 
-Persist the `user_id` passed to `insert_password_reset_token`.
-`invalidate_password_reset_tokens_for_user` is required: the service calls it
-after issuing a token (keeping the new one) and after consuming one (keeping
-none). It must mark every other unconsumed token of that user invalidated, or
+```sql
+UPDATE password_reset_tokens SET consumed_at = ?
+WHERE id = ? AND consumed_at IS NULL AND invalidated_at IS NULL
+  AND expires_at > ?;
+```
+
+`invalidate_password_reset_tokens_for_user` is called after a token is consumed
+(keeping none) and is available to hosts invalidating outstanding reset tokens
+directly. It must mark every other unconsumed token of that user invalidated, or
 return `Err`; it must never succeed without doing so.
 
 ```sql

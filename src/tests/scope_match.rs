@@ -351,6 +351,116 @@ fn bare_wildcard_exact_only_pattern_is_rejected() {
     );
 }
 
+#[test]
+fn interior_and_trailing_wildcards_work_for_grants_and_exact_only_patterns() {
+    let matcher = HierarchicalScopeMatch::new(
+        HierarchicalScopeOptions::default()
+            .with_super_scopes(["platform.admin"])
+            .with_exact_only_scope_patterns([
+                "tenant.*.admin.*",
+                "payments.account.*.credentials.*",
+            ]),
+    )
+    .unwrap();
+
+    assert_eq!(
+        matcher.validation_warnings(),
+        &[
+            HierarchicalScopeValidationWarning::WildcardExactOnlyPattern {
+                pattern: "tenant.*.admin.*".to_string(),
+            },
+            HierarchicalScopeValidationWarning::WildcardExactOnlyPattern {
+                pattern: "payments.account.*.credentials.*".to_string(),
+            },
+        ]
+    );
+
+    // Exact-only patterns with interior + trailing wildcards must reject
+    // wildcard grants and super-scopes, and accept exact grants.
+    assert!(!matcher.matches("tenant.42.*", "tenant.42.admin.delete"));
+    assert!(!matcher.matches("tenant.*.admin.*", "tenant.42.admin.delete"));
+    assert!(!matcher.matches("platform.admin", "tenant.42.admin.delete"));
+    assert!(!matcher.matches("platform.admin", "tenant.42.admin.users.delete"));
+    assert!(matcher.matches("tenant.42.admin.delete", "tenant.42.admin.delete"));
+    assert!(!matcher.matches(
+        "payments.account.*",
+        "payments.account.42.credentials.release"
+    ));
+    assert!(!matcher.matches(
+        "platform.admin",
+        "payments.account.42.credentials.rotate.key"
+    ));
+    assert!(matcher.matches(
+        "payments.account.42.credentials.release",
+        "payments.account.42.credentials.release"
+    ));
+
+    // Non-matching scopes remain governed by ordinary matching rules.
+    assert!(matcher.matches("tenant.*.viewer.*", "tenant.42.viewer.read"));
+    assert!(matcher.matches("tenant.*.viewer.*", "tenant.42.viewer.reports.read"));
+    assert!(matcher.matches("platform.admin", "tenant.42.read"));
+    assert!(!matcher.matches("tenant.*.viewer.*", "tenant..viewer.read"));
+    assert!(!matcher.matches("tenant.*.viewer.*", "tenant.42.viewer."));
+
+    let single_segment = HierarchicalScopeMatch::new(
+        HierarchicalScopeOptions::default().with_wildcard_matches_multi_segment(false),
+    )
+    .unwrap();
+    assert!(single_segment.matches("tenant.*.admin.*", "tenant.42.admin.delete"));
+    assert!(!single_segment.matches("tenant.*.admin.*", "tenant.42.admin.users.delete"));
+}
+
+#[test]
+fn middle_wildcards_reject_empty_segments() {
+    let matcher = HierarchicalScopeMatch::with_defaults();
+
+    assert!(matcher.matches("inventory.item.*.delete", "inventory.item.42.delete"));
+    assert!(!matcher.matches("inventory.item.*.delete", "inventory.item..delete"));
+    assert!(matcher.matches("*.read", "orders.read"));
+    assert!(!matcher.matches("*.read", ".read"));
+    assert!(!matcher.matches("*.*", ".b"));
+    assert!(!matcher.matches("*.*", "a."));
+    assert!(matcher.matches("*.*", "a.b"));
+}
+
+#[test]
+fn wildcard_containing_separator_is_rejected() {
+    let default_sep_error =
+        HierarchicalScopeMatch::new(HierarchicalScopeOptions::default().with_wildcard("a.b"))
+            .unwrap_err();
+    assert_eq!(
+        default_sep_error,
+        HierarchicalScopeValidationError::WildcardContainsSeparator {
+            wildcard: "a.b".to_string(),
+            separator: '.',
+        }
+    );
+
+    let custom_sep_error = HierarchicalScopeMatch::new(
+        HierarchicalScopeOptions::default()
+            .with_separator(':')
+            .with_wildcard("any:scope"),
+    )
+    .unwrap_err();
+    assert_eq!(
+        custom_sep_error,
+        HierarchicalScopeValidationError::WildcardContainsSeparator {
+            wildcard: "any:scope".to_string(),
+            separator: ':',
+        }
+    );
+}
+
+#[test]
+fn partial_segment_wildcard_exact_only_pattern_does_not_emit_warning() {
+    let matcher = HierarchicalScopeMatch::new(
+        HierarchicalScopeOptions::default().with_exact_only_scope_patterns(["a.b*", "payments.1*"]),
+    )
+    .unwrap();
+
+    assert!(matcher.validation_warnings().is_empty());
+}
+
 #[tokio::test]
 async fn graphql_guards_use_runtime_matcher_when_present() {
     let schema = Schema::build(MatcherQuery, EmptyMutation, EmptySubscription).finish();

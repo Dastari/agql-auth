@@ -12,6 +12,7 @@ mod channel;
 mod claims_and_status;
 mod clock_unification;
 mod combined;
+mod config_validation;
 mod confirmation;
 mod consumer_refresh_store;
 mod consumer_store;
@@ -19,6 +20,7 @@ mod current_authority;
 mod delegation_reference;
 mod error_display;
 mod grant;
+mod graphql_orm_integration;
 mod graphql_refresh_cookie;
 mod graphql_transport;
 mod guard_edges;
@@ -42,14 +44,16 @@ mod refresh_reuse_grace;
 mod refresh_store_conformance;
 mod scope_match;
 mod scopes;
+mod service_hardening;
 mod session_lifetime;
 mod time_invariants;
 mod token_config;
 mod totp;
 mod validation_defaults;
 mod validator;
+mod zeroization;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -198,21 +202,6 @@ impl RefreshTokenStore for MemoryRefreshTokenStore {
             }
         }
         Ok(revoked)
-    }
-
-    async fn touch_refresh_token(
-        &self,
-        token_id: Uuid,
-        used_at: OffsetDateTime,
-        ip_address: Option<String>,
-        user_agent: Option<String>,
-    ) -> crate::AuthResult<()> {
-        if let Some(token) = self.tokens_by_id.lock().unwrap().get_mut(&token_id) {
-            token.last_used_at = Some(used_at);
-            token.ip_address = ip_address;
-            token.user_agent = user_agent;
-        }
-        Ok(())
     }
 
     async fn rotate_refresh_token(
@@ -372,49 +361,99 @@ impl ApiTokenStore for MemoryApiTokenStore {
     }
 }
 
+#[derive(Clone)]
+struct MemoryPasswordResetRecord {
+    user_id: String,
+    expires_at: OffsetDateTime,
+    consumed_at: Option<OffsetDateTime>,
+    invalidated_at: Option<OffsetDateTime>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct MemoryPasswordResetStore {
-    issued: Arc<Mutex<HashMap<Uuid, String>>>,
-    consumed: Arc<Mutex<HashSet<Uuid>>>,
+    records: Arc<Mutex<HashMap<Uuid, MemoryPasswordResetRecord>>>,
+}
+
+impl MemoryPasswordResetStore {
+    pub(super) fn insert_raw(&self, token_id: Uuid, user_id: &str, expires_at: OffsetDateTime) {
+        self.records.lock().unwrap().insert(
+            token_id,
+            MemoryPasswordResetRecord {
+                user_id: user_id.to_string(),
+                expires_at,
+                consumed_at: None,
+                invalidated_at: None,
+            },
+        );
+    }
 }
 
 #[async_trait]
 impl PasswordResetTokenStore for MemoryPasswordResetStore {
-    async fn insert_password_reset_token(
+    async fn replace_password_reset_token(
         &self,
         token_id: Uuid,
         user_id: &str,
-        _expires_at: OffsetDateTime,
-    ) -> crate::AuthResult<()> {
-        self.issued
-            .lock()
-            .unwrap()
-            .insert(token_id, user_id.to_string());
-        Ok(())
+        expires_at: OffsetDateTime,
+        issued_at: OffsetDateTime,
+    ) -> crate::AuthResult<u64> {
+        let mut records = self.records.lock().unwrap();
+        let mut invalidated = 0;
+        for record in records.values_mut() {
+            if record.user_id == user_id
+                && record.consumed_at.is_none()
+                && record.invalidated_at.is_none()
+            {
+                record.invalidated_at = Some(issued_at);
+                invalidated += 1;
+            }
+        }
+        records.insert(
+            token_id,
+            MemoryPasswordResetRecord {
+                user_id: user_id.to_string(),
+                expires_at,
+                consumed_at: None,
+                invalidated_at: None,
+            },
+        );
+        Ok(invalidated)
     }
 
     async fn consume_password_reset_token(
         &self,
         token_id: Uuid,
-        _consumed_at: OffsetDateTime,
+        consumed_at: OffsetDateTime,
     ) -> crate::AuthResult<bool> {
-        if !self.issued.lock().unwrap().contains_key(&token_id) {
+        let mut records = self.records.lock().unwrap();
+        let Some(record) = records.get_mut(&token_id) else {
+            return Ok(false);
+        };
+        if record.consumed_at.is_some()
+            || record.invalidated_at.is_some()
+            || record.expires_at <= consumed_at
+        {
             return Ok(false);
         }
-        Ok(self.consumed.lock().unwrap().insert(token_id))
+        record.consumed_at = Some(consumed_at);
+        Ok(true)
     }
 
     async fn invalidate_password_reset_tokens_for_user(
         &self,
         user_id: &str,
         keep_token_id: Option<Uuid>,
-        _invalidated_at: OffsetDateTime,
+        invalidated_at: OffsetDateTime,
     ) -> crate::AuthResult<u64> {
-        let issued = self.issued.lock().unwrap();
-        let mut consumed = self.consumed.lock().unwrap();
+        let mut records = self.records.lock().unwrap();
         let mut invalidated = 0;
-        for (token_id, owner) in issued.iter() {
-            if owner == user_id && Some(*token_id) != keep_token_id && consumed.insert(*token_id) {
+        for (id, record) in records.iter_mut() {
+            if record.user_id == user_id
+                && Some(*id) != keep_token_id
+                && record.consumed_at.is_none()
+                && record.invalidated_at.is_none()
+            {
+                record.invalidated_at = Some(invalidated_at);
                 invalidated += 1;
             }
         }

@@ -1,5 +1,91 @@
 # Migration Guide
 
+## Unreleased (post-0.27.0): config validation hardening and `ReauthorizationPolicy`
+
+Breaking changes in this update:
+
+- **Strict deserialization (`#[serde(deny_unknown_fields)]`) on host configuration
+  and policy structs:** `OidcProviderConfig`, `MicrosoftEntraConfig`,
+  `OAuth2ProviderConfig`, `OAuth2ProfileMapping`, `OAuth2VerifiedEmailList`,
+  `LoginChallengeOptions`, `TotpOptions`, and `PurposeTokenValidation` now reject
+  unknown fields during deserialization instead of silently ignoring typos.
+  Remove any unrecognized keys from configuration files. External protocol inputs
+  and persisted store records are unaffected.
+- **`MicrosoftEntraConfig::allow_consumers` renamed to
+  `allow_consumer_accounts`:** Matches `OidcProviderConfig::allow_consumer_accounts`.
+  Update struct literals, field assignments, and serialized configuration files.
+- **`ReauthorizationPolicy` cadence and fail-closed fixes:**
+  - `min_interval` is now enforced as a true minimum floor (default `10s`) on the
+    `lifetime_fraction` schedule so checks do not collapse into 1-second loops near
+    expiry, while still never extending past `metadata.expires_at` or
+    `max_connection_ttl`.
+  - Added `max_interval` (default `1m`) as the maximum interval between periodic
+    checks; `min_interval > max_interval` fails closed (`now`). Update struct
+    literals to specify `max_interval` (or use `..ReauthorizationPolicy::default()`).
+  - `lifetime_fraction <= 0.0` and missing `metadata.expires_at` (`None`) now fail
+    closed by returning `now`.
+- **Stricter startup configuration validation:**
+  - `AuthConfig::validate(&self)` is now `pub` and also validates `jwt_signing`
+    and `previous_verification_keys`, allowing hosts to fail fast without
+    constructing `AuthService` or computing a dummy Argon2id hash.
+  - `AuthConfig::{access_token_ttl, max_access_token_ttl, max_session_bound_delegation_ttl}`
+    and `Some(max_session_lifetime)` now require at least 1 second
+    (`Duration::seconds(1)`).
+  - `OidcProviderConfig::clock_skew` is capped at `MAX_OIDC_CLOCK_SKEW` (5 minutes);
+    `jwks_cache_ttl` and `discovery_cache_ttl` are capped at `MAX_OIDC_CACHE_TTL`
+    (7 days); `jwks_forced_refresh_cooldown` is capped at
+    `MAX_OIDC_JWKS_FORCED_REFRESH_COOLDOWN` (24 hours); `requested_scopes`,
+    `allowed_tenants`, `allowed_issuers`, and `allowed_additional_audiences` reject
+    empty elements or elements containing whitespace or control characters.
+  - Enabled `AuthRateLimitPolicy` durations (`window`, `base_backoff`,
+    `max_backoff`, `lockout_duration`, `state_ttl`) are capped at
+    `MAX_RATE_LIMIT_DURATION` (365 days) and checked for timestamp overflow at
+    startup.
+
+## Unreleased: secret zeroization and `AuthConfig::jwt_secret` removal
+
+### Breaking API changes
+
+- **`AuthConfig::jwt_secret` removed.** `AuthConfig::jwt_signing` is now the single
+  authoritative signing configuration (removing the legacy mirror field that was
+  silently ignored when mutated). Replace `config.jwt_secret = ...` or struct
+  literals setting `jwt_secret` with `AuthConfig::new(...)`,
+  `AuthConfig::with_hs256_secret(...)`, `AuthConfig::with_rs256_pem(...)`, or
+  `config.set_jwt_signing(...)`.
+- **New `Drop` types that zeroize secrets.** `JwtSigningConfig`, `TotpSecret`,
+  `TotpProvisioning`, `OAuthLoginState`, `AuthPayload`, `IssuedApiToken`,
+  `IssuedPurposeToken`, `PasswordResetToken`, `IssuedLoginChallenge`,
+  `OidcAuthorizationRequest`, `OidcCallbackInput`, `StoredUser`,
+  `StoredRefreshToken`, `StoredApiToken`, and `StoredLoginChallenge` now implement
+  `Drop` to zeroize secret material (signing keys, tokens, codes, TOTP secrets,
+  PKCE verifiers, and stored hashes). Partial field moves (`let token = payload.access_token;`)
+  and `..record` struct update syntax from these types are no longer permitted.
+  Borrow the field, `.clone()` it, mutate a cloned value, or use
+  `std::mem::take(&mut value.field)`.
+
+## Unreleased (post-0.27.0): delegation, principal reference, and purpose-grant hardening
+
+### Breaking API changes
+
+- **`PurposeBoundGrantReference` and `PurposeGrantBoundary`:**
+  - `PurposeBoundGrantReference` gains a required `principal_kind: PrincipalReferenceKind` field so an API token with the same `subject` string cannot satisfy a user's grant (or vice versa). Update struct literals and persisted grant records to populate `principal_kind`.
+  - `PurposeBoundGrantReference::evaluate` now takes `(&self, principal: &AuthPrincipal, boundary: PurposeGrantBoundary<'_>, now: OffsetDateTime)` instead of five positional `&str` arguments. Replace positional calls with `PurposeGrantBoundary { audience, resource_type, resource_id, action, purpose }`.
+  - `evaluate` now fails closed whenever `revoked_at.is_some()` (independent of clock skew) and rejects empty or whitespace-only boundary values.
+- **`PrincipalReference` and `DelegationGrantCeiling`:**
+  - `PrincipalReference` gains `organization_id: Option<String>` (`#[serde(default)]`). Update any manual struct literals (prefer `AuthPrincipal::reference()`). `PrincipalReference::matches` and `revalidate_sensitive_principal` now require matching `organization_id`.
+  - `DelegationGrantCeiling` gains `mfa_satisfied: bool`, `amr: Option<Vec<String>>`, `acr: Option<String>`, `assurance_context: Option<String>`, and `actor_amr: Vec<String>` (all `#[serde(default)]`). Update any manual struct literals. Older persisted `DelegationGrantCeiling` records that omit these fields deserialize fail-closed and inherit no MFA or `SessionAssurance`.
+
+### Behaviour changes
+
+- **Impersonation (`actor`) tokens:** `AuthUser::require_session_management_eligible` (and therefore `AuthService::authenticate_session_management_bearer` and `AccessTokenValidator::authenticate_session_management_bearer`) now rejects any credential with `token_claims.actor.is_some()`, even when `grant_kind` is `None` or `Some(UserSession)`. Delegation preparation (`prepare_session_bound_access_token_only`), `PrincipalReference::matches` for delegation parents, `ResolvedPrincipal::new`, and `VerifiedActiveUserSession::from_authoritative_record` also reject actor-bearing parent sessions.
+- **`ResolvedPrincipal::new` and `VerifiedActiveUserSession::from_authoritative_record`:**
+  - `ResolvedPrincipal::new` now rejects expired or expiry-less principals (`AuthError::AccessTokenExpired` for user sessions, `AuthError::ApiTokenExpired` for API tokens), expired or expiry-less delegation parents, versionless/familyless delegations, and actor-bearing parents. Hosts constructing synthetic `AuthUser` values in `CurrentPrincipalResolver` must populate `token_claims.expires_at`.
+  - `VerifiedActiveUserSession::from_authoritative_record` now rejects non-ordinary `grant_kind` on `user`, `user.token_claims.actor.is_some()`, empty `user_id` or missing/empty `session_family_id`, conflicting `user.token_claims.session_version`, mismatched `organization_id`, and expired `user.token_claims.expires_at`, and clamps `user.token_claims.expires_at` to the effective session expiry.
+  - `delegated_view` no longer inherits parent MFA/assurance when `ceiling.auth_time` is `None` or `ceiling.amr` is `None`, bounds MFA/AMR/ACR/context to the persisted `DelegationGrantCeiling`, clears parent `cnf`, and preserves `ceiling.actor_amr`.
+- **Sensitive revalidation (`revalidate_sensitive_principal` / `revalidate_sensitive_principal_with_scope_matcher`):**
+  - `revalidate_sensitive_principal` now clamps the returned principal's `expires_at` to `min(accepted.expires_at, current.expires_at)`, reconciles `session.assurance`, `session.mfa`, and `organization_id` against `current` (so downgrades take effect immediately), and returns `AuthError::ApiTokenExpired` (instead of `AccessTokenExpired`) for expired `AuthPrincipal::ApiToken` principals.
+  - Hosts using hierarchical scopes (such as `HierarchicalScopeMatch`) can now pass their matcher to `revalidate_sensitive_principal_with_scope_matcher` and `ResolvedPrincipal::new_with_scope_matcher` so a parent holding `records.*` retains narrowed scopes like `records.read` without widening them. `revalidate_sensitive_principal` continues to use `ExactScopeMatch`.
+
 ## 0.26.0 to 0.27.0: security hardening
 
 This is a security release and a breaking pre-1.0 minor. Every host must act:

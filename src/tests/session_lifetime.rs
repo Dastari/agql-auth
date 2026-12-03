@@ -241,7 +241,14 @@ async fn access_tokens_never_outlive_the_absolute_deadline() {
     // would otherwise run 14 minutes past it.
     s.clock.set(deadline - Duration::minutes(1));
     let payload = s.refresh("seed").await.unwrap();
-    assert_eq!(payload.access_token_expires_at, deadline);
+    let expected_access_expiry =
+        OffsetDateTime::from_unix_timestamp(deadline.unix_timestamp()).unwrap();
+    assert_eq!(payload.access_token_expires_at, expected_access_expiry);
+    assert_eq!(
+        payload.user.token_claims.expires_at,
+        Some(expected_access_expiry)
+    );
+    assert!(payload.access_token_expires_at <= deadline);
     assert!(s.record(&payload.refresh_token).expires_at <= deadline);
     s.auth
         .authenticate_access_token(&payload.access_token)

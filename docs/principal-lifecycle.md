@@ -15,11 +15,12 @@ persist_for_later(&reference).await?;
 ```
 
 `PrincipalReference` contains stable identity, session/token, session version,
-grant kind, audience, tenant, actor, resource, exact operation, expiry, and
-correlation references where available. It deliberately omits bearer values,
-token hashes and cookies. Current roles and scopes are not part of it; only a
-session-bound delegation carries a `grant_ceiling` recording the roles, scopes,
-authorization roles and `auth_time` of the delegated token, as an upper bound.
+grant kind, audience, tenant, organization, actor, resource, exact operation,
+expiry, and correlation references where available. It deliberately omits bearer
+values, token hashes and cookies. Current roles and scopes are not part of it;
+only a session-bound delegation carries a `grant_ceiling` recording the roles,
+scopes, authorization roles, `auth_time`, MFA satisfaction, `amr`, `acr`,
+assurance context, and `actor_amr` of the delegated token, as an upper bound.
 It is not proof that the principal remains active or authorized.
 
 Store references where the job's submitter cannot edit them. Resolution trusts the
@@ -59,22 +60,30 @@ verifies that immutable identity and resource bindings match the requested
 reference. Callers then use `resolved.principal()` for current authority.
 
 For `session_bound_delegation`, the host resolves the underlying normal user
-session. `ResolvedPrincipal::new` requires exact subject, session, family,
-tenant, and session version continuity, and a `grant_ceiling` on the reference;
-a delegation reference without one, including any persisted before 0.27, is
-refused with `Forbidden`. `resolved.principal()` is then not the parent session
-but a delegated view of it that never has more authority than the delegated
-token had:
+session. `ResolvedPrincipal::new` (or `ResolvedPrincipal::new_with_scope_matcher`
+when using hierarchical scopes) requires exact subject, session, family,
+tenant, organization, and non-empty session version continuity, rejects
+actor-bearing parents and missing/expired parent deadlines, and requires a
+`grant_ceiling` on the reference; a delegation reference without one, including
+any persisted before 0.27, is refused with `Forbidden`. `resolved.principal()`
+is then not the parent session but a delegated view of it that never has more
+authority than the delegated token had:
 
-- roles, scopes and authorization roles are the parent's current values
-  intersected exactly with the ceiling, so removals propagate and nothing is
-  added;
-- token ID, actor, resource, operation and correlation come from the reference,
-  and the grant kind stays `session_bound_delegation`, so the view cannot manage
-  the session or prepare a further delegation;
+- roles and authorization roles are the ceiling's values retained only while the
+  parent still holds them, and scopes are the ceiling's values retained only
+  while the parent satisfies them under the scope matcher (exact by default, or
+  hierarchical with `ResolvedPrincipal::new_with_scope_matcher`), so removals
+  propagate and nothing is widened;
+- token ID, actor (including persisted `actor_amr`), resource, operation and
+  correlation come from the reference, parent `cnf` is cleared, and the grant
+  kind stays `session_bound_delegation`, so the view cannot manage the session
+  or prepare a further delegation;
 - expiry is the earlier of the delegated token's and the parent's;
-- the parent's assurance survives only while its `auth_time` equals the
-  delegated token's, and custom additional claims are dropped.
+- the parent's assurance survives only when `ceiling.auth_time` and
+  `ceiling.amr` are present, match the parent's authentication, and are
+  narrowed to the ceiling's MFA/AMR/ACR/context bounds (older persisted ceilings
+  without these fields fail closed with no inherited MFA/assurance); custom
+  additional claims are dropped.
 
 The protected operation must still enforce the delegation bindings, and
 sensitive operations still go through `revalidate_sensitive_principal`.
@@ -89,10 +98,12 @@ last-active timestamps. See [Access-token-only grants](access-token-only.md).
 
 ## Purpose-Bound Grants
 
-`PurposeBoundGrantReference` describes an exact subject, audience, resource,
-action, purpose, validity interval, and revocation state. Its `evaluate` method
-checks that exact boundary against a current principal. An active result still
-does not replace ordinary application authorization.
+`PurposeBoundGrantReference` describes an exact principal kind, subject,
+audience, resource, action, purpose, validity interval, and revocation state.
+Its `evaluate` method checks that exact boundary (`PurposeGrantBoundary`)
+against a current principal, rejects empty/whitespace boundary values, and
+treats any `revoked_at: Some(_)` as unconditionally revoked. An active result
+still does not replace ordinary application authorization.
 
 ## Linked Authorization Audits
 
@@ -154,14 +165,17 @@ match the original access-token metadata; do not manufacture those values.
 The legacy `ResolvedPrincipal::new` sensitive path remains exact-reference-only.
 Delegation/sessionless/API credentials cannot select the ordinary-session path.
 
-`revalidate_sensitive_principal` still checks **the original accepted principal**
+`revalidate_sensitive_principal` (or `revalidate_sensitive_principal_with_scope_matcher`
+when using hierarchical scopes) still checks **the original accepted principal**
 through the status checker, verifies the exact reference returned by the resolver,
-then intersects exact scopes, scalar roles and authorization roles independently.
-New current grants never widen the accepted credential, wildcard strings are not
-reinterpreted, and removed grants disappear. The returned principal is a clone of
-the accepted credential with only those grant vectors narrowed. It retains the
-original expiry, jti, correlation, assurance and other bindings. It must never be
-replaced by `resolved.principal()` at the protected operation.
+then intersects scopes (using the scope matcher), scalar roles, and authorization
+roles independently. New current grants never widen the accepted credential,
+removed grants disappear, `expires_at` is clamped to `min(accepted, current)`,
+and `session.assurance` / `session.mfa` / `organization_id` are reconciled
+against current authority so downgrades take effect immediately. Expired API
+tokens return `AuthError::ApiTokenExpired`. The returned principal retains the
+original `jti`, `correlation_id`, `cnf`, and other immutable bindings. It must
+never be replaced by `resolved.principal()` at the protected operation.
 
 The resolver's current expiry is a separate ceiling. A host retaining work across
 awaits must check the minimum original/current deadline with its trusted clock

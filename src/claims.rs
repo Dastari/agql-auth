@@ -68,12 +68,43 @@ pub struct ConfirmationClaims {
     pub jkt: Option<String>,
 }
 
+impl ConfirmationClaims {
+    /// Returns whether this confirmation claim carries at least one thumbprint
+    /// and every present thumbprint is non-empty and free of whitespace and
+    /// control characters.
+    pub(crate) fn is_valid(&self) -> bool {
+        let has_any = self.x5t_s256.is_some() || self.jkt.is_some();
+        let x5t_ok = self
+            .x5t_s256
+            .as_deref()
+            .is_none_or(is_valid_confirmation_thumbprint);
+        let jkt_ok = self
+            .jkt
+            .as_deref()
+            .is_none_or(is_valid_confirmation_thumbprint);
+        has_any && x5t_ok && jkt_ok
+    }
+}
+
+pub(crate) fn is_valid_confirmation_thumbprint(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
 /// Optional standard claims carried by access tokens and exposed on principals.
 ///
 /// All fields remain optional for compatibility. Resource servers that need
 /// stronger guarantees configure [`ClaimRequirements`] on the validator.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccessTokenMetadata {
+    /// Verified JWT issuer (`iss`) when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Verified JWT audience (`aud`) matched during validation, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
     /// JWT ID (`jti`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jti: Option<String>,
@@ -160,17 +191,20 @@ impl AccessTokenMetadata {
         presented: &PresentedConfirmation,
     ) -> Result<(), ClaimRequirementError> {
         let cnf = self.cnf.as_ref().ok_or(ClaimRequirementError::MissingCnf)?;
-        if cnf.x5t_s256.is_none() && cnf.jkt.is_none() {
+        if !cnf.is_valid() {
             return Err(ClaimRequirementError::MissingCnf);
+        }
+        if presented.has_invalid_thumbprint() {
+            return Err(ClaimRequirementError::ConfirmationMismatch);
         }
         for (bound, offered) in [
             (&cnf.x5t_s256, &presented.x5t_s256),
             (&cnf.jkt, &presented.jkt),
         ] {
             if let Some(bound) = bound {
-                let matched = offered
-                    .as_deref()
-                    .is_some_and(|offered| constant_time_eq(bound, offered));
+                let matched = offered.as_deref().is_some_and(|offered| {
+                    is_valid_confirmation_thumbprint(offered) && constant_time_eq(bound, offered)
+                });
                 if !matched {
                     return Err(ClaimRequirementError::ConfirmationMismatch);
                 }
@@ -214,6 +248,16 @@ impl PresentedConfirmation {
         self.jkt = Some(jkt.into());
         self
     }
+
+    fn has_invalid_thumbprint(&self) -> bool {
+        self.x5t_s256
+            .as_deref()
+            .is_some_and(|value| !is_valid_confirmation_thumbprint(value))
+            || self
+                .jkt
+                .as_deref()
+                .is_some_and(|value| !is_valid_confirmation_thumbprint(value))
+    }
 }
 
 impl std::fmt::Debug for PresentedConfirmation {
@@ -248,13 +292,14 @@ pub struct ClaimRequirements {
     pub require_tenant_id: bool,
     /// Require a non-empty organization identifier.
     pub require_organization_id: bool,
-    /// Require a confirmation binding (`cnf`) and proof that the caller holds
-    /// the bound key or certificate.
+    /// Require every accepted token to carry a confirmation binding (`cnf`)
+    /// and prove that the caller holds the bound key or certificate.
     ///
-    /// Validation compares the token's `cnf` with the
-    /// [`PresentedConfirmation`] the caller supplies (see
-    /// [`Self::validate_with_confirmation`]). Without presented material the
-    /// requirement fails closed: presence of `cnf` alone proves nothing.
+    /// Any token that carries a `cnf` claim is always verified against the
+    /// [`PresentedConfirmation`] the caller supplies, even when `require_cnf`
+    /// is `false` (preventing sender-constrained tokens from being downgraded
+    /// to plain bearer tokens). Setting `require_cnf = true` additionally
+    /// rejects tokens that omit `cnf`.
     pub require_cnf: bool,
     /// Require `purpose = access_token` (reject legacy tokens missing purpose).
     pub require_purpose: bool,
@@ -306,15 +351,19 @@ impl ClaimRequirements {
     /// Validates metadata against this policy without presented
     /// proof-of-possession material.
     ///
-    /// When [`Self::require_cnf`] is set this fails with
-    /// [`ClaimRequirementError::ConfirmationNotPresented`]; use
-    /// [`Self::validate_with_confirmation`].
+    /// When [`Self::require_cnf`] is set or the token carries a `cnf` claim,
+    /// this fails closed with [`ClaimRequirementError::ConfirmationNotPresented`]
+    /// (or [`ClaimRequirementError::MissingCnf`] when `cnf` is missing or
+    /// malformed); use [`Self::validate_with_confirmation`].
     pub fn validate(&self, metadata: &AccessTokenMetadata) -> Result<(), ClaimRequirementError> {
         self.validate_with_confirmation(metadata, None)
     }
 
     /// Validates metadata against this policy, verifying `cnf` against the
     /// key or certificate the host verified for this request.
+    ///
+    /// Whenever `metadata.cnf` is present, proof of possession is required and
+    /// verified regardless of [`Self::require_cnf`].
     pub fn validate_with_confirmation(
         &self,
         metadata: &AccessTokenMetadata,
@@ -339,15 +388,14 @@ impl ClaimRequirements {
         {
             return Err(ClaimRequirementError::MissingOrganizationId);
         }
-        if self.require_cnf {
-            let Some(cnf) = &metadata.cnf else {
-                return Err(ClaimRequirementError::MissingCnf);
-            };
-            if cnf.x5t_s256.is_none() && cnf.jkt.is_none() {
+        if let Some(cnf) = &metadata.cnf {
+            if !cnf.is_valid() {
                 return Err(ClaimRequirementError::MissingCnf);
             }
             let presented = presented.ok_or(ClaimRequirementError::ConfirmationNotPresented)?;
             metadata.verify_confirmation(presented)?;
+        } else if self.require_cnf {
+            return Err(ClaimRequirementError::MissingCnf);
         }
         if self.require_purpose
             && metadata.purpose.as_deref() != Some(crate::token_decode::ACCESS_TOKEN_PURPOSE)
@@ -446,7 +494,8 @@ pub enum ClaimRequirementError {
     MissingOperationBinding,
     /// The presented key or certificate did not match the token's `cnf`.
     ConfirmationMismatch,
-    /// `require_cnf` is set but the caller supplied no presented key or
+    /// A confirmation binding was required (either by `require_cnf` or because
+    /// the token carried `cnf`) but the caller supplied no presented key or
     /// certificate to compare.
     ConfirmationNotPresented,
 }

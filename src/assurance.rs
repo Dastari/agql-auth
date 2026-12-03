@@ -1,6 +1,6 @@
 //! Authoritative session assurance and recent-MFA policy helpers.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -149,7 +149,8 @@ pub struct SessionAssurance {
 }
 
 impl SessionAssurance {
-    /// Creates validated assurance and normalizes AMR values.
+    /// Creates validated assurance, truncating `authenticated_at` to whole-second
+    /// UTC precision and normalizing AMR values.
     pub fn new<I, S>(
         authenticated_at: OffsetDateTime,
         methods: I,
@@ -161,6 +162,14 @@ impl SessionAssurance {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        let authenticated_at = OffsetDateTime::from_unix_timestamp(
+            authenticated_at.unix_timestamp(),
+        )
+        .unwrap_or_else(|_| {
+            authenticated_at
+                .replace_nanosecond(0)
+                .unwrap_or(authenticated_at)
+        });
         let methods = normalize_methods(methods)?;
         validate_optional_value("acr", acr.as_deref())?;
         validate_optional_value("context", context.as_deref())?;
@@ -178,8 +187,17 @@ impl SessionAssurance {
         if self.methods.len() > MAX_ASSURANCE_METHODS {
             return Err(AssuranceInputError::TooManyMethods);
         }
-        let normalized = normalize_methods(self.methods.clone())?;
-        if normalized != self.methods {
+        let mut not_normalized = false;
+        for (index, method) in self.methods.iter().enumerate() {
+            validate_raw_method(method)?;
+            if method.trim() != method
+                || method.bytes().any(|byte| byte.is_ascii_uppercase())
+                || self.methods[..index].iter().any(|prev| prev == method)
+            {
+                not_normalized = true;
+            }
+        }
+        if not_normalized {
             return Err(AssuranceInputError::MethodsNotNormalized);
         }
         validate_optional_value("acr", self.acr.as_deref())?;
@@ -200,37 +218,60 @@ impl SessionAssurance {
     }
 }
 
+fn validate_raw_method(raw: &str) -> Result<&str, AssuranceInputError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AssuranceInputError::InvalidMethod);
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ASSURANCE_METHOD_LENGTH
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(AssuranceInputError::InvalidMethod);
+    }
+    Ok(trimmed)
+}
+
 fn normalize_methods<I, S>(methods: I) -> Result<Vec<String>, AssuranceInputError>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let mut normalized = Vec::new();
-    let mut seen = HashSet::new();
+    let mut normalized: Vec<String> = Vec::new();
     let mut count = 0;
     for method in methods {
         count += 1;
         if count > MAX_ASSURANCE_METHODS {
             return Err(AssuranceInputError::TooManyMethods);
         }
-        let method = method.into().trim().to_ascii_lowercase();
-        if method.is_empty() || method.len() > MAX_ASSURANCE_METHOD_LENGTH {
-            return Err(AssuranceInputError::InvalidMethod);
-        }
-        if seen.insert(method.clone()) {
-            normalized.push(method);
+        let method = method.into();
+        let trimmed = validate_raw_method(&method)?;
+        let canonical = if trimmed.len() == method.len()
+            && !method.bytes().any(|byte| byte.is_ascii_uppercase())
+        {
+            method
+        } else {
+            trimmed.to_ascii_lowercase()
+        };
+        if !normalized.iter().any(|existing| existing == &canonical) {
+            normalized.push(canonical);
         }
     }
     Ok(normalized)
+}
+
+fn is_valid_context_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_ASSURANCE_CONTEXT_LENGTH
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
 }
 
 fn validate_optional_value(
     field: &'static str,
     value: Option<&str>,
 ) -> Result<(), AssuranceInputError> {
-    if value
-        .is_some_and(|value| value.trim().is_empty() || value.len() > MAX_ASSURANCE_CONTEXT_LENGTH)
-    {
+    if value.is_some_and(|value| !is_valid_context_value(value)) {
         return Err(AssuranceInputError::InvalidContext(field));
     }
     Ok(())
@@ -242,13 +283,13 @@ pub enum AssuranceInputError {
     /// Too many AMR values were supplied.
     #[error("too many authentication methods")]
     TooManyMethods,
-    /// An AMR value was empty or oversized.
+    /// An AMR value was empty, oversized, or contained control characters or internal whitespace.
     #[error("invalid authentication method")]
     InvalidMethod,
     /// AMR values were not normalized and stable-deduplicated.
     #[error("authentication methods are not normalized")]
     MethodsNotNormalized,
-    /// An ACR/context value was empty or oversized.
+    /// An ACR/context value was empty, oversized, surrounded by whitespace, or contained control characters.
     #[error("invalid assurance {0}")]
     InvalidContext(&'static str),
 }
@@ -434,18 +475,11 @@ impl SessionAssuranceStatus {
                 mfa_satisfied: false,
             };
         };
-        let assurance = user.session.assurance.as_ref().filter(|assurance| {
-            assurance.validate().is_ok()
-                && user.token_claims.auth_time == Some(assurance.auth_time())
-                && user.token_claims.amr.as_ref() == Some(&assurance.methods)
-                && user.token_claims.acr == assurance.acr
-        });
+        let assurance = user.verified_assurance();
         Self {
             authenticated: true,
             authenticated_at: assurance.map(|value| AuthenticatedAt(value.authenticated_at)),
-            mfa_satisfied: assurance.is_some_and(|value| {
-                value.mfa == MfaAcceptance::Satisfied && user.session.mfa.satisfied
-            }),
+            mfa_satisfied: assurance.is_some_and(|value| value.mfa == MfaAcceptance::Satisfied),
         }
     }
 }
@@ -554,6 +588,20 @@ impl RecentMfaPolicy {
         clock: &dyn Clock,
     ) -> AssuranceEvaluation {
         let now = clock.now();
+        let (oldest, latest) = match self.validate_configuration_at(now) {
+            Ok(bounds) => bounds,
+            Err(denial) => {
+                return AssuranceEvaluation {
+                    requirement: requirement.clone(),
+                    state: AssuranceEvaluationState::Forbidden {
+                        denial_code: denial.code(),
+                    },
+                    server_evaluation_time: ServerEvaluationTime(now),
+                    authenticated_at: None,
+                    satisfied_until: None,
+                };
+            }
+        };
         let Some(user) = user else {
             return AssuranceEvaluation {
                 requirement: requirement.clone(),
@@ -563,7 +611,7 @@ impl RecentMfaPolicy {
                 satisfied_until: None,
             };
         };
-        match self.evaluate_at(user, now) {
+        match self.evaluate_validated_at(user, oldest, latest) {
             Ok((authenticated_at, satisfied_until)) => AssuranceEvaluation {
                 requirement: requirement.clone(),
                 state: AssuranceEvaluationState::Satisfied,
@@ -589,9 +637,8 @@ impl RecentMfaPolicy {
         }
     }
 
-    fn evaluate_at(
+    fn validate_configuration_at(
         &self,
-        user: &AuthUser,
         now: OffsetDateTime,
     ) -> Result<(OffsetDateTime, OffsetDateTime), AssuranceDenial> {
         if self.maximum_age < Duration::ZERO || self.clock_skew < Duration::ZERO {
@@ -600,6 +647,49 @@ impl RecentMfaPolicy {
                 "maximum_age and clock_skew must be non-negative",
             ));
         }
+        validate_policy_methods(&self.allowed_amr)?;
+        validate_policy_methods(&self.required_amr)?;
+        validate_policy_acrs(&self.allowed_acr)?;
+        if self
+            .required_context
+            .as_deref()
+            .is_some_and(|context| !is_valid_context_value(context))
+        {
+            return Err(AssuranceDenial::new(
+                AssuranceDenialCode::AssurancePolicyError,
+                "policy required_context must be non-empty, bounded, trimmed, and free of control characters",
+            ));
+        }
+        let latest = now.checked_add(self.clock_skew).ok_or_else(|| {
+            AssuranceDenial::new(
+                AssuranceDenialCode::AssurancePolicyError,
+                "future-skew calculation overflowed",
+            )
+        })?;
+        let oldest = now.checked_sub(self.maximum_age).ok_or_else(|| {
+            AssuranceDenial::new(
+                AssuranceDenialCode::AssurancePolicyError,
+                "maximum-age calculation overflowed",
+            )
+        })?;
+        Ok((oldest, latest))
+    }
+
+    fn evaluate_at(
+        &self,
+        user: &AuthUser,
+        now: OffsetDateTime,
+    ) -> Result<(OffsetDateTime, OffsetDateTime), AssuranceDenial> {
+        let (oldest, latest) = self.validate_configuration_at(now)?;
+        self.evaluate_validated_at(user, oldest, latest)
+    }
+
+    fn evaluate_validated_at(
+        &self,
+        user: &AuthUser,
+        oldest: OffsetDateTime,
+        latest: OffsetDateTime,
+    ) -> Result<(OffsetDateTime, OffsetDateTime), AssuranceDenial> {
         let assurance = user.session.assurance.as_ref().ok_or_else(|| {
             AssuranceDenial::new(
                 AssuranceDenialCode::AssuranceRequired,
@@ -621,8 +711,6 @@ impl RecentMfaPolicy {
                 "accepted MFA records no authentication method",
             ));
         }
-        let allowed_amr = normalize_policy_methods(&self.allowed_amr)?;
-        let required_amr = normalize_policy_methods(&self.required_amr)?;
         if self
             .required_context
             .as_ref()
@@ -633,21 +721,25 @@ impl RecentMfaPolicy {
                 "session assurance context does not match the policy context",
             ));
         }
-        if !required_amr
-            .iter()
-            .all(|required| assurance.methods.contains(required))
-        {
+        if !self.required_amr.iter().all(|required| {
+            let required = required.trim();
+            assurance
+                .methods
+                .iter()
+                .any(|method| method.eq_ignore_ascii_case(required))
+        }) {
             return Err(AssuranceDenial::new(
                 AssuranceDenialCode::AssuranceMethodNotAllowed,
                 "session AMR lacks a method the policy requires",
             ));
         }
-        let amr_configured = !allowed_amr.is_empty();
+        let amr_configured = !self.allowed_amr.is_empty();
         let acr_configured = !self.allowed_acr.is_empty();
-        let amr_matches = assurance
-            .methods
-            .iter()
-            .any(|method| allowed_amr.contains(method));
+        let amr_matches = assurance.methods.iter().any(|method| {
+            self.allowed_amr
+                .iter()
+                .any(|allowed| method.eq_ignore_ascii_case(allowed.trim()))
+        });
         let acr_matches = assurance
             .acr
             .as_ref()
@@ -682,7 +774,7 @@ impl RecentMfaPolicy {
                     "access token auth_time is outside supported bounds",
                 )
             })?;
-        if token_authenticated_at != assurance.authenticated_at
+        if token_auth_time != assurance.auth_time()
             || user.token_claims.amr.as_ref() != Some(&assurance.methods)
             || user.token_claims.acr != assurance.acr
         {
@@ -692,24 +784,12 @@ impl RecentMfaPolicy {
             ));
         }
 
-        let latest = now.checked_add(self.clock_skew).ok_or_else(|| {
-            AssuranceDenial::new(
-                AssuranceDenialCode::AssurancePolicyError,
-                "future-skew calculation overflowed",
-            )
-        })?;
         if token_authenticated_at > latest {
             return Err(AssuranceDenial::new(
                 AssuranceDenialCode::InvalidAuthenticationTime,
                 "auth_time is beyond allowed future clock skew",
             ));
         }
-        let oldest = now.checked_sub(self.maximum_age).ok_or_else(|| {
-            AssuranceDenial::new(
-                AssuranceDenialCode::AssurancePolicyError,
-                "maximum-age calculation overflowed",
-            )
-        })?;
         if token_authenticated_at < oldest {
             return Err(AssuranceDenial::new(
                 AssuranceDenialCode::AuthenticationTooOld,
@@ -728,22 +808,33 @@ impl RecentMfaPolicy {
     }
 }
 
-/// Normalizes policy AMR values like [`SessionAssurance::new`]; an empty or
-/// oversized entry is a policy error rather than a value that never matches.
-fn normalize_policy_methods(methods: &[String]) -> Result<Vec<String>, AssuranceDenial> {
-    methods
-        .iter()
-        .map(|method| {
-            let method = method.trim().to_ascii_lowercase();
-            if method.is_empty() || method.len() > MAX_ASSURANCE_METHOD_LENGTH {
-                return Err(AssuranceDenial::new(
-                    AssuranceDenialCode::AssurancePolicyError,
-                    "policy AMR values must be non-empty and bounded",
-                ));
-            }
-            Ok(method)
-        })
-        .collect()
+/// Validates policy AMR values like [`SessionAssurance::new`]; an empty,
+/// oversized, or malformed entry is a policy error rather than a value that
+/// never matches.
+fn validate_policy_methods(methods: &[String]) -> Result<(), AssuranceDenial> {
+    for method in methods {
+        if validate_raw_method(method).is_err() {
+            return Err(AssuranceDenial::new(
+                AssuranceDenialCode::AssurancePolicyError,
+                "policy AMR values must be non-empty, bounded, and free of control characters or internal whitespace",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates policy ACR values; an empty, oversized, whitespace-padded, or
+/// control-character entry is a policy error.
+fn validate_policy_acrs(acrs: &[String]) -> Result<(), AssuranceDenial> {
+    for acr in acrs {
+        if !is_valid_context_value(acr) {
+            return Err(AssuranceDenial::new(
+                AssuranceDenialCode::AssurancePolicyError,
+                "policy ACR values must be non-empty, bounded, trimmed, and free of control characters",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Host-configured mapping from stable policy IDs to recent-MFA policies.

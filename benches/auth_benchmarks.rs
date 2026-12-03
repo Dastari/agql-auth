@@ -116,7 +116,7 @@ fn bench_jwt_decode(should_run: &impl Fn(&str) -> bool) {
             ClientMetadata::default(),
         ))
         .expect("issue session");
-    let token = payload.access_token;
+    let token = payload.access_token.clone();
     let bearer = format!("Bearer {token}");
 
     run_bench(
@@ -524,15 +524,5 @@ impl RefreshTokenStore for BenchRefreshStore {
         _reason: RefreshTokenRevocationReason,
     ) -> AuthResult<u64> {
         Ok(0)
-    }
-
-    async fn touch_refresh_token(
-        &self,
-        _token_id: Uuid,
-        _touched_at: OffsetDateTime,
-        _ip_address: Option<String>,
-        _user_agent: Option<String>,
-    ) -> AuthResult<()> {
-        Ok(())
     }
 }

@@ -3,11 +3,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, Mac};
 use jsonwebtoken::errors::ErrorKind as JwtErrorKind;
-use rand::RngCore;
 use serde_json::Value as JsonValue;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
+use zeroize::Zeroizing;
 
 use crate::{AuthError, AuthResult, LoginChallengeOptions, TotpOptions};
 
@@ -209,12 +209,20 @@ pub(crate) fn validate_totp_options(options: &TotpOptions) -> AuthResult<()> {
     Ok(())
 }
 
+/// Fills `dest` with cryptographically secure bytes from the operating system.
+///
+/// Panics if the OS random number generator fails, matching `OsRng::fill_bytes`
+/// and `uuid::Uuid::new_v4`.
+pub(crate) fn fill_os_random(dest: &mut [u8]) {
+    getrandom::fill(dest).expect("OS random number generator failed");
+}
+
 pub(crate) fn generate_numeric_code(length: usize) -> String {
     let mut out = String::with_capacity(length);
+    let mut bytes = Zeroizing::new([0u8; 32]);
     while out.len() < length {
-        let mut bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
-        for byte in bytes {
+        fill_os_random(bytes.as_mut_slice());
+        for &byte in bytes.as_slice() {
             if byte < 250 {
                 out.push(char::from(b'0' + (byte % 10)));
                 if out.len() == length {
@@ -227,9 +235,9 @@ pub(crate) fn generate_numeric_code(length: usize) -> String {
 }
 
 pub(crate) fn generate_opaque_token() -> String {
-    let mut bytes = [0u8; 48];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
+    let mut bytes = Zeroizing::new([0u8; 48]);
+    fill_os_random(bytes.as_mut_slice());
+    URL_SAFE_NO_PAD.encode(bytes.as_slice())
 }
 
 /// Whether `value` has the shape of [`generate_opaque_token`] output.
@@ -302,14 +310,19 @@ pub(crate) fn encode_hex(bytes: impl AsRef<[u8]>) -> String {
 pub(crate) fn totp_step(now: OffsetDateTime, period_seconds: u64) -> AuthResult<i64> {
     let period = i64::try_from(period_seconds)
         .map_err(|_| AuthError::InvalidConfiguration("totp period is too large".to_string()))?;
-    Ok(now.unix_timestamp() / period)
+    if period <= 0 {
+        return Err(AuthError::InvalidConfiguration(
+            "totp period must be positive".to_string(),
+        ));
+    }
+    Ok(now.unix_timestamp().div_euclid(period))
 }
 
-pub(crate) fn generate_totp_code_for_step(
+pub(crate) fn generate_totp_value_for_step(
     secret: &[u8],
     step: u64,
     digits: u32,
-) -> AuthResult<String> {
+) -> AuthResult<u32> {
     let mut mac = HmacSha1::new_from_slice(secret).map_err(|_| AuthError::InvalidTotpSecret)?;
     mac.update(&step.to_be_bytes());
     let digest = mac.finalize().into_bytes();
@@ -321,19 +334,15 @@ pub(crate) fn generate_totp_code_for_step(
     let modulo = 10u32
         .checked_pow(digits)
         .ok_or_else(|| AuthError::InvalidConfiguration("invalid totp digits".to_string()))?;
-    Ok(format!(
-        "{:0width$}",
-        binary % modulo,
-        width = usize::try_from(digits)
-            .map_err(|_| AuthError::InvalidConfiguration("invalid totp digits".to_string()))?
-    ))
+    Ok(binary % modulo)
 }
 
 /// Decodes a stored TOTP secret, rejecting secrets shorter than 128 bits.
-pub(crate) fn decode_base32_secret(secret_base32: &str) -> AuthResult<Vec<u8>> {
+pub(crate) fn decode_base32_secret(secret_base32: &str) -> AuthResult<Zeroizing<Vec<u8>>> {
     BASE32_NOPAD
         .decode(secret_base32.as_bytes())
         .ok()
+        .map(Zeroizing::new)
         .filter(|secret| secret.len() >= MIN_TOTP_SECRET_BYTES)
         .ok_or(AuthError::InvalidTotpSecret)
 }

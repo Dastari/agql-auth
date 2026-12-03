@@ -8,9 +8,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+use jsonwebtoken::{Validation, decode, decode_header};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use time::OffsetDateTime;
 
+use crate::keys::AccessTokenKeyResolver;
 use crate::scope_match::{
     HierarchicalScopeMatch, HierarchicalScopeOptions, HierarchicalScopeValidationError,
 };
@@ -30,6 +33,8 @@ pub const MAX_ROLE_SCOPE_CATALOGUE_VALUE_LENGTH: usize = 512;
 /// Compact JWS signatures repeat the catalogue in their payload. Hosts must also
 /// enforce a finite limit on the entire HTTP envelope before deserialization.
 pub const MAX_ROLE_SCOPE_CATALOGUE_SIGNATURE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum symmetric clock-skew leeway accepted when validating signed catalogues.
+pub const MAX_ROLE_SCOPE_CATALOGUE_CLOCK_SKEW_LEEWAY_SECONDS: i64 = 300;
 /// Stable purpose carried by signed catalogue claims.
 pub const ROLE_SCOPE_CATALOGUE_PURPOSE: &str = "role_scope_catalogue";
 
@@ -272,6 +277,115 @@ impl SignedRoleScopeCatalogue {
         }
         Ok(())
     }
+
+    /// Cryptographically verifies the JWS signature and claim bindings using an
+    /// [`AccessTokenKeyResolver`], returning a verified expansion provider,
+    /// authoritative expiry, and signed claims.
+    ///
+    /// Verification enforces bounded envelope structure before decoding,
+    /// matches the resolved key's algorithm and optional `kid` against the JWS
+    /// header (preventing algorithm confusion), validates `iss`, `aud`,
+    /// `purpose`, exact catalogue equality, and signed lifetime/leeway rules
+    /// deterministically against `now`.
+    pub fn verify_with_key_resolver(
+        &self,
+        resolver: &dyn AccessTokenKeyResolver,
+        expected_issuer: &str,
+        expected_audience: &str,
+        now: OffsetDateTime,
+        options: RoleScopeCatalogueValidationOptions,
+    ) -> Result<VerifiedRoleScopeCatalogue, RoleScopeCatalogueError> {
+        self.validate_structure()?;
+        if expected_issuer.trim().is_empty() || expected_audience.trim().is_empty() {
+            return invalid("catalogue verification requires non-empty issuer and audience");
+        }
+
+        let header = decode_header(&self.signature).map_err(|_| {
+            RoleScopeCatalogueError::Invalid("catalogue signature header is invalid")
+        })?;
+        let resolved = resolver.resolve(header.kid.as_deref()).map_err(|_| {
+            RoleScopeCatalogueError::Invalid(
+                "catalogue verification key is unavailable or rejected",
+            )
+        })?;
+        if resolved.algorithm != header.alg {
+            return invalid("catalogue signature algorithm does not match resolved key");
+        }
+        if let Some(expected_kid) = resolved.kid.as_deref()
+            && header.kid.as_deref() != Some(expected_kid)
+        {
+            return invalid("catalogue signature key id does not match resolved key");
+        }
+
+        let mut validation = Validation::new(resolved.algorithm);
+        validation.algorithms = vec![resolved.algorithm];
+        validation.set_issuer(&[expected_issuer]);
+        validation.set_audience(&[expected_audience]);
+        // Validate iat/exp deterministically against `now` and `options` below.
+        validation.validate_exp = false;
+        validation.validate_nbf = false;
+        validation.required_spec_claims.clear();
+        validation
+            .required_spec_claims
+            .extend(["exp", "iat", "iss", "aud"].into_iter().map(str::to_string));
+
+        let token_data = decode::<RoleScopeCatalogueClaims>(
+            &self.signature,
+            &resolved.decoding_key,
+            &validation,
+        )
+        .map_err(|_| RoleScopeCatalogueError::Invalid("catalogue signature verification failed"))?;
+        let claims = token_data.claims;
+
+        let expires_at = OffsetDateTime::from_unix_timestamp(claims.exp).map_err(|_| {
+            RoleScopeCatalogueError::Invalid("catalogue signature expiry is out of range")
+        })?;
+        OffsetDateTime::from_unix_timestamp(claims.iat).map_err(|_| {
+            RoleScopeCatalogueError::Invalid("catalogue signature issued-at is out of range")
+        })?;
+
+        claims.validate_binding_with_options(
+            self,
+            expected_issuer,
+            expected_audience,
+            now.unix_timestamp(),
+            options,
+        )?;
+        let expansion =
+            StaticRoleScopeExpansion::new(&claims.catalogue).map_err(|error| match error {
+                RoleScopeExpansionError::InvalidCatalogue(message) => {
+                    RoleScopeCatalogueError::Invalid(message)
+                }
+                _ => {
+                    RoleScopeCatalogueError::Invalid("catalogue expansion could not be constructed")
+                }
+            })?;
+
+        Ok(VerifiedRoleScopeCatalogue {
+            expansion,
+            expires_at,
+            claims,
+        })
+    }
+}
+
+/// Cryptographically verified role-scope catalogue ready for role expansion
+/// and cache expiry scheduling.
+#[derive(Clone, Debug)]
+pub struct VerifiedRoleScopeCatalogue {
+    /// Deterministic role-to-scope expansion built from the verified catalogue.
+    pub expansion: StaticRoleScopeExpansion,
+    /// Authoritative signed expiry timestamp (`claims.exp`).
+    pub expires_at: OffsetDateTime,
+    /// Verified claims carried by the catalogue signature.
+    pub claims: RoleScopeCatalogueClaims,
+}
+
+impl VerifiedRoleScopeCatalogue {
+    /// Returns the verified role-scope catalogue payload.
+    pub fn catalogue(&self) -> &RoleScopeCatalogue {
+        &self.claims.catalogue
+    }
 }
 
 /// Claims carried by a host-signed role-scope catalogue token.
@@ -319,6 +433,9 @@ impl RoleScopeCatalogueValidationOptions {
     }
 
     /// Sets symmetric clock-skew leeway for `iat` and `exp` validation.
+    ///
+    /// Validation accepts values in
+    /// `0..=MAX_ROLE_SCOPE_CATALOGUE_CLOCK_SKEW_LEEWAY_SECONDS`.
     pub fn with_clock_skew_leeway_seconds(mut self, seconds: i64) -> Self {
         self.clock_skew_leeway_seconds = seconds;
         self
@@ -374,6 +491,13 @@ impl RoleScopeCatalogueClaims {
         options: RoleScopeCatalogueValidationOptions,
     ) -> Result<(), RoleScopeCatalogueError> {
         envelope.validate_structure()?;
+        if expected_issuer.trim().is_empty()
+            || expected_audience.trim().is_empty()
+            || expected_issuer.chars().any(char::is_control)
+            || expected_audience.chars().any(char::is_control)
+        {
+            return invalid("expected issuer and audience must not be empty");
+        }
         if self.purpose != ROLE_SCOPE_CATALOGUE_PURPOSE
             || self.iss != expected_issuer
             || self.aud != expected_audience
@@ -383,10 +507,24 @@ impl RoleScopeCatalogueClaims {
         }
         if options.maximum_lifetime_seconds <= 0
             || options.clock_skew_leeway_seconds < 0
-            || self.iat > now.saturating_add(options.clock_skew_leeway_seconds)
-            || self.exp <= now.saturating_sub(options.clock_skew_leeway_seconds)
-            || self.exp <= self.iat
-            || self.exp.saturating_sub(self.iat) > options.maximum_lifetime_seconds
+            || options.clock_skew_leeway_seconds
+                > MAX_ROLE_SCOPE_CATALOGUE_CLOCK_SKEW_LEEWAY_SECONDS
+        {
+            return invalid("catalogue signature lifetime is invalid");
+        }
+        let Some(latest_iat) = now.checked_add(options.clock_skew_leeway_seconds) else {
+            return invalid("catalogue signature lifetime is invalid");
+        };
+        let Some(earliest_exp) = now.checked_sub(options.clock_skew_leeway_seconds) else {
+            return invalid("catalogue signature lifetime is invalid");
+        };
+        let Some(lifetime) = self.exp.checked_sub(self.iat) else {
+            return invalid("catalogue signature lifetime is invalid");
+        };
+        if self.iat > latest_iat
+            || self.exp <= earliest_exp
+            || lifetime <= 0
+            || lifetime > options.maximum_lifetime_seconds
         {
             return invalid("catalogue signature lifetime is invalid");
         }
@@ -547,8 +685,8 @@ fn validate_value(value: &str) -> Result<(), RoleScopeCatalogueError> {
     if value.is_empty()
         || value.len() > MAX_ROLE_SCOPE_CATALOGUE_VALUE_LENGTH
         || value
-            .bytes()
-            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
     {
         return invalid("catalogue contains an empty, oversized, or whitespace-bearing value");
     }
@@ -558,7 +696,7 @@ fn validate_value(value: &str) -> Result<(), RoleScopeCatalogueError> {
 fn validate_display_name(value: &str) -> Result<(), RoleScopeCatalogueError> {
     if value.trim().is_empty()
         || value.len() > MAX_ROLE_SCOPE_CATALOGUE_VALUE_LENGTH
-        || value.bytes().any(|byte| byte.is_ascii_control())
+        || value.chars().any(char::is_control)
     {
         return invalid("catalogue contains an invalid role name");
     }
@@ -851,5 +989,219 @@ mod tests {
             .validate_structure()
             .is_err()
         );
+    }
+
+    #[test]
+    fn binding_validation_uses_checked_arithmetic_and_bounded_leeway() {
+        let cat = catalogue();
+        let envelope = SignedRoleScopeCatalogue::new(cat.clone(), "signed.token.value");
+
+        // Excessive or negative clock skew leeway is rejected even when it would
+        // otherwise allow an expired catalogue via saturation.
+        let expired = RoleScopeCatalogueClaims::new(
+            cat.clone(),
+            "https://issuer.test",
+            "resource-servers",
+            1_000,
+            1_300,
+        );
+        for leeway in [
+            -1,
+            MAX_ROLE_SCOPE_CATALOGUE_CLOCK_SKEW_LEEWAY_SECONDS + 1,
+            i64::MAX,
+        ] {
+            assert!(
+                expired
+                    .validate_binding_with_options(
+                        &envelope,
+                        "https://issuer.test",
+                        "resource-servers",
+                        2_000,
+                        RoleScopeCatalogueValidationOptions::default()
+                            .with_maximum_lifetime_seconds(300)
+                            .with_clock_skew_leeway_seconds(leeway),
+                    )
+                    .is_err(),
+                "leeway {leeway} must be rejected"
+            );
+        }
+
+        // Exact maximum leeway boundary is accepted when arithmetic does not overflow.
+        expired
+            .validate_binding_with_options(
+                &envelope,
+                "https://issuer.test",
+                "resource-servers",
+                1_300 + MAX_ROLE_SCOPE_CATALOGUE_CLOCK_SKEW_LEEWAY_SECONDS - 1,
+                RoleScopeCatalogueValidationOptions::default()
+                    .with_maximum_lifetime_seconds(300)
+                    .with_clock_skew_leeway_seconds(
+                        MAX_ROLE_SCOPE_CATALOGUE_CLOCK_SKEW_LEEWAY_SECONDS,
+                    ),
+            )
+            .unwrap();
+
+        // Overflow on `now + leeway` fails closed.
+        let near_max = RoleScopeCatalogueClaims::new(
+            cat.clone(),
+            "https://issuer.test",
+            "resource-servers",
+            i64::MAX - 10,
+            i64::MAX,
+        );
+        assert!(
+            near_max
+                .validate_binding_with_options(
+                    &envelope,
+                    "https://issuer.test",
+                    "resource-servers",
+                    i64::MAX,
+                    RoleScopeCatalogueValidationOptions::default()
+                        .with_maximum_lifetime_seconds(100)
+                        .with_clock_skew_leeway_seconds(1),
+                )
+                .is_err()
+        );
+
+        // Overflow on `now - leeway` fails closed.
+        let near_min = RoleScopeCatalogueClaims::new(
+            cat.clone(),
+            "https://issuer.test",
+            "resource-servers",
+            i64::MIN,
+            i64::MIN + 10,
+        );
+        assert!(
+            near_min
+                .validate_binding_with_options(
+                    &envelope,
+                    "https://issuer.test",
+                    "resource-servers",
+                    i64::MIN,
+                    RoleScopeCatalogueValidationOptions::default()
+                        .with_maximum_lifetime_seconds(100)
+                        .with_clock_skew_leeway_seconds(1),
+                )
+                .is_err()
+        );
+
+        // Overflow on `exp - iat` fails closed even with maximum_lifetime_seconds = i64::MAX.
+        let overflowing_lifetime = RoleScopeCatalogueClaims::new(
+            cat,
+            "https://issuer.test",
+            "resource-servers",
+            -1,
+            i64::MAX,
+        );
+        assert!(
+            overflowing_lifetime
+                .validate_binding_with_options(
+                    &envelope,
+                    "https://issuer.test",
+                    "resource-servers",
+                    0,
+                    RoleScopeCatalogueValidationOptions::default()
+                        .with_maximum_lifetime_seconds(i64::MAX),
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn binding_validation_rejects_empty_or_whitespace_expected_issuer_and_audience() {
+        let cat = catalogue();
+        let envelope = SignedRoleScopeCatalogue::new(cat.clone(), "signed.token.value");
+
+        for blank in ["", "   ", "\t", "\u{00A0}", "\u{2003}", "\u{0085}", "\0"] {
+            let blank_iss_claims =
+                RoleScopeCatalogueClaims::new(cat.clone(), blank, "resource-servers", 1_000, 1_300);
+            assert!(
+                blank_iss_claims
+                    .validate_binding(&envelope, blank, "resource-servers", 1_100, 300)
+                    .is_err(),
+                "expected_issuer {blank:?} must be rejected"
+            );
+
+            let blank_aud_claims = RoleScopeCatalogueClaims::new(
+                cat.clone(),
+                "https://issuer.test",
+                blank,
+                1_000,
+                1_300,
+            );
+            assert!(
+                blank_aud_claims
+                    .validate_binding(&envelope, "https://issuer.test", blank, 1_100, 300)
+                    .is_err(),
+                "expected_audience {blank:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn catalogue_validation_rejects_unicode_whitespace_and_control_characters() {
+        let forbidden_in_values = [
+            "a\u{00A0}b",
+            "a\u{2003}b",
+            "a\u{0085}b",
+            "a\u{009B}b",
+            "a b",
+            "a\0b",
+        ];
+
+        for bad in forbidden_in_values {
+            let mut bad_version = catalogue();
+            bad_version.version = bad.to_owned();
+            assert!(
+                bad_version.validate().is_err(),
+                "version {bad:?} must be rejected"
+            );
+
+            let mut bad_scope = catalogue();
+            bad_scope.scopes.push(RoleScopeDefinition::new(bad));
+            assert!(
+                bad_scope.validate().is_err(),
+                "scope {bad:?} must be rejected"
+            );
+
+            let mut bad_role_id = catalogue();
+            bad_role_id
+                .roles
+                .push(RoleScopeGrant::new(bad, "Valid Name", ["inventory.read"]));
+            assert!(
+                bad_role_id.validate().is_err(),
+                "role id {bad:?} must be rejected"
+            );
+
+            let mut bad_pattern = catalogue();
+            bad_pattern.exact_only_scope_patterns.push(bad.to_owned());
+            assert!(
+                bad_pattern.validate().is_err(),
+                "pattern {bad:?} must be rejected"
+            );
+        }
+
+        // Display names allow normal spaces but reject Unicode control characters
+        // and Unicode whitespace-only names.
+        let mut space_name = catalogue();
+        space_name.roles[0].name = "Inventory Operator".to_owned();
+        space_name.validate().unwrap();
+
+        for bad_name in [
+            "",
+            "   ",
+            "\u{00A0}",
+            "\u{2003}",
+            "Op\u{0085}erator",
+            "Op\u{009B}erator",
+            "Op\0erator",
+        ] {
+            let mut bad_display = catalogue();
+            bad_display.roles[0].name = bad_name.to_owned();
+            assert!(
+                bad_display.validate().is_err(),
+                "role display name {bad_name:?} must be rejected"
+            );
+        }
     }
 }

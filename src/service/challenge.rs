@@ -26,13 +26,19 @@ where
     where
         S: LoginChallengeStore,
     {
+        let principal = principal.into();
+        if principal.trim().is_empty() {
+            return Err(AuthError::InvalidConfiguration(
+                "login challenge principal must not be empty".to_string(),
+            ));
+        }
         validate_login_challenge_options(&options)?;
         let code = generate_numeric_code(options.code_length);
         let code_hash = self.hash_password_async(&code).await?;
         let now = self.login_challenge_clock.now();
         let challenge = StoredLoginChallenge {
             id: Uuid::new_v4(),
-            principal: principal.into(),
+            principal,
             code_hash,
             created_at: now,
             expires_at: crate::util::checked_expiry(now, options.ttl, "login challenge ttl")?,
@@ -45,11 +51,11 @@ where
 
         Ok(IssuedLoginChallenge {
             challenge_id: challenge.id,
-            principal: challenge.principal,
+            principal: challenge.principal.clone(),
             code,
             expires_at: challenge.expires_at,
             max_attempts: challenge.max_attempts,
-            channel: challenge.channel,
+            channel: challenge.channel.clone(),
         })
     }
 
@@ -234,9 +240,9 @@ where
         }
         Ok(VerifiedLoginChallenge {
             challenge_id,
-            principal: reserved.principal,
+            principal: reserved.principal.clone(),
             verified_at,
-            channel: reserved.channel,
+            channel: reserved.channel.clone(),
         })
     }
 }

@@ -169,10 +169,11 @@ pub use combined::{AccessTokenAuth, CombinedAuth};
 pub use config::{
     AccessTokenScopeClaimFormat, AuthConfig, AuthRateLimitConfig, AuthRateLimitPolicy,
     ClientMetadata, DEFAULT_MAX_PASSWORD_BYTES, DEFAULT_MAX_SESSION_LIFETIME, JwtSigningConfig,
-    JwtVerificationKey, LegacyScopeClaims, MAX_PASSWORD_BYTES_LIMIT,
-    MAX_PREVIOUS_VERIFICATION_KEYS, MicrosoftEntraConfig, MicrosoftEntraTenant,
-    OAuthBrowserBinding, OAuthResponseMode, OidcProviderConfig, OidcProviderKind,
-    PasswordHashingConfig,
+    JwtVerificationKey, LegacyScopeClaims, MAX_OIDC_CACHE_TTL, MAX_OIDC_CLOCK_SKEW,
+    MAX_OIDC_JWKS_FORCED_REFRESH_COOLDOWN, MAX_PASSWORD_BYTES_LIMIT,
+    MAX_PREVIOUS_VERIFICATION_KEYS, MAX_RATE_LIMIT_DURATION, MicrosoftEntraConfig,
+    MicrosoftEntraTenant, OAuthBrowserBinding, OAuthResponseMode, OidcProviderConfig,
+    OidcProviderKind, PasswordHashingConfig,
 };
 pub use decision::{
     AuthorizationDecision, AuthorizationDecisionHook, AuthorizationInvocation,
@@ -187,8 +188,10 @@ pub use grant::{
 pub use graphql::{
     GraphqlRefreshCookieConfig, GraphqlRefreshCookieDirective, GraphqlTopLevelField,
     auth_runtime_from_ctx_opt, auth_user_from_ctx, auth_user_from_ctx_opt,
-    channel_identity_from_ctx, channel_identity_from_ctx_opt, graphql_refresh_cookie_directive,
-    principal_from_ctx, principal_from_ctx_opt, scope_matcher_from_ctx,
+    auth_user_from_ctx_strict, auth_user_from_ctx_strict_opt, channel_identity_from_ctx,
+    channel_identity_from_ctx_opt, graphql_refresh_cookie_directive, principal_from_ctx,
+    principal_from_ctx_opt, principal_from_ctx_strict, principal_from_ctx_strict_opt,
+    scope_matcher_from_ctx,
 };
 pub use guards::{
     RequireAllPrincipalScopes, RequireAllRoles, RequireAllScopes, RequireAnyPrincipalScope,
@@ -239,15 +242,17 @@ pub use principal_reference::{
     PrincipalReference, PrincipalReferenceKind, ResolvedPrincipal, VerifiedActiveUserSession,
     VerifiedActiveUserSessionResolver,
 };
-pub use purpose_grant::{PurposeBoundGrantReference, PurposeGrantStatus};
+pub use purpose_grant::{PurposeBoundGrantReference, PurposeGrantBoundary, PurposeGrantStatus};
 pub use role_scope::{
+    MAX_ROLE_SCOPE_CATALOGUE_CLOCK_SKEW_LEEWAY_SECONDS,
     MAX_ROLE_SCOPE_CATALOGUE_EXACT_ONLY_PATTERNS, MAX_ROLE_SCOPE_CATALOGUE_ROLES,
     MAX_ROLE_SCOPE_CATALOGUE_SCOPES, MAX_ROLE_SCOPE_CATALOGUE_SCOPES_PER_ROLE,
     MAX_ROLE_SCOPE_CATALOGUE_SIGNATURE_BYTES, MAX_ROLE_SCOPE_CATALOGUE_VALUE_LENGTH,
     ROLE_SCOPE_CATALOGUE_PURPOSE, RoleScopeCatalogue, RoleScopeCatalogueClaims,
     RoleScopeCatalogueError, RoleScopeCatalogueValidationOptions, RoleScopeDefinition,
     RoleScopeExpansion, RoleScopeExpansionError, RoleScopeExpansionProvider, RoleScopeGrant,
-    SignedRoleScopeCatalogue, StaticRoleScopeExpansion, effective_scopes,
+    SignedRoleScopeCatalogue, StaticRoleScopeExpansion, VerifiedRoleScopeCatalogue,
+    effective_scopes,
 };
 pub use scope_match::{
     AuthRuntime, ExactScopeMatch, HierarchicalScopeMatch, HierarchicalScopeOptions,
@@ -268,8 +273,10 @@ pub use token_decode::{
     MAX_ACCESS_TOKEN_SCOPE_LENGTH, MAX_ACCESS_TOKEN_SCOPES, PurposePolicy,
 };
 pub use token_status::{
-    AlwaysActiveTokenStatus, ReauthorizationPolicy, StatusCheckFailureMode, TokenStatus,
-    TokenStatusChecker, TokenStatusRequest, revalidate_sensitive_principal,
+    AlwaysActiveTokenStatus, ReauthorizationPolicy, RevalidatedPrincipal, StatusCheckFailureMode,
+    TokenStatus, TokenStatusChecker, TokenStatusRequest, revalidate_sensitive_principal,
+    revalidate_sensitive_principal_with_deadline,
+    revalidate_sensitive_principal_with_scope_matcher,
 };
 pub use validator::{AccessTokenValidator, AccessTokenValidatorBuilder};
 

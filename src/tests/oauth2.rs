@@ -339,6 +339,11 @@ async fn token_endpoint_failures_are_typed_and_never_echo_provider_text() {
         Err(()),
         Ok(json!({"token_type": "bearer"})),
         Ok(json!({"access_token": "", "token_type": "bearer"})),
+        Ok(
+            json!({"access_token": "provider-secret-text\r\nX-Injected: 1", "token_type": "bearer"}),
+        ),
+        Ok(json!({"access_token": "provider-secret-text token", "token_type": "bearer"})),
+        Ok(json!({"access_token": "provider-secret-text\u{0000}", "token_type": "bearer"})),
         Ok(json!({"access_token": "provider-secret-text"})),
         Ok(json!({"access_token": "provider-secret-text", "token_type": "mac"})),
         Ok(
@@ -389,6 +394,8 @@ async fn userinfo_failures_and_unusable_subjects_are_refused() {
     for subject in [
         json!(null),
         json!(""),
+        json!("   "),
+        json!("\t"),
         json!(true),
         json!(1.5),
         json!({"nested": 1}),
@@ -646,6 +653,15 @@ fn constructors_fail_closed_on_unsafe_configuration() {
         Box::new(|config| config.state_ttl = Duration::ZERO),
         Box::new(|config| config.profile.subject_pointer = "/".to_string()),
         Box::new(|config| config.profile.subject_pointer = "id".to_string()),
+        Box::new(|config| config.profile.subject_pointer = "/user~2id".to_string()),
+        Box::new(|config| config.profile.subject_pointer = "/user~".to_string()),
+        Box::new(|config| config.profile.subject_pointer = "/~~0".to_string()),
+        Box::new(|config| config.token_endpoint = "http://[::1].evil.com/token".to_string()),
+        Box::new(|config| config.token_endpoint = "http://localhost:80\\evil.com".to_string()),
+        Box::new(|config| config.token_endpoint = "http://localhost:80:80/token".to_string()),
+        Box::new(|config| {
+            config.authorization_endpoint = "https://github.com/authorize#frag".to_string()
+        }),
         Box::new(|config| config.profile.email_pointer = Some(String::new())),
         Box::new(|config| {
             config.profile.email_verification = OAuth2EmailVerification::Pointer("x".to_string())
@@ -764,4 +780,48 @@ fn client_secrets_deserialize_but_never_serialize() {
     with_secret["client_secret"] = json!("entra-secret");
     let restored: OidcProviderConfig = serde_json::from_value(with_secret).unwrap();
     assert_eq!(restored.client_secret.as_deref(), Some("entra-secret"));
+}
+
+#[tokio::test]
+async fn oauth2_profile_fields_reject_whitespace_only_and_control_chars_and_accept_valid_rfc6901_escapes()
+ {
+    let (profile, _) = profile_for(
+        github_config(),
+        json!({
+            "id": 42,
+            "email": "   ",
+            "name": "Alice\r\nEvil",
+            "avatar_url": "https://example.test/\u{0000}avatar.png"
+        }),
+        Some(Ok(json!([
+            {"email": "bad\n@example.test", "primary": true, "verified": true},
+            {"email": "   ", "primary": true, "verified": true},
+            {"email": "valid@example.test", "primary": true, "verified": true}
+        ]))),
+    )
+    .await;
+    let profile = profile.unwrap();
+    assert_eq!(profile.email.as_deref(), Some("valid@example.test"));
+    assert_eq!(profile.email_verified, Some(true));
+    assert_eq!(profile.name, None);
+    assert_eq!(profile.picture, None);
+
+    // Valid RFC 6901 ~0 (~) and ~1 (/) pointer escapes are accepted and resolved.
+    let mut escaped = github_config();
+    escaped.profile.subject_pointer = "/user~0id".to_string();
+    escaped.profile.name_pointer = Some("/display~1name".to_string());
+    escaped.verified_email_list = None;
+    escaped.validate().unwrap();
+    let (profile, _) = profile_for(
+        escaped,
+        json!({
+            "user~id": "escaped-sub",
+            "display/name": "Escaped Name"
+        }),
+        None,
+    )
+    .await;
+    let profile = profile.unwrap();
+    assert_eq!(profile.subject, "escaped-sub");
+    assert_eq!(profile.name.as_deref(), Some("Escaped Name"));
 }

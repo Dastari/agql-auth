@@ -121,38 +121,31 @@ pub(crate) struct AccessTokenClaims {
 pub(crate) struct AccessTokenDecodeConfig {
     pub(crate) decoding_key: DecodingKey,
     pub(crate) validation: Validation,
-    pub(crate) expected_kid: Option<String>,
     pub(crate) leeway_seconds: u64,
     pub(crate) purpose_policy: PurposePolicy,
     pub(crate) legacy_scope_claims: LegacyScopeClaims,
     pub(crate) claim_requirements: ClaimRequirements,
     /// Key or certificate the host verified for this request, compared with
-    /// `cnf` when [`ClaimRequirements::require_cnf`] is set.
+    /// `cnf` whenever the token carries a confirmation binding.
     pub(crate) presented_confirmation: Option<PresentedConfirmation>,
     pub(crate) clock: Arc<dyn Clock>,
-    /// When set, algorithm is taken from the resolved key path instead.
-    pub(crate) allowed_algorithms: Vec<jsonwebtoken::Algorithm>,
 }
 
 impl AccessTokenDecodeConfig {
     pub(crate) fn for_service(
         decoding_key: DecodingKey,
         validation: Validation,
-        expected_kid: Option<String>,
         legacy_scope_claims: LegacyScopeClaims,
     ) -> Self {
-        let allowed_algorithms = validation.algorithms.clone();
         Self {
             decoding_key,
             validation,
-            expected_kid,
             leeway_seconds: 0,
             purpose_policy: PurposePolicy::RequireAccessToken,
             legacy_scope_claims,
             claim_requirements: ClaimRequirements::default(),
             presented_confirmation: None,
             clock: Arc::new(SystemClock),
-            allowed_algorithms,
         }
     }
 }
@@ -162,17 +155,8 @@ pub(crate) fn decode_access_token_claims(
     config: &AccessTokenDecodeConfig,
 ) -> AuthResult<DecodedAccessTokenClaims> {
     let header = decode_header(token).map_err(|_| AuthError::InvalidAccessToken)?;
-    if !config.allowed_algorithms.contains(&header.alg)
-        && !config.validation.algorithms.contains(&header.alg)
-    {
+    if !config.validation.algorithms.contains(&header.alg) {
         return Err(AuthError::InvalidAccessToken);
-    }
-
-    if let Some(expected_kid) = &config.expected_kid {
-        match header.kid.as_deref() {
-            Some(actual_kid) if actual_kid == expected_kid => {}
-            _ => return Err(AuthError::InvalidAccessToken),
-        }
     }
 
     let mut validation = config.validation.clone();
@@ -187,30 +171,41 @@ pub(crate) fn decode_access_token_claims(
 
     validate_time_claims(&claims, config)?;
     validate_type_and_purpose(&claims, config.purpose_policy)?;
+    if claims.sub.trim().is_empty() || claims.sub.chars().any(char::is_control) {
+        return Err(AuthError::InvalidAccessToken);
+    }
     Uuid::parse_str(&claims.sid).map_err(|_| AuthError::InvalidAccessToken)?;
     let scopes = parse_access_token_scopes(&claims, config.legacy_scope_claims)?;
+    let verified_audience = resolve_verified_audience(&claims, &validation);
 
-    let metadata = claims_to_metadata(&claims);
+    let metadata = claims_to_metadata(&claims, verified_audience.as_deref());
     config
         .claim_requirements
         .validate_with_confirmation(&metadata, config.presented_confirmation.as_ref())
         .map_err(|_| AuthError::InvalidAccessToken)?;
-    // A caller that presents proof-of-possession material always gets the
-    // binding checked when the token carries one, even without require_cnf.
-    if let Some(presented) = &config.presented_confirmation
-        && metadata.cnf.is_some()
-    {
+    // Any token carrying `cnf` is sender-constrained and must prove possession,
+    // regardless of `require_cnf` (which only rejects tokens *without* `cnf`).
+    if metadata.cnf.is_some() {
+        let presented = config
+            .presented_confirmation
+            .as_ref()
+            .ok_or(AuthError::InvalidAccessToken)?;
         metadata
             .verify_confirmation(presented)
             .map_err(|_| AuthError::InvalidAccessToken)?;
     }
 
-    Ok(DecodedAccessTokenClaims { claims, scopes })
+    Ok(DecodedAccessTokenClaims {
+        claims,
+        scopes,
+        verified_audience,
+    })
 }
 
 pub(crate) struct DecodedAccessTokenClaims {
     claims: AccessTokenClaims,
     scopes: Vec<String>,
+    verified_audience: Option<String>,
 }
 
 fn validate_time_claims(
@@ -262,9 +257,35 @@ fn validate_type_and_purpose(
     }
 }
 
-pub(crate) fn claims_to_metadata(claims: &AccessTokenClaims) -> AccessTokenMetadata {
+fn resolve_verified_audience(
+    claims: &AccessTokenClaims,
+    validation: &Validation,
+) -> Option<String> {
+    let expected = validation.aud.as_ref();
+    match &claims.aud {
+        JsonValue::String(aud) => (!aud.trim().is_empty()
+            && expected.is_none_or(|allowed| allowed.contains(aud)))
+        .then(|| aud.clone()),
+        JsonValue::Array(items) => items
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .find(|aud| {
+                !aud.trim().is_empty() && expected.is_none_or(|allowed| allowed.contains(*aud))
+            })
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+pub(crate) fn claims_to_metadata(
+    claims: &AccessTokenClaims,
+    verified_audience: Option<&str>,
+) -> AccessTokenMetadata {
     let expires_at = OffsetDateTime::from_unix_timestamp(claims.exp).ok();
+    let issuer = (!claims.iss.trim().is_empty()).then(|| claims.iss.clone());
     AccessTokenMetadata {
+        issuer,
+        audience: verified_audience.map(str::to_owned),
         jti: claims.jti.clone(),
         tenant_id: claims.tenant_id.clone(),
         organization_id: claims.organization_id.clone(),
@@ -292,9 +313,7 @@ pub(crate) fn valid_authorization_role_set(roles: &[String]) -> bool {
         && roles.iter().all(|role| {
             !role.is_empty()
                 && role.len() <= MAX_ACCESS_TOKEN_AUTHORIZATION_ROLE_LENGTH
-                && !role
-                    .bytes()
-                    .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+                && !role.chars().any(|ch| ch.is_whitespace() || ch.is_control())
         })
 }
 
@@ -315,7 +334,7 @@ pub(crate) fn access_token_claims_to_user(
     decoded: DecodedAccessTokenClaims,
 ) -> AuthResult<AuthUser> {
     let claims = decoded.claims;
-    let metadata = claims_to_metadata(&claims);
+    let metadata = claims_to_metadata(&claims, decoded.verified_audience.as_deref());
     Ok(AuthUser {
         user_id: claims.sub,
         session_id: Uuid::parse_str(&claims.sid).map_err(|_| AuthError::InvalidAccessToken)?,
@@ -407,7 +426,7 @@ fn valid_scope_token(scope: &str) -> bool {
             .all(|byte| matches!(byte, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
 }
 
-fn valid_scope_set(scopes: &[String]) -> bool {
+pub(crate) fn valid_scope_set(scopes: &[String]) -> bool {
     scopes.len() <= MAX_ACCESS_TOKEN_SCOPES
         && scopes.iter().all(|scope| valid_scope_token(scope))
         && scopes
