@@ -7,6 +7,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::jwt_signing::{RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A};
+use super::{MemoryApiTokenStore, MemoryRefreshTokenStore, MemoryUserStore, metadata};
 use crate::prelude::*;
 
 const THUMBPRINT: &str = "bwcK0esc3ACC3DB2Y5_lESsXE8o9ltc05O89jdN-dg2";
@@ -282,4 +283,404 @@ async fn guards_admit_delegated_tokens_only_when_opted_in() {
         )
         .await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);
+}
+
+#[tokio::test]
+async fn cnf_bound_token_cannot_downgrade_to_plain_bearer_when_require_cnf_is_false() {
+    // Mixed-mode validator: require_cnf == false allows unbound bearer tokens
+    // while still failing closed on any token carrying `cnf` without proof.
+    let validator = validator(ClaimRequirements::none());
+    let bound = sign(&claims(Some(json!({ "x5t#S256": THUMBPRINT }))));
+    let bound_bearer = format!("Bearer {bound}");
+    let unbound = sign(&claims(None));
+    let presented = PresentedConfirmation::certificate_thumbprint(THUMBPRINT);
+
+    assert!(validator.authenticate_access_token(&unbound).is_ok());
+
+    // Every non-confirmation path fails closed on a `cnf`-bound token.
+    assert!(matches!(
+        validator.authenticate_access_token(&bound),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        validator.authenticate_bearer(&bound_bearer),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        validator.inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer)),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        validator.inject_http_auth_with_confirmation(
+            Request::new("{ ok }"),
+            Some(&bound_bearer),
+            None,
+        ),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        validator
+            .authenticate_connection_init_value(&json!({ "Authorization": bound_bearer }), &[]),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        validator.authenticate_connection_init_value_with_confirmation(
+            &json!({ "Authorization": bound_bearer }),
+            &[],
+            None,
+        ),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        validator.authenticate_connection_init_value_with_confirmation(
+            &json!({ "WsAuth": bound_bearer }),
+            &["WsAuth"],
+            None,
+        ),
+        Err(AuthError::InvalidAccessToken)
+    ));
+
+    // Confirmation-aware paths succeed with matching material and fail on mismatch.
+    assert_eq!(
+        validator
+            .authenticate_connection_init_value_with_confirmation(
+                &json!({ "Authorization": bound_bearer }),
+                &[],
+                Some(&presented),
+            )
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+    assert_eq!(
+        validator
+            .authenticate_connection_init_value_with_confirmation(
+                &json!({ "WsAuth": bound_bearer }),
+                &["WsAuth"],
+                Some(&presented),
+            )
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+    assert!(matches!(
+        validator.authenticate_connection_init_value_with_confirmation(
+            &json!({ "Authorization": bound_bearer }),
+            &[],
+            Some(&PresentedConfirmation::certificate_thumbprint("wrong")),
+        ),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert_eq!(
+        validator
+            .authenticate_connection_init_value_with_confirmation(
+                &json!({ "Authorization": format!("Bearer {unbound}") }),
+                &[],
+                None,
+            )
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+
+    // Direct ClaimRequirements validation also refuses `cnf` without presentation.
+    let bound_metadata = AccessTokenMetadata {
+        cnf: Some(ConfirmationClaims {
+            x5t_s256: Some(THUMBPRINT.to_string()),
+            jkt: None,
+        }),
+        ..AccessTokenMetadata::default()
+    };
+    assert_eq!(
+        ClaimRequirements::none().validate(&bound_metadata),
+        Err(crate::ClaimRequirementError::ConfirmationNotPresented)
+    );
+    assert!(
+        ClaimRequirements::none()
+            .validate_with_confirmation(&bound_metadata, Some(&presented))
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn auth_service_and_combined_auth_enforce_cnf_with_confirmation_paths() {
+    let auth = AuthService::new(
+        AuthConfig::with_rs256_pem(RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A, "auth-key-1"),
+        Arc::new(MemoryUserStore::default()),
+        Arc::new(MemoryRefreshTokenStore::default()),
+    )
+    .unwrap();
+    let bound = sign(&claims(Some(json!({ "x5t#S256": THUMBPRINT }))));
+    let bound_bearer = format!("Bearer {bound}");
+    let presented = PresentedConfirmation::certificate_thumbprint(THUMBPRINT);
+    let wrong = PresentedConfirmation::certificate_thumbprint("wrong-thumbprint");
+
+    // AuthService fails closed without confirmation.
+    assert!(matches!(
+        auth.authenticate_access_token(&bound),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        auth.authenticate_bearer(&bound_bearer),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        auth.inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer))
+            .await,
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        auth.inject_http_auth_with_confirmation(Request::new("{ ok }"), Some(&bound_bearer), None)
+            .await,
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        auth.authenticate_connection_init_value(json!({ "Authorization": bound_bearer }))
+            .await,
+        Err(AuthError::InvalidAccessToken)
+    ));
+
+    // AuthService confirmation-aware paths verify matching proof and reject mismatches.
+    assert_eq!(
+        auth.authenticate_access_token_with_confirmation(&bound, &presented)
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+    assert_eq!(
+        auth.authenticate_bearer_with_confirmation(&bound_bearer, &presented)
+            .unwrap()
+            .user_id,
+        "user-1"
+    );
+    assert!(matches!(
+        auth.authenticate_bearer_with_confirmation(&bound_bearer, &wrong),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    let schema = Schema::build(Query, EmptyMutation, EmptySubscription).finish();
+    let injected = auth
+        .inject_http_auth_with_confirmation(
+            Request::new("{ ok }"),
+            Some(&bound_bearer),
+            Some(&presented),
+        )
+        .await
+        .unwrap();
+    let response = schema.execute(injected).await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert!(
+        auth.authenticate_connection_init_value_with_confirmation(
+            json!({ "Authorization": bound_bearer }),
+            Some(&presented),
+        )
+        .await
+        .is_ok()
+    );
+
+    // CombinedAuth works with both AccessTokenValidator and AuthService via AccessTokenAuth.
+    let api_tokens = ApiTokenService::new(Arc::new(MemoryApiTokenStore::default()));
+    let validator = validator(ClaimRequirements::none());
+    let combined_validator = CombinedAuth::new(&validator, &api_tokens);
+    let combined_service = CombinedAuth::new(&auth, &api_tokens);
+
+    for (combined_name, result) in [
+        (
+            "validator plain",
+            combined_validator
+                .inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer), metadata())
+                .await,
+        ),
+        (
+            "validator none",
+            combined_validator
+                .inject_http_auth_with_confirmation(
+                    Request::new("{ ok }"),
+                    Some(&bound_bearer),
+                    metadata(),
+                    None,
+                )
+                .await,
+        ),
+        (
+            "validator wrong",
+            combined_validator
+                .inject_http_auth_with_confirmation(
+                    Request::new("{ ok }"),
+                    Some(&bound_bearer),
+                    metadata(),
+                    Some(&wrong),
+                )
+                .await,
+        ),
+        (
+            "service plain",
+            combined_service
+                .inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer), metadata())
+                .await,
+        ),
+        (
+            "service none",
+            combined_service
+                .inject_http_auth_with_confirmation(
+                    Request::new("{ ok }"),
+                    Some(&bound_bearer),
+                    metadata(),
+                    None,
+                )
+                .await,
+        ),
+    ] {
+        assert!(
+            matches!(result, Err(AuthError::InvalidAccessToken)),
+            "{combined_name} must reject unconfirmed cnf token"
+        );
+    }
+
+    for request in [
+        combined_validator
+            .inject_http_auth_with_confirmation(
+                Request::new("{ ok }"),
+                Some(&bound_bearer),
+                metadata(),
+                Some(&presented),
+            )
+            .await
+            .unwrap(),
+        combined_service
+            .inject_http_auth_with_confirmation(
+                Request::new("{ ok }"),
+                Some(&bound_bearer),
+                metadata(),
+                Some(&presented),
+            )
+            .await
+            .unwrap(),
+    ] {
+        let response = schema.execute(request).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+    }
+}
+
+#[tokio::test]
+async fn empty_whitespace_and_control_char_cnf_thumbprints_are_rejected() {
+    let validator = validator(ClaimRequirements::none());
+    let invalid_values = [
+        "",
+        "   ",
+        "\t\n",
+        "\u{00a0}",
+        "thumb with space",
+        "thumb\0null",
+        "thumb\nnewline",
+        "thumb\u{0085}nel",
+    ];
+
+    for bad in invalid_values {
+        // Token carries bad x5t#S256 and caller offers the exact same bad value: must NOT match!
+        let bad_x5t_token = sign(&claims(Some(json!({ "x5t#S256": bad }))));
+        assert!(
+            matches!(
+                validator.authenticate_access_token_with_confirmation(
+                    &bad_x5t_token,
+                    &PresentedConfirmation::certificate_thumbprint(bad),
+                ),
+                Err(AuthError::InvalidAccessToken)
+            ),
+            "bad x5t#S256 {bad:?} must be rejected"
+        );
+
+        let bad_jkt_token = sign(&claims(Some(json!({ "jkt": bad }))));
+        assert!(
+            matches!(
+                validator.authenticate_access_token_with_confirmation(
+                    &bad_jkt_token,
+                    &PresentedConfirmation::jwk_thumbprint(bad),
+                ),
+                Err(AuthError::InvalidAccessToken)
+            ),
+            "bad jkt {bad:?} must be rejected"
+        );
+
+        // Metadata verify_confirmation returns MissingCnf for invalid token cnf
+        // and ConfirmationMismatch for invalid PresentedConfirmation.
+        let bad_meta = AccessTokenMetadata {
+            cnf: Some(ConfirmationClaims {
+                x5t_s256: Some(bad.to_string()),
+                jkt: None,
+            }),
+            ..AccessTokenMetadata::default()
+        };
+        assert_eq!(
+            bad_meta.verify_confirmation(&PresentedConfirmation::certificate_thumbprint(bad)),
+            Err(crate::ClaimRequirementError::MissingCnf)
+        );
+
+        let valid_meta = AccessTokenMetadata {
+            cnf: Some(ConfirmationClaims {
+                x5t_s256: Some(THUMBPRINT.to_string()),
+                jkt: None,
+            }),
+            ..AccessTokenMetadata::default()
+        };
+        assert_eq!(
+            valid_meta.verify_confirmation(&PresentedConfirmation::certificate_thumbprint(bad)),
+            Err(crate::ClaimRequirementError::ConfirmationMismatch)
+        );
+        // Invalid secondary presented field also fails closed.
+        assert_eq!(
+            valid_meta.verify_confirmation(
+                &PresentedConfirmation::certificate_thumbprint(THUMBPRINT).with_jwk_thumbprint(bad)
+            ),
+            Err(crate::ClaimRequirementError::ConfirmationMismatch)
+        );
+    }
+
+    // Empty `cnf: {}` fails closed even when require_cnf == false.
+    let empty_cnf_token = sign(&claims(Some(json!({}))));
+    assert!(matches!(
+        validator.authenticate_access_token(&empty_cnf_token),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    assert!(matches!(
+        validator.authenticate_access_token_with_confirmation(
+            &empty_cnf_token,
+            &PresentedConfirmation::certificate_thumbprint(THUMBPRINT),
+        ),
+        Err(AuthError::InvalidAccessToken)
+    ));
+
+    // Sessionless issuance also refuses invalid cnf thumbprints.
+    let auth = AuthService::new(
+        AuthConfig::with_rs256_pem(RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A, "auth-key-1"),
+        Arc::new(MemoryUserStore::default()),
+        Arc::new(MemoryRefreshTokenStore::default()),
+    )
+    .unwrap();
+    for bad_cnf in [
+        ConfirmationClaims::default(),
+        ConfirmationClaims {
+            x5t_s256: Some(String::new()),
+            jkt: None,
+        },
+        ConfirmationClaims {
+            x5t_s256: None,
+            jkt: Some("   ".to_string()),
+        },
+        ConfirmationClaims {
+            x5t_s256: Some(THUMBPRINT.to_string()),
+            jkt: Some("bad\0jkt".to_string()),
+        },
+    ] {
+        let mut request = AccessTokenOnlyRequest::new(
+            "svc-1",
+            vec![],
+            vec![],
+            SessionContext::for_auth_method(AuthMethod::ServiceToken),
+        );
+        request.cnf = Some(bad_cnf);
+        assert!(matches!(
+            auth.issue_access_token_only(request).await,
+            Err(AuthError::InvalidConfiguration(_))
+        ));
+    }
 }

@@ -9,7 +9,6 @@ fn detailed_errors() -> Vec<AuthError> {
         AuthError::PasswordHashing(secret.clone()),
         AuthError::TokenCreation(secret.clone()),
         AuthError::InvalidConfiguration(secret.clone()),
-        AuthError::Config(secret.clone()),
         AuthError::OidcDiscovery(secret.clone()),
         AuthError::OidcTokenExchange(secret.clone()),
         AuthError::OidcCallback(secret.clone()),
@@ -55,8 +54,33 @@ fn diagnostic_keeps_internal_detail_for_logs() {
         AuthError::InvalidCredentials.diagnostic().to_string(),
         "invalid credentials"
     );
-    let boxed: Box<dyn std::error::Error> = Box::new(AuthError::Config("secret".into()));
+    let boxed: Box<dyn std::error::Error> =
+        Box::new(AuthError::InvalidConfiguration("secret".into()));
     assert_eq!(boxed.to_string(), "invalid configuration");
+
+    let throttled = AuthError::AuthThrottled {
+        retry_after_seconds: 15,
+    };
+    assert_eq!(throttled.to_string(), "rate limited");
+    assert_eq!(
+        throttled.diagnostic().to_string(),
+        "authentication flow is temporarily throttled (retry after 15s)"
+    );
+
+    let locked = AuthError::AuthLocked {
+        retry_after_seconds: 60,
+    };
+    assert_eq!(locked.to_string(), "rate limited");
+    assert_eq!(
+        locked.diagnostic().to_string(),
+        "authentication flow is temporarily locked (retry after 60s)"
+    );
+
+    let revoked = AuthError::ApiTokenRevoked;
+    assert_eq!(revoked.public_code(), "API_TOKEN_REVOKED");
+    assert_eq!(revoked.public_message(), "api token revoked");
+    assert_eq!(revoked.to_string(), "api token revoked");
+    assert_eq!(revoked.diagnostic().to_string(), "api token revoked");
 }
 
 struct LeakyQuery;

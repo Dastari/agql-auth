@@ -4,9 +4,13 @@ use async_trait::async_trait;
 use time::{Duration, OffsetDateTime};
 
 use crate::AuthResult;
+use crate::assurance::MfaAcceptance;
 use crate::claims::AccessTokenMetadata;
 use crate::errors::AuthError;
-use crate::models::AuthPrincipal;
+use crate::models::{AuthPrincipal, AuthUser};
+use crate::principal_reference::clear_user_assurance;
+use crate::scope_match::{ExactScopeMatch, ScopeMatch};
+use crate::session::MfaState;
 
 /// Status of an authenticated principal relative to revocation/expiry policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +167,11 @@ impl ReauthorizationPolicy {
     }
 }
 
-/// Revalidates an accepted credential immediately before a sensitive operation.
+/// Revalidates an accepted credential immediately before a sensitive operation
+/// using [`ExactScopeMatch`].
+///
+/// For hierarchical scope matching (such as [`crate::HierarchicalScopeMatch`]),
+/// use [`revalidate_sensitive_principal_with_scope_matcher`].
 ///
 /// `now` must come from the host's trusted evaluation clock immediately before
 /// this call, using the same time basis as token expiry. Never cache or reuse a
@@ -176,13 +184,16 @@ impl ReauthorizationPolicy {
 /// meet this contract. The resolver must reject disabled/deleted principals and
 /// read current grants. Errors propagate without fail-open or periodic caching.
 ///
-/// The result preserves the accepted credential's bindings and assurance while
-/// intersecting its roles/scopes with current authority. Resolvers must retain
-/// the exact credential reference for this operation, including token identity;
-/// a replacement credential is not proof that the accepted token is active.
-/// For ordinary sessions, [`crate::ResolvedPrincipal::from_current_session`]
-/// explicitly permits a separately verified current session projection, retaining
-/// the exact original reference and independent current expiry. The legacy
+/// The result preserves the accepted credential's bindings while clamping its
+/// expiry to `min(accepted, current)`, reconciling assurance and MFA against
+/// current authority (so downgrades take effect immediately and upgrades never
+/// widen the credential), and intersecting its roles/scopes with current
+/// authority. Resolvers must retain the exact credential reference for this
+/// operation, including token identity; a replacement credential is not proof
+/// that the accepted token is active. For ordinary sessions,
+/// [`crate::ResolvedPrincipal::from_current_session`] explicitly permits a
+/// separately verified current session projection, retaining the exact original
+/// reference and independent current expiry. The legacy
 /// [`crate::ResolvedPrincipal::new`] path still requires exact token identity.
 /// Session-bound delegation is the explicit exception: the resolver supplies
 /// its authoritative parent session using the existing reference contract,
@@ -199,6 +210,39 @@ pub async fn revalidate_sensitive_principal(
     checker: &dyn TokenStatusChecker,
     now: OffsetDateTime,
 ) -> AuthResult<AuthPrincipal> {
+    revalidate_sensitive_principal_with_scope_matcher(
+        accepted,
+        resolver,
+        checker,
+        now,
+        &ExactScopeMatch,
+    )
+    .await
+}
+
+/// Revalidates an accepted credential immediately before a sensitive operation,
+/// intersecting accepted scopes against current authority using `scope_matcher`.
+///
+/// Each accepted scope is retained only when `scope_matcher.has_scope` reports
+/// that the resolved current principal's scopes still satisfy it. Accepted
+/// scopes are never widened to a broader wildcard held by `current`.
+///
+/// When revalidating a [`crate::AccessTokenGrantKind::SessionBoundDelegation`]
+/// with hierarchical scopes, the host's [`crate::CurrentPrincipalResolver`]
+/// should also construct [`crate::ResolvedPrincipal`] via
+/// [`crate::ResolvedPrincipal::new_with_scope_matcher`] using the same
+/// `scope_matcher` so the delegated view does not pre-filter scopes with exact
+/// matching.
+///
+/// Expired user credentials fail with [`AuthError::AccessTokenExpired`];
+/// expired API tokens fail with [`AuthError::ApiTokenExpired`].
+pub async fn revalidate_sensitive_principal_with_scope_matcher(
+    accepted: &AuthPrincipal,
+    resolver: &dyn crate::CurrentPrincipalResolver,
+    checker: &dyn TokenStatusChecker,
+    now: OffsetDateTime,
+    scope_matcher: &dyn ScopeMatch,
+) -> AuthResult<AuthPrincipal> {
     let reference = accepted.reference();
     if reference.subject.trim().is_empty()
         || reference
@@ -208,8 +252,11 @@ pub async fn revalidate_sensitive_principal(
     {
         return Err(AuthError::Forbidden);
     }
-    if reference.expires_at.is_none_or(|expiry| expiry <= now) {
-        return Err(AuthError::AccessTokenExpired);
+    let Some(accepted_expires_at) = reference.expires_at else {
+        return Err(expired_error_for_principal(accepted));
+    };
+    if accepted_expires_at <= now {
+        return Err(expired_error_for_principal(accepted));
     }
     let status = checker
         .check(TokenStatusRequest {
@@ -220,7 +267,11 @@ pub async fn revalidate_sensitive_principal(
             tenant_id: reference.tenant_id.as_deref(),
         })
         .await?;
-    ReauthorizationPolicy::status_to_error(status)?;
+    match status {
+        TokenStatus::Active => {}
+        TokenStatus::Revoked => return Err(AuthError::TokenRevoked),
+        TokenStatus::Expired => return Err(expired_error_for_principal(accepted)),
+    }
     let resolved = resolver.resolve(&reference).await?;
     let delegation =
         reference.grant_kind == Some(crate::AccessTokenGrantKind::SessionBoundDelegation);
@@ -228,13 +279,13 @@ pub async fn revalidate_sensitive_principal(
         return Err(AuthError::Forbidden);
     }
     let current = resolved.principal();
-    if current
-        .reference()
-        .expires_at
-        .is_none_or(|expiry| expiry <= now)
-    {
-        return Err(AuthError::AccessTokenExpired);
+    let Some(current_expires_at) = current.expires_at() else {
+        return Err(expired_error_for_principal(accepted));
+    };
+    if current_expires_at <= now {
+        return Err(expired_error_for_principal(accepted));
     }
+    let clamped_expires_at = accepted_expires_at.min(current_expires_at);
     let mut narrowed = accepted.clone();
     match (&mut narrowed, current) {
         (AuthPrincipal::User(accepted), AuthPrincipal::User(current)) => {
@@ -250,24 +301,132 @@ pub async fn revalidate_sensitive_principal(
             {
                 return Err(AuthError::Forbidden);
             }
-            if accepted.session.active_scope != current.session.active_scope {
+            if accepted.token_claims.organization_id != current.token_claims.organization_id
+                || accepted.session.active_scope != current.session.active_scope
+            {
                 return Err(AuthError::Forbidden);
             }
             accepted.roles.retain(|role| current.roles.contains(role));
             accepted
                 .scopes
-                .retain(|scope| current.scopes.contains(scope));
+                .retain(|scope| scope_matcher.has_scope(&current.scopes, scope));
             accepted
                 .token_claims
                 .authorization_roles
                 .retain(|role| current.token_claims.authorization_roles.contains(role));
+            accepted.token_claims.expires_at = Some(clamped_expires_at);
+            reconcile_user_assurance(accepted, current);
         }
         (AuthPrincipal::ApiToken(accepted), AuthPrincipal::ApiToken(current)) => {
             accepted
                 .scopes
-                .retain(|scope| current.scopes.contains(scope));
+                .retain(|scope| scope_matcher.has_scope(&current.scopes, scope));
+            accepted.expires_at = clamped_expires_at;
         }
         _ => return Err(AuthError::Forbidden),
     }
     Ok(narrowed)
+}
+
+fn expired_error_for_principal(principal: &AuthPrincipal) -> AuthError {
+    match principal {
+        AuthPrincipal::User(_) => AuthError::AccessTokenExpired,
+        AuthPrincipal::ApiToken(_) => AuthError::ApiTokenExpired,
+    }
+}
+
+fn reconcile_user_assurance(accepted: &mut AuthUser, current: &AuthUser) {
+    if !accepted.session.mfa.satisfied || !current.session.mfa.satisfied {
+        accepted.session.mfa = MfaState::default();
+    } else {
+        accepted
+            .session
+            .mfa
+            .methods
+            .retain(|factor| current.session.mfa.methods.contains(factor));
+    }
+
+    match (
+        accepted.session.assurance.take(),
+        current.session.assurance.as_ref(),
+    ) {
+        (Some(mut acc_assurance), Some(cur_assurance)) => {
+            let current_auth_time_consistent = current
+                .token_claims
+                .auth_time
+                .is_none_or(|t| t == cur_assurance.auth_time());
+            let accepted_auth_time_consistent = accepted
+                .token_claims
+                .auth_time
+                .is_none_or(|t| t == acc_assurance.auth_time());
+            let valid = acc_assurance.validate().is_ok()
+                && cur_assurance.validate().is_ok()
+                && current_auth_time_consistent
+                && accepted_auth_time_consistent
+                && acc_assurance.authenticated_at == cur_assurance.authenticated_at
+                && acc_assurance.context == cur_assurance.context;
+            if !valid {
+                clear_user_assurance(accepted);
+                return;
+            }
+            acc_assurance.methods.retain(|method| {
+                cur_assurance.methods.contains(method)
+                    && current
+                        .token_claims
+                        .amr
+                        .as_ref()
+                        .is_none_or(|cur_amr| cur_amr.contains(method))
+                    && accepted
+                        .token_claims
+                        .amr
+                        .as_ref()
+                        .is_none_or(|acc_amr| acc_amr.contains(method))
+            });
+            let acr_matches = acc_assurance.acr.is_some()
+                && acc_assurance.acr == cur_assurance.acr
+                && accepted.token_claims.acr == acc_assurance.acr
+                && current
+                    .token_claims
+                    .acr
+                    .as_ref()
+                    .is_none_or(|cur_acr| Some(cur_acr) == acc_assurance.acr.as_ref());
+            if !acr_matches {
+                acc_assurance.acr = None;
+            }
+            let mfa_ok = acc_assurance.mfa == MfaAcceptance::Satisfied
+                && cur_assurance.mfa == MfaAcceptance::Satisfied
+                && accepted.session.mfa.satisfied;
+            if mfa_ok {
+                acc_assurance.mfa = MfaAcceptance::Satisfied;
+            } else {
+                acc_assurance.mfa = MfaAcceptance::Unsatisfied;
+                accepted.session.mfa = MfaState::default();
+            }
+            if accepted.token_claims.amr.is_some() {
+                accepted.token_claims.amr = Some(acc_assurance.methods.clone());
+            }
+            accepted.token_claims.acr = acc_assurance.acr.clone();
+            accepted.session.assurance = Some(acc_assurance);
+        }
+        (Some(_), None) => {
+            clear_user_assurance(accepted);
+        }
+        (None, _) => {
+            if accepted.token_claims.auth_time.is_some()
+                && current.token_claims.auth_time != accepted.token_claims.auth_time
+            {
+                clear_user_assurance(accepted);
+                return;
+            }
+            if let Some(ref mut acc_amr) = accepted.token_claims.amr {
+                match current.token_claims.amr.as_ref() {
+                    Some(cur_amr) => acc_amr.retain(|method| cur_amr.contains(method)),
+                    None => accepted.token_claims.amr = None,
+                }
+            }
+            if accepted.token_claims.acr != current.token_claims.acr {
+                accepted.token_claims.acr = None;
+            }
+        }
+    }
 }

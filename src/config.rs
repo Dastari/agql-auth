@@ -12,7 +12,7 @@ use crate::client_auth::{
     ClientJwtSigner, TokenEndpointAuthMethod, validate_client_authentication,
 };
 use crate::errors::AuthError;
-use crate::oidc::{is_secure_endpoint_url, is_valid_redirect_uri};
+use crate::oidc::{is_secure_endpoint_url, is_valid_redirect_uri, validate_oauth_scopes};
 
 /// Default absolute session lifetime: [`AuthConfig::max_session_lifetime`].
 pub const DEFAULT_MAX_SESSION_LIFETIME: Duration = Duration::days(90);
@@ -694,6 +694,9 @@ pub struct OidcProviderConfig {
     /// Allowed tenant IDs for providers that expose tenant claims.
     pub allowed_tenants: Vec<String>,
     /// Allowed issuer strings. Microsoft templates may include `{tenantid}`.
+    /// When non-empty, this list is authoritative and the discovery document's
+    /// `issuer` is not implicitly appended; when empty, `discovery.issuer` is
+    /// used.
     pub allowed_issuers: Vec<String>,
     /// Whether Microsoft consumer accounts are allowed.
     pub allow_consumer_accounts: bool,
@@ -864,6 +867,7 @@ impl OidcProviderConfig {
             ));
         }
 
+        validate_oauth_scopes("OIDC", "requested_scopes", &self.requested_scopes)?;
         if !self.requested_scopes.iter().any(|scope| scope == "openid") {
             return Err(AuthError::InvalidConfiguration(
                 "OIDC requested_scopes must include openid".to_string(),
@@ -1190,6 +1194,14 @@ impl MicrosoftEntraConfig {
     /// `{tenantid}` template for `organizations` and `common`, or the Microsoft
     /// consumer tenant's issuer for `consumers`.
     pub fn into_oidc_provider_config(mut self) -> crate::AuthResult<OidcProviderConfig> {
+        if let MicrosoftEntraTenant::TenantId(tenant_id) = &self.tenant
+            && !is_valid_entra_tenant_id(tenant_id)
+        {
+            return Err(AuthError::InvalidConfiguration(
+                "Microsoft Entra tenant_id must be a valid single-tenant identifier".to_string(),
+            ));
+        }
+
         if matches!(self.tenant, MicrosoftEntraTenant::Consumers) && !self.allow_consumers {
             return Err(AuthError::InvalidConfiguration(
                 "Microsoft consumers tenant mode must be explicitly enabled".to_string(),
@@ -1239,6 +1251,19 @@ const MICROSOFT_TENANT_TEMPLATE: &str = "{tenantid}";
 
 fn microsoft_v2_issuer(tenant_id: &str) -> String {
     format!("{MICROSOFT_LOGIN_ORIGIN}{tenant_id}/v2.0")
+}
+
+fn is_valid_entra_tenant_id(tenant_id: &str) -> bool {
+    !tenant_id.is_empty()
+        && tenant_id.len() <= crate::MAX_OAUTH2_SUBJECT_LENGTH
+        && tenant_id != "."
+        && tenant_id != ".."
+        && !tenant_id.eq_ignore_ascii_case("common")
+        && !tenant_id.eq_ignore_ascii_case("organizations")
+        && !tenant_id.eq_ignore_ascii_case("consumers")
+        && tenant_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 /// Overwrites a secret's bytes before its allocation is released.

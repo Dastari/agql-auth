@@ -239,8 +239,9 @@ pub use principal_reference::{
     PrincipalReference, PrincipalReferenceKind, ResolvedPrincipal, VerifiedActiveUserSession,
     VerifiedActiveUserSessionResolver,
 };
-pub use purpose_grant::{PurposeBoundGrantReference, PurposeGrantStatus};
+pub use purpose_grant::{PurposeBoundGrantReference, PurposeGrantBoundary, PurposeGrantStatus};
 pub use role_scope::{
+    MAX_ROLE_SCOPE_CATALOGUE_CLOCK_SKEW_LEEWAY_SECONDS,
     MAX_ROLE_SCOPE_CATALOGUE_EXACT_ONLY_PATTERNS, MAX_ROLE_SCOPE_CATALOGUE_ROLES,
     MAX_ROLE_SCOPE_CATALOGUE_SCOPES, MAX_ROLE_SCOPE_CATALOGUE_SCOPES_PER_ROLE,
     MAX_ROLE_SCOPE_CATALOGUE_SIGNATURE_BYTES, MAX_ROLE_SCOPE_CATALOGUE_VALUE_LENGTH,
@@ -270,6 +271,7 @@ pub use token_decode::{
 pub use token_status::{
     AlwaysActiveTokenStatus, ReauthorizationPolicy, StatusCheckFailureMode, TokenStatus,
     TokenStatusChecker, TokenStatusRequest, revalidate_sensitive_principal,
+    revalidate_sensitive_principal_with_scope_matcher,
 };
 pub use validator::{AccessTokenValidator, AccessTokenValidatorBuilder};
 

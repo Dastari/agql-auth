@@ -25,7 +25,8 @@ use crate::oidc::{
     ACCEPT_JSON, OidcHttpClient, ProvisionedExternalUser, append_query,
     ensure_no_reserved_authorization_parameters, generate_oauth_state, generate_pkce_pair,
     hash_oauth_state, is_secure_endpoint_url, is_valid_redirect_uri, new_browser_binding,
-    parse_email_verified, verify_browser_binding, zeroize_json, zeroize_provider_tokens,
+    parse_email_verified, validate_oauth_scopes, verify_browser_binding, zeroize_json,
+    zeroize_provider_tokens,
 };
 use crate::service::AuthService;
 use crate::session::{AuthMethod, SessionContext};
@@ -354,11 +355,6 @@ impl OAuth2ProviderConfig {
                 )
             },
         )?;
-        if self.client_secret.as_deref().is_some_and(str::is_empty) {
-            return Err(AuthError::InvalidConfiguration(
-                "OAuth 2.0 client_secret must not be empty when set".to_string(),
-            ));
-        }
         validate_client_authentication(
             "OAuth 2.0",
             self.token_endpoint_auth_method,
@@ -366,16 +362,7 @@ impl OAuth2ProviderConfig {
             self.client_secret.as_deref(),
             self.client_jwt.as_ref(),
         )?;
-        if self.scopes.iter().any(|scope| {
-            scope.is_empty()
-                || scope
-                    .chars()
-                    .any(|character| character.is_whitespace() || character.is_control())
-        }) {
-            return Err(AuthError::InvalidConfiguration(
-                "OAuth 2.0 scopes must be non-empty tokens without whitespace".to_string(),
-            ));
-        }
+        validate_oauth_scopes("OAuth 2.0", "scopes", &self.scopes)?;
         if self.state_ttl <= Duration::ZERO
             || self.state_ttl > Duration::seconds(crate::MAX_OAUTH_STATE_TTL_SECONDS)
         {
@@ -439,6 +426,14 @@ fn validate_pointer(name: &str, pointer: &str) -> AuthResult<()> {
         return Err(AuthError::InvalidConfiguration(format!(
             "OAuth 2.0 {name} must be a non-root JSON pointer"
         )));
+    }
+    let mut bytes = pointer.as_bytes().iter();
+    while let Some(&byte) = bytes.next() {
+        if byte == b'~' && !matches!(bytes.next(), Some(b'0' | b'1')) {
+            return Err(AuthError::InvalidConfiguration(format!(
+                "OAuth 2.0 {name} contains an invalid RFC 6901 escape sequence"
+            )));
+        }
     }
     Ok(())
 }
@@ -993,10 +988,15 @@ impl OAuth2Provider {
         let access_token = object
             .get("access_token")
             .and_then(JsonValue::as_str)
-            .filter(|token| !token.is_empty())
+            .filter(|token| {
+                !token.is_empty()
+                    && !token
+                        .chars()
+                        .any(|character| character.is_whitespace() || character.is_control())
+            })
             .ok_or_else(|| {
                 AuthError::OAuthTokenExchange(
-                    "provider token response is missing access_token".to_string(),
+                    "provider token response is missing a valid access_token".to_string(),
                 )
             })?
             .to_string();
@@ -1150,7 +1150,7 @@ fn profile_subject(raw: &JsonValue, pointer: &str) -> AuthResult<String> {
         Some(JsonValue::Number(number)) if number.is_i64() || number.is_u64() => number.to_string(),
         _ => return Err(AuthError::OAuthMissingSubject),
     };
-    if subject.is_empty()
+    if subject.trim().is_empty()
         || subject.len() > MAX_OAUTH2_SUBJECT_LENGTH
         || subject.chars().any(char::is_control)
     {
@@ -1162,6 +1162,10 @@ fn profile_subject(raw: &JsonValue, pointer: &str) -> AuthResult<String> {
 fn pointer_string(raw: &JsonValue, pointer: &str, max_length: usize) -> Option<String> {
     raw.pointer(pointer)
         .and_then(JsonValue::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= max_length)
+        .filter(|value| {
+            !value.trim().is_empty()
+                && value.len() <= max_length
+                && !value.chars().any(char::is_control)
+        })
         .map(str::to_string)
 }

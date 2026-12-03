@@ -3,7 +3,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, Mac};
 use jsonwebtoken::errors::ErrorKind as JwtErrorKind;
-use rand::RngCore;
 use serde_json::Value as JsonValue;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -210,11 +209,19 @@ pub(crate) fn validate_totp_options(options: &TotpOptions) -> AuthResult<()> {
     Ok(())
 }
 
+/// Fills `dest` with cryptographically secure bytes from the operating system.
+///
+/// Panics if the OS random number generator fails, matching `OsRng::fill_bytes`
+/// and `uuid::Uuid::new_v4`.
+pub(crate) fn fill_os_random(dest: &mut [u8]) {
+    getrandom::fill(dest).expect("OS random number generator failed");
+}
+
 pub(crate) fn generate_numeric_code(length: usize) -> String {
     let mut out = String::with_capacity(length);
     let mut bytes = Zeroizing::new([0u8; 32]);
     while out.len() < length {
-        rand::rngs::OsRng.fill_bytes(bytes.as_mut_slice());
+        fill_os_random(bytes.as_mut_slice());
         for &byte in bytes.as_slice() {
             if byte < 250 {
                 out.push(char::from(b'0' + (byte % 10)));
@@ -229,7 +236,7 @@ pub(crate) fn generate_numeric_code(length: usize) -> String {
 
 pub(crate) fn generate_opaque_token() -> String {
     let mut bytes = Zeroizing::new([0u8; 48]);
-    rand::rngs::OsRng.fill_bytes(bytes.as_mut_slice());
+    fill_os_random(bytes.as_mut_slice());
     URL_SAFE_NO_PAD.encode(bytes.as_slice())
 }
 

@@ -54,12 +54,53 @@ jobs:
           ref: ${{ inputs.target_ref || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4aab473fa1157d90c6dc14f879ca54797e16fea0 # 1.90.0
+      - name: Cache cargo-audit binary
+        id: cargo-audit-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-audit-0.22.2-1.90.0
       - name: Audit Cargo.lock against the RustSec advisory database
         run: |
-          cargo install cargo-audit --version 0.22.2 --locked
+          set -euo pipefail
+          if [[ "${{ steps.cargo-audit-cache.outputs.cache-hit }}" != "true" || ! -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-audit" ]]; then
+            cargo install cargo-audit --version 0.22.2 --locked
+          fi
           # Ignored advisories and their dispositions: .cargo/audit.toml and
           # docs/dependency-advisories.md.
           cargo audit --deny warnings
+
+  graphql-feature-graph:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.target_ref || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4aab473fa1157d90c6dc14f879ca54797e16fea0 # 1.90.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: |
+            testdata/graphql-features/minimal
+            testdata/graphql-features/additive
+      - name: Verify independent minimal and additive GraphQL feature graphs
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          cargo metadata --locked --format-version 1 > "$tmpdir/root-metadata.json"
+          python3 scripts/check-graphql-feature-graph.py minimal "$tmpdir/root-metadata.json"
+          cargo test --locked --manifest-path testdata/graphql-features/minimal/Cargo.toml
+          cargo metadata --locked --format-version 1 \
+            --manifest-path testdata/graphql-features/minimal/Cargo.toml \
+            > "$tmpdir/minimal-metadata.json"
+          python3 scripts/check-graphql-feature-graph.py minimal "$tmpdir/minimal-metadata.json"
+          cargo test --locked --manifest-path testdata/graphql-features/additive/Cargo.toml
+          cargo metadata --locked --format-version 1 \
+            --manifest-path testdata/graphql-features/additive/Cargo.toml \
+            > "$tmpdir/additive-metadata.json"
+          python3 scripts/check-graphql-feature-graph.py additive "$tmpdir/additive-metadata.json"
 
   validate:
     runs-on: ubuntu-latest
@@ -88,5 +129,30 @@ jobs:
           # The crate has no Cargo features (scripts/release.py enforces it), so a
           # --no-default-features lane would repeat this one.
           cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo doc --locked --no-deps
+          cargo run --locked --example operation-assurance
+          cargo run --locked --example password-login-rejection
+          cargo run --locked --example current-authority
+
+  validate-stable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.target_ref || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Validate crate on stable
+        run: |
+          set -euo pipefail
+          # MSRV (1.90.0) enforces `-D warnings` deterministically. On stable,
+          # surface newer clippy/rustc warnings without blocking on lints or
+          # deprecations whose replacements postdate MSRV.
+          cargo clippy --locked --all-targets
           cargo test --locked
           cargo doc --locked --no-deps

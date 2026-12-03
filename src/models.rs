@@ -46,8 +46,12 @@ impl AuthUser {
     /// an interactive user session.
     ///
     /// Legacy tokens without a classification remain eligible for migration
-    /// compatibility. Newly issued sessionless and delegated grants fail.
+    /// compatibility unless they carry an impersonation/delegation `actor`
+    /// claim. Sessionless, delegated, and actor-bearing grants fail.
     pub fn require_session_management_eligible(&self) -> crate::AuthResult<()> {
+        if self.token_claims.is_delegated() {
+            return Err(crate::AuthError::Forbidden);
+        }
         match self.token_claims.grant_kind {
             None | Some(AccessTokenGrantKind::UserSession) => Ok(()),
             Some(
@@ -318,18 +322,18 @@ impl AuthPrincipal {
         }
     }
 
-    /// Returns the API-token resource type, if this is an API-token principal.
+    /// Returns the principal's resource type binding, if present.
     pub fn resource_type(&self) -> Option<&str> {
         match self {
-            Self::User(_) => None,
+            Self::User(user) => user.token_claims.resource_type.as_deref(),
             Self::ApiToken(token) => token.resource_type.as_deref(),
         }
     }
 
-    /// Returns the API-token resource ID, if this is an API-token principal.
+    /// Returns the principal's resource ID binding, if present.
     pub fn resource_id(&self) -> Option<&str> {
         match self {
-            Self::User(_) => None,
+            Self::User(user) => user.token_claims.resource_id.as_deref(),
             Self::ApiToken(token) => token.resource_id.as_deref(),
         }
     }

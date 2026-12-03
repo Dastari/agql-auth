@@ -123,30 +123,26 @@ impl AuthorizationDecision {
         reason_code: AuthorizationReasonCode,
         timestamp: OffsetDateTime,
     ) -> Self {
-        let (principal_kind, principal_ref, token_or_session_ref) = match principal {
+        let (principal_kind, principal_ref, correlation_id) = match principal {
             AuthPrincipal::User(user) => (
                 "user",
                 user.user_id.clone(),
-                Some(user.session_id.to_string()),
+                user.token_claims.correlation_id.clone(),
             ),
-            AuthPrincipal::ApiToken(token) => (
-                "api_token",
-                token.subject.clone(),
-                Some(token.token_id.to_string()),
-            ),
+            AuthPrincipal::ApiToken(token) => ("api_token", token.subject.clone(), None),
         };
 
         Self {
             principal_kind,
             principal_ref,
-            tenant_ref: None,
+            tenant_ref: principal.tenant_id().map(str::to_string),
             requirement: requirement.into(),
             resource_type: principal.resource_type().map(str::to_string),
             resource_ref: principal.resource_id().map(str::to_string),
             outcome,
             reason_code,
-            token_or_session_ref,
-            correlation_id: None,
+            token_or_session_ref: principal.token_ref(),
+            correlation_id,
             timestamp,
         }
     }
