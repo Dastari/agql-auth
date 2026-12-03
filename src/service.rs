@@ -24,7 +24,9 @@ use crate::AuthResult;
 use crate::assurance::{
     MfaAcceptance, RefreshableTokenMetadata, SessionAssurance, StepUpAuthentication,
 };
-use crate::claims::{AccessTokenGrantKind, AccessTokenMetadata, ClaimRequirements};
+use crate::claims::{
+    AccessTokenGrantKind, AccessTokenMetadata, ClaimRequirements, PresentedConfirmation,
+};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{
     AuthConfig, AuthRateLimitPolicy, ClientMetadata, JwtSigningConfig,
@@ -1089,8 +1091,34 @@ where
     }
 
     /// Validates a local JWT access token and returns the authenticated user.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_access_token_with_confirmation`].
     pub fn authenticate_access_token(&self, token: &str) -> AuthResult<AuthUser> {
-        let claims = decode_access_token_claims(token, &self.access_token_decode_config(token)?)?;
+        self.authenticate_access_token_internal(token, None)
+    }
+
+    /// Validates a local JWT access token and checks its `cnf` binding against
+    /// the key or certificate thumbprint the host verified for this request.
+    ///
+    /// A token carrying `cnf` must match `presented` (constant-time compare).
+    /// A token without `cnf` is accepted.
+    pub fn authenticate_access_token_with_confirmation(
+        &self,
+        token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        self.authenticate_access_token_internal(token, Some(presented))
+    }
+
+    fn authenticate_access_token_internal(
+        &self,
+        token: &str,
+        presented: Option<&PresentedConfirmation>,
+    ) -> AuthResult<AuthUser> {
+        let mut config = self.access_token_decode_config(token)?;
+        config.presented_confirmation = presented.cloned();
+        let claims = decode_access_token_claims(token, &config)?;
         access_token_claims_to_user(claims)
     }
 
@@ -1098,10 +1126,12 @@ where
         &self,
         token: &str,
         audience: &str,
+        presented: Option<&PresentedConfirmation>,
     ) -> AuthResult<AuthUser> {
         let mut config = self.access_token_decode_config(token)?;
         config.validation = self.validation_for_audience(audience);
         config.purpose_policy = PurposePolicy::RequireAccessToken;
+        config.presented_confirmation = presented.cloned();
         config.claim_requirements = ClaimRequirements {
             require_jti: true,
             require_purpose: true,
@@ -1118,9 +1148,23 @@ where
 
     /// Validates an `Authorization` value, which must use the `Bearer` scheme.
     /// Use [`Self::authenticate_access_token`] for a bare token.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_bearer_with_confirmation`].
     pub fn authenticate_bearer(&self, bearer_or_token: &str) -> AuthResult<AuthUser> {
         let token = strip_bearer_prefix(bearer_or_token)?;
         self.authenticate_access_token(token)
+    }
+
+    /// Validates an `Authorization` value (`Bearer` scheme) and verifies any
+    /// `cnf` binding against `presented`.
+    pub fn authenticate_bearer_with_confirmation(
+        &self,
+        bearer_or_token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        let token = strip_bearer_prefix(bearer_or_token)?;
+        self.authenticate_access_token_with_confirmation(token, presented)
     }
 
     /// Validates a bearer for a login/session-management endpoint and rejects
@@ -1800,14 +1844,32 @@ where
 
     /// Injects an authenticated user into an `async-graphql` request when a token is present.
     ///
-    /// Passing `None` leaves the request unauthenticated.
+    /// Passing `None` leaves the request unauthenticated. Tokens carrying a
+    /// `cnf` binding always fail closed here; use
+    /// [`Self::inject_http_auth_with_confirmation`].
     pub async fn inject_http_auth(
+        &self,
+        request: async_graphql::Request,
+        bearer_or_token: Option<&str>,
+    ) -> AuthResult<async_graphql::Request> {
+        self.inject_http_auth_with_confirmation(request, bearer_or_token, None)
+            .await
+    }
+
+    /// Like [`Self::inject_http_auth`], also checking any `cnf` binding against
+    /// `presented` when the host verified a client certificate or
+    /// proof-of-possession key for this request.
+    ///
+    /// Tokens carrying `cnf` always fail closed when `presented` is `None`.
+    pub async fn inject_http_auth_with_confirmation(
         &self,
         mut request: async_graphql::Request,
         bearer_or_token: Option<&str>,
+        presented: Option<&PresentedConfirmation>,
     ) -> AuthResult<async_graphql::Request> {
         if let Some(raw) = bearer_or_token {
-            let auth_user = self.authenticate_bearer(raw)?;
+            let token = strip_bearer_prefix(raw)?;
+            let auth_user = self.authenticate_access_token_internal(token, presented)?;
             request = request
                 .data(auth_user)
                 .data(AuthRuntime::new(self.scope_matcher()));
@@ -1817,9 +1879,23 @@ where
     }
 
     /// Authenticates an `async-graphql` WebSocket connection-init payload.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_connection_init_value_with_confirmation`].
     pub async fn authenticate_connection_init_value(&self, value: JsonValue) -> AuthResult<Data> {
+        self.authenticate_connection_init_value_with_confirmation(value, None)
+            .await
+    }
+
+    /// Authenticates an `async-graphql` WebSocket connection-init payload and
+    /// checks any `cnf` binding against `presented`.
+    pub async fn authenticate_connection_init_value_with_confirmation(
+        &self,
+        value: JsonValue,
+        presented: Option<&PresentedConfirmation>,
+    ) -> AuthResult<Data> {
         let token = extract_connection_init_token(&value, crate::BearerParseMode::RequireBearer)?;
-        let auth_user = self.authenticate_access_token(&token)?;
+        let auth_user = self.authenticate_access_token_internal(&token, presented)?;
         let mut data = Data::default();
         data.insert(AuthRuntime::new(self.scope_matcher()));
         data.insert(auth_user);
@@ -2066,12 +2142,9 @@ where
         &self,
         token: &str,
     ) -> AuthResult<AccessTokenDecodeConfig> {
-        // The key was selected by kid above, so the decode core does not pin
-        // one kid again.
         let mut config = AccessTokenDecodeConfig::for_service(
             self.local_jwt_decoding_key(token)?.clone(),
             self.validation.clone(),
-            None,
             self.config.legacy_scope_claims,
         );
         config.clock = self.session_clock.clone();
@@ -2838,7 +2911,17 @@ fn validate_access_token_only_request(
         request.ttl,
         &request.additional_claims,
         config,
-    )
+    )?;
+    if request
+        .cnf
+        .as_ref()
+        .is_some_and(|confirmation| !confirmation.is_valid())
+    {
+        return Err(AuthError::InvalidConfiguration(
+            "access-token-only confirmation must contain a valid non-empty binding".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_session_bound_access_token_only_request(
@@ -2863,10 +2946,11 @@ fn validate_session_bound_access_token_only_request(
     if request
         .cnf
         .as_ref()
-        .is_some_and(|confirmation| confirmation.x5t_s256.is_none() && confirmation.jkt.is_none())
+        .is_some_and(|confirmation| !confirmation.is_valid())
     {
         return Err(AuthError::InvalidConfiguration(
-            "session-bound access-token-only confirmation must contain a binding".to_string(),
+            "session-bound access-token-only confirmation must contain a valid non-empty binding"
+                .to_string(),
         ));
     }
     if !valid_delegation_binding_value(&request.binding.resource_type)
@@ -3076,13 +3160,14 @@ impl JwtKeyMaterial {
                     DecodingKey::from_rsa_pem(public_key_pem.as_bytes()).map_err(|_| {
                         AuthError::InvalidConfiguration("invalid RS256 public key PEM".to_string())
                     })?;
+                let current_jwk = rs256_jwk(&decoding_key, key_id)?;
                 validate_rs256_key_pair(&encoding_key, &decoding_key)?;
                 if config.previous_verification_keys.len() > MAX_PREVIOUS_VERIFICATION_KEYS {
                     return Err(AuthError::InvalidConfiguration(format!(
                         "at most {MAX_PREVIOUS_VERIFICATION_KEYS} previous verification keys are allowed"
                     )));
                 }
-                let mut jwk_entries = vec![rs256_jwk(&decoding_key, key_id)?];
+                let mut jwk_entries = vec![current_jwk];
                 for previous in &config.previous_verification_keys {
                     let previous_kid = previous.key_id();
                     if previous_kid.trim().is_empty()
@@ -3206,6 +3291,7 @@ fn rs256_jwk(decoding_key: &DecodingKey, key_id: &str) -> AuthResult<JsonValue> 
     let jsonwebtoken::jwk::AlgorithmParameters::RSA(rsa) = jwk.algorithm else {
         return Err(invalid());
     };
+    crate::keys::validate_rsa_modulus_b64(&rsa.n)?;
     Ok(json!({
         "kty": "RSA",
         "use": "sig",

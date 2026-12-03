@@ -15,10 +15,27 @@ use crate::{AccessTokenValidator, AuthError, AuthPrincipal, AuthResult, AuthServ
 pub trait AccessTokenAuth: Send + Sync {
     /// Authenticates the original bearer input according to the configured
     /// scheme policy, which may require the `Bearer ` prefix.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_bearer_with_confirmation`].
     fn authenticate_bearer(&self, bearer_or_token: &str) -> AuthResult<AuthUser>;
+
+    /// Authenticates the original bearer input according to the configured
+    /// scheme policy and verifies any `cnf` binding against `presented`.
+    fn authenticate_bearer_with_confirmation(
+        &self,
+        bearer_or_token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        let token = strip_bearer_prefix_with_mode(bearer_or_token, self.bearer_parse_mode())?;
+        self.authenticate_access_token_with_confirmation(token, presented)
+    }
 
     /// Authenticates a bare access token whose `Authorization` header prefix
     /// has already been validated and stripped.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_access_token_with_confirmation`].
     fn authenticate_access_token(&self, token: &str) -> AuthResult<AuthUser> {
         self.authenticate_bearer(&format!("Bearer {token}"))
     }
@@ -56,6 +73,18 @@ impl AccessTokenAuth for AccessTokenValidator {
         AccessTokenValidator::authenticate_bearer(self, bearer_or_token)
     }
 
+    fn authenticate_bearer_with_confirmation(
+        &self,
+        bearer_or_token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        AccessTokenValidator::authenticate_bearer_with_confirmation(
+            self,
+            bearer_or_token,
+            presented,
+        )
+    }
+
     fn authenticate_access_token(&self, token: &str) -> AuthResult<AuthUser> {
         AccessTokenValidator::authenticate_access_token(self, token)
     }
@@ -86,8 +115,24 @@ where
         AuthService::authenticate_bearer(self, bearer_or_token)
     }
 
+    fn authenticate_bearer_with_confirmation(
+        &self,
+        bearer_or_token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        AuthService::authenticate_bearer_with_confirmation(self, bearer_or_token, presented)
+    }
+
     fn authenticate_access_token(&self, token: &str) -> AuthResult<AuthUser> {
         AuthService::authenticate_access_token(self, token)
+    }
+
+    fn authenticate_access_token_with_confirmation(
+        &self,
+        token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        AuthService::authenticate_access_token_with_confirmation(self, token, presented)
     }
 
     fn bearer_parse_mode(&self) -> BearerParseMode {
@@ -131,6 +176,9 @@ where
     /// containing `.` go exclusively to `access_tokens` (never falling back to
     /// `api_tokens`), while tokens without `.` that match the configured API
     /// token prefix go directly to `api_tokens`.
+    ///
+    /// User JWTs carrying a `cnf` binding always fail closed here; use
+    /// [`Self::inject_http_auth_with_confirmation`].
     pub async fn inject_http_auth(
         &self,
         request: Request,
@@ -141,9 +189,11 @@ where
             .await
     }
 
-    /// Like [`Self::inject_http_auth`], also verifying a user JWT's `cnf`
+    /// Like [`Self::inject_http_auth`], also verifying any user JWT `cnf`
     /// binding against `presented` when the host verified a client certificate
     /// or proof-of-possession key for this request.
+    ///
+    /// User JWTs carrying `cnf` always fail closed when `presented` is `None`.
     pub async fn inject_http_auth_with_confirmation(
         &self,
         request: Request,

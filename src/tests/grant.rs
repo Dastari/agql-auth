@@ -230,7 +230,16 @@ async fn session_bound_grant_preserves_active_session_and_current_assurance_with
     assert_eq!(active_sessions.snapshot(), active_row_before);
     assert_eq!(active_sessions.reads.load(Ordering::Relaxed), 3);
 
-    let decoded = auth.authenticate_access_token(&grant.access_token).unwrap();
+    assert!(matches!(
+        auth.authenticate_access_token(&grant.access_token),
+        Err(AuthError::InvalidAccessToken)
+    ));
+    let decoded = auth
+        .authenticate_access_token_with_confirmation(
+            &grant.access_token,
+            &PresentedConfirmation::jwk_thumbprint("tool-key-thumbprint"),
+        )
+        .unwrap();
     assert_eq!(decoded.session_id, original.user.session_id);
     assert_eq!(
         AuthPrincipal::User(decoded.clone())
@@ -495,6 +504,30 @@ async fn session_bound_request_validates_ttl_reserved_and_security_bindings() {
         ),
         delegated_request(&sessions, ["Editor"], ["records.read"])
             .with_confirmation(ConfirmationClaims::default()),
+        delegated_request(&sessions, ["Editor"], ["records.read"]).with_confirmation(
+            ConfirmationClaims {
+                x5t_s256: Some(String::new()),
+                jkt: None,
+            },
+        ),
+        delegated_request(&sessions, ["Editor"], ["records.read"]).with_confirmation(
+            ConfirmationClaims {
+                x5t_s256: Some("   \t".to_string()),
+                jkt: None,
+            },
+        ),
+        delegated_request(&sessions, ["Editor"], ["records.read"]).with_confirmation(
+            ConfirmationClaims {
+                x5t_s256: None,
+                jkt: Some("jkt\nline".to_string()),
+            },
+        ),
+        delegated_request(&sessions, ["Editor"], ["records.read"]).with_confirmation(
+            ConfirmationClaims {
+                x5t_s256: Some("valid-thumb".to_string()),
+                jkt: Some(" ".to_string()),
+            },
+        ),
         request_with_binding(
             &sessions,
             SessionBoundDelegationBinding::new(
