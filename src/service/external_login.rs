@@ -18,21 +18,12 @@ where
     /// is [`AuthError::UserDisabled`], and a store returning another user is
     /// [`AuthError::AuthServiceUnavailable`].
     pub(crate) async fn require_enabled_external_user(&self, user_id: &str) -> AuthResult<()> {
-        let user = self
-            .user_store
-            .find_user_by_id(user_id)
-            .await?
-            .ok_or_else(|| {
-                AuthError::ExternalLoginRejected(
-                    "provisioner returned an unknown local user".to_string(),
-                )
-            })?;
-        if user.id != user_id {
-            return Err(AuthError::AuthServiceUnavailable);
-        }
-        if user.disabled {
-            return Err(AuthError::UserDisabled);
-        }
+        self.load_enabled_user(user_id, || {
+            AuthError::ExternalLoginRejected(
+                "provisioner returned an unknown local user".to_string(),
+            )
+        })
+        .await?;
         Ok(())
     }
 }

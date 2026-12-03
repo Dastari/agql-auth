@@ -274,14 +274,19 @@ fn encode_hex(bytes: impl AsRef<[u8]>) -> String {
 pub(crate) fn totp_step(now: OffsetDateTime, period_seconds: u64) -> AuthResult<i64> {
     let period = i64::try_from(period_seconds)
         .map_err(|_| AuthError::InvalidConfiguration("totp period is too large".to_string()))?;
-    Ok(now.unix_timestamp() / period)
+    if period <= 0 {
+        return Err(AuthError::InvalidConfiguration(
+            "totp period must be positive".to_string(),
+        ));
+    }
+    Ok(now.unix_timestamp().div_euclid(period))
 }
 
-pub(crate) fn generate_totp_code_for_step(
+pub(crate) fn generate_totp_value_for_step(
     secret: &[u8],
     step: u64,
     digits: u32,
-) -> AuthResult<String> {
+) -> AuthResult<u32> {
     let mut mac = HmacSha1::new_from_slice(secret).map_err(|_| AuthError::InvalidTotpSecret)?;
     mac.update(&step.to_be_bytes());
     let digest = mac.finalize().into_bytes();
@@ -293,12 +298,7 @@ pub(crate) fn generate_totp_code_for_step(
     let modulo = 10u32
         .checked_pow(digits)
         .ok_or_else(|| AuthError::InvalidConfiguration("invalid totp digits".to_string()))?;
-    Ok(format!(
-        "{:0width$}",
-        binary % modulo,
-        width = usize::try_from(digits)
-            .map_err(|_| AuthError::InvalidConfiguration("invalid totp digits".to_string()))?
-    ))
+    Ok(binary % modulo)
 }
 
 /// Decodes a stored TOTP secret, rejecting secrets shorter than 128 bits.

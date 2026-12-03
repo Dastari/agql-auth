@@ -286,3 +286,118 @@ fn errors_display_only_public_messages() {
     let graphql: async_graphql::Error = error.into();
     assert!(!graphql.message.contains("hunter2"));
 }
+
+#[derive(Clone)]
+struct PasswordResetRecord {
+    user_id: String,
+    expires_at: OffsetDateTime,
+    consumed_at: Option<OffsetDateTime>,
+    invalidated_at: Option<OffsetDateTime>,
+}
+
+#[derive(Default, Clone)]
+struct PasswordResets(Arc<Mutex<HashMap<Uuid, PasswordResetRecord>>>);
+
+#[async_trait]
+impl PasswordResetTokenStore for PasswordResets {
+    async fn replace_password_reset_token(
+        &self,
+        token_id: Uuid,
+        user_id: &str,
+        expires_at: OffsetDateTime,
+        issued_at: OffsetDateTime,
+    ) -> AuthResult<u64> {
+        let mut records = self.0.lock().unwrap();
+        let mut invalidated = 0;
+        for record in records.values_mut() {
+            if record.user_id == user_id
+                && record.consumed_at.is_none()
+                && record.invalidated_at.is_none()
+            {
+                record.invalidated_at = Some(issued_at);
+                invalidated += 1;
+            }
+        }
+        records.insert(
+            token_id,
+            PasswordResetRecord {
+                user_id: user_id.to_string(),
+                expires_at,
+                consumed_at: None,
+                invalidated_at: None,
+            },
+        );
+        Ok(invalidated)
+    }
+
+    async fn consume_password_reset_token(
+        &self,
+        token_id: Uuid,
+        consumed_at: OffsetDateTime,
+    ) -> AuthResult<bool> {
+        let mut records = self.0.lock().unwrap();
+        let Some(record) = records.get_mut(&token_id) else {
+            return Ok(false);
+        };
+        if record.consumed_at.is_some()
+            || record.invalidated_at.is_some()
+            || record.expires_at <= consumed_at
+        {
+            return Ok(false);
+        }
+        record.consumed_at = Some(consumed_at);
+        Ok(true)
+    }
+
+    async fn invalidate_password_reset_tokens_for_user(
+        &self,
+        user_id: &str,
+        keep_token_id: Option<Uuid>,
+        invalidated_at: OffsetDateTime,
+    ) -> AuthResult<u64> {
+        let mut records = self.0.lock().unwrap();
+        let mut invalidated = 0;
+        for (id, record) in records.iter_mut() {
+            if record.user_id == user_id
+                && Some(*id) != keep_token_id
+                && record.consumed_at.is_none()
+                && record.invalidated_at.is_none()
+            {
+                record.invalidated_at = Some(invalidated_at);
+                invalidated += 1;
+            }
+        }
+        Ok(invalidated)
+    }
+}
+
+#[tokio::test]
+async fn password_reset_replace_and_consume_through_public_api() {
+    let (auth, _users, _sessions) = setup();
+    let resets = PasswordResets::default();
+
+    let first = auth
+        .issue_password_reset_token(&resets, "user-1")
+        .await
+        .unwrap();
+    let second = auth
+        .issue_password_reset_token(&resets, "user-1")
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        auth.consume_password_reset_token(&resets, &first.token)
+            .await,
+        Err(AuthError::PasswordResetTokenReplayed)
+    ));
+    let verified = auth
+        .consume_password_reset_token(&resets, &second.token)
+        .await
+        .unwrap();
+    assert_eq!(verified.user_id, "user-1");
+    assert!(matches!(
+        auth.consume_password_reset_token(&resets, &second.token)
+            .await,
+        Err(AuthError::PasswordResetTokenReplayed)
+    ));
+}
