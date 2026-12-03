@@ -64,10 +64,14 @@ def check_policy(base=None):
 
 
 def is_breaking_bump(previous, current):
-    """SemVer breaking bump: next major, or next minor below 1.0, with lower parts reset."""
+    """SemVer breaking bump: next major (including 0.x -> 1.0.0), or next minor below 1.0."""
     if previous[0] == 0:
-        return current == (0, previous[1] + 1, 0)
+        return current in ((0, previous[1] + 1, 0), (1, 0, 0))
     return current == (previous[0] + 1, 0, 0)
+
+
+def has_migration_section(text, version):
+    return bool(re.search(rf"^## .*?\bto {re.escape(version)}(?=\s|:|$)", text, re.M))
 
 
 def check_breaking(base=None):
@@ -81,7 +85,8 @@ def check_breaking(base=None):
     entry = re.split(r"^## ", (ROOT / "CHANGELOG.md").read_text(), flags=re.M)[1]
     require(re.search(r"^### Breaking changes\s*$", entry, re.M | re.I),
             "a declared breaking release needs a '### Breaking changes' section in its changelog entry")
-    require((ROOT / "MIGRATION.md").is_file() and f"to {version}" in (ROOT / "MIGRATION.md").read_text(),
+    migration_path = ROOT / "MIGRATION.md"
+    require(migration_path.is_file() and has_migration_section(migration_path.read_text(), version),
             f"a declared breaking release needs a MIGRATION.md section for {version}")
     print(f"release-breaking: {base} -> {version} declared breaking")
 
