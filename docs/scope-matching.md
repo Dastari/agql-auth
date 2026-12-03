@@ -73,13 +73,15 @@ For `matches(granted, required)`:
 4. If `granted` equals the bare wildcard, allow only when
    `allow_universal_wildcard` is true.
 5. Split both strings on the separator. If the last granted segment equals the
-   wildcard (and is not the only segment), the granted prefix segments must
-   equal the first required segments exactly, and the wildcard consumes the
+   wildcard (and is not the only segment), each granted prefix segment must
+   either equal the corresponding required segment or equal the wildcard while
+   the required segment is non-empty, and the trailing wildcard consumes the
    remaining required segments: one or more in multi-segment mode, exactly one
    otherwise. Every consumed segment must be non-empty.
-6. Otherwise segment counts must be equal, and each granted segment must equal
-   the required segment or equal the wildcard (middle wildcards are whole
-   segments only).
+6. Otherwise segment counts must be equal, and each granted segment must either
+   equal the required segment or equal the wildcard while the required segment
+   is non-empty (middle wildcards are whole segments only and never match empty
+   segments).
 
 Wildcards are interpreted only in the granted scope and only as whole
 segments. The required scope is treated literally. A wildcard inside a segment
