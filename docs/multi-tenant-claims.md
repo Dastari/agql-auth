@@ -96,18 +96,16 @@ Access-token-only grants accept typed optional fields:
 use agql_auth::{AccessTokenOnlyRequest, AuthMethod, SessionContext};
 use time::Duration;
 
-let grant = auth
-    .issue_access_token_only(
-        AccessTokenOnlyRequest::new(
-            "user-1",
-            vec!["Operator".into()],
-            vec!["orders.read".into()],
-            SessionContext::for_auth_method(AuthMethod::ServiceToken),
-        )
-        .with_tenant_id("tenant-1")
-        .with_ttl(Duration::minutes(15)),
+let grant = auth.issue_access_token_only(
+    AccessTokenOnlyRequest::new(
+        "user-1",
+        vec!["Operator".into()],
+        vec!["orders.read".into()],
+        SessionContext::for_auth_method(AuthMethod::ServiceToken),
     )
-    .await?;
+    .with_tenant_id("tenant-1")
+    .with_ttl(Duration::minutes(15)),
+)?;
 ```
 
 Normal session issuance always includes a unique `jti` and may carry

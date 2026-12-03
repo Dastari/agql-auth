@@ -103,7 +103,7 @@ async fn oidc_callback_requires_the_initiating_browser_binding() {
     let forged = provider
         .handle_callback(
             &store,
-            OidcCallbackInput::code_and_state("attacker-code", &request.state),
+            OAuthCallbackInput::code_and_state("attacker-code", &request.state),
         )
         .await
         .unwrap_err();
@@ -120,7 +120,7 @@ async fn oidc_callback_requires_the_initiating_browser_binding() {
     let wrong = provider
         .handle_callback(
             &store,
-            OidcCallbackInput::code_and_state("auth-code", &request.state)
+            OAuthCallbackInput::code_and_state("auth-code", &request.state)
                 .with_browser_binding(format!("{binding}x")),
         )
         .await
@@ -152,7 +152,7 @@ async fn browser_binding_opt_out_is_explicit_and_legacy_states_fail_closed() {
     opted_out
         .handle_callback(
             &store,
-            OidcCallbackInput::code_and_state("auth-code", &request.state),
+            OAuthCallbackInput::code_and_state("auth-code", &request.state),
         )
         .await
         .unwrap();
@@ -164,7 +164,7 @@ async fn browser_binding_opt_out_is_explicit_and_legacy_states_fail_closed() {
     let refused = required
         .handle_callback(
             &store,
-            OidcCallbackInput::code_and_state("auth-code", &request.state)
+            OAuthCallbackInput::code_and_state("auth-code", &request.state)
                 .with_browser_binding("anything"),
         )
         .await
@@ -176,7 +176,7 @@ async fn browser_binding_opt_out_is_explicit_and_legacy_states_fail_closed() {
     let refused = opted_out
         .handle_callback(
             &store,
-            OidcCallbackInput::code_and_state("auth-code", &request.state),
+            OAuthCallbackInput::code_and_state("auth-code", &request.state),
         )
         .await
         .unwrap_err();
@@ -199,8 +199,8 @@ fn github_config() -> OAuth2ProviderConfig {
     OAuth2ProviderConfig::github("client", "secret", GITHUB_REDIRECT)
 }
 
-fn oauth2_callback(request: &OAuth2AuthorizationRequest) -> OidcCallbackInput {
-    OidcCallbackInput::code_and_state("auth-code", &request.state)
+fn oauth2_callback(request: &OAuth2AuthorizationRequest) -> OAuthCallbackInput {
+    OAuthCallbackInput::code_and_state("auth-code", &request.state)
         .with_browser_binding(request.browser_binding.clone().unwrap())
 }
 
@@ -214,7 +214,7 @@ async fn oauth2_callback_requires_the_initiating_browser_binding() {
     let forged = provider
         .handle_callback(
             &store,
-            OidcCallbackInput::code_and_state("attacker-code", &request.state),
+            OAuthCallbackInput::code_and_state("attacker-code", &request.state),
         )
         .await
         .unwrap_err();
@@ -243,7 +243,7 @@ async fn oauth2_callback_requires_the_initiating_browser_binding() {
     opted_out
         .handle_callback(
             &store,
-            OidcCallbackInput::code_and_state("auth-code", &request.state),
+            OAuthCallbackInput::code_and_state("auth-code", &request.state),
         )
         .await
         .unwrap();
@@ -484,8 +484,12 @@ async fn oauth2_login_with_callback_enforces_local_account_state_and_issues_a_se
     assert_eq!(result.auth.user.session.auth_method, AuthMethod::OAuth2);
     assert_eq!(result.auth.user.roles, vec!["Developer".to_string()]);
     assert_eq!(result.auth.user.scopes, vec!["repos.read".to_string()]);
-    assert_eq!(result.external_identity.external_subject, "583231");
-    assert_eq!(result.external_identity.provider_name, "github");
+    let linked = result
+        .external_identity
+        .as_ref()
+        .expect("linked external identity");
+    assert_eq!(linked.external_subject, "583231");
+    assert_eq!(linked.provider_name, "github");
     assert_eq!(result.profile.name.as_deref(), Some("Octocat"));
     assert!(!format!("{result:?}").contains("gho_token"));
     assert_eq!(

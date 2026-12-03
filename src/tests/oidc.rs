@@ -98,7 +98,7 @@ impl MockOidcHttpClient {
 }
 
 #[async_trait]
-impl OidcHttpClient for MockOidcHttpClient {
+impl OAuthHttpClient for MockOidcHttpClient {
     async fn get_json(&self, url: &str) -> crate::AuthResult<JsonValue> {
         self.gets.lock().unwrap().push(url.to_string());
         self.get_responses
@@ -537,7 +537,11 @@ async fn mocked_callback_validates_id_token_and_issues_local_session() {
     assert!(result.auth.user.session.assurance.is_none());
     assert!(!result.auth.user.session.mfa.satisfied);
     assert_eq!(
-        result.external_identity.external_subject,
+        result
+            .external_identity
+            .as_ref()
+            .expect("linked external identity")
+            .external_subject,
         format!("{TENANT_ID}:{OBJECT_ID}")
     );
     assert_eq!(
@@ -1490,7 +1494,7 @@ async fn acrs_policy_version_and_state_boundaries_fail_closed() {
     let mismatched = mismatched_provider
         .handle_callback(
             &mismatched_store,
-            OidcCallbackInput::code_and_state("auth-code", "mismatched-state"),
+            OAuthCallbackInput::code_and_state("auth-code", "mismatched-state"),
         )
         .await
         .unwrap_err();
@@ -1960,7 +1964,7 @@ async fn callback_and_token_endpoint_errors_do_not_echo_provider_input() {
     let callback_error = provider
         .handle_callback(
             &store,
-            OidcCallbackInput {
+            OAuthCallbackInput {
                 code: None,
                 state: None,
                 iss: None,
@@ -1971,6 +1975,7 @@ async fn callback_and_token_endpoint_errors_do_not_echo_provider_input() {
         )
         .await
         .unwrap_err();
+    assert!(matches!(callback_error, AuthError::OAuthProviderError));
     let displayed = callback_error.to_string();
     assert!(!displayed.contains("secret-state-value"));
     assert!(!displayed.contains("secret-code-and-token"));
@@ -1989,6 +1994,119 @@ async fn callback_and_token_endpoint_errors_do_not_echo_provider_input() {
     assert!(!displayed.contains("secret-client-value"));
     assert!(!displayed.contains("secret-token-value"));
     assert!(!displayed.contains("secret-code"));
+}
+
+#[tokio::test]
+async fn oidc_error_callback_returns_oauth_provider_error_without_consuming_state() {
+    let (provider, client) = provider_and_client();
+    let state_store = MemoryOAuthStateStore::default();
+    let request = provider
+        .create_authorization_request(&state_store)
+        .await
+        .unwrap();
+
+    let denied = provider
+        .handle_callback(
+            &state_store,
+            OAuthCallbackInput {
+                code: None,
+                state: Some(request.state.clone()),
+                iss: None,
+                browser_binding: request.browser_binding.clone(),
+                error: Some("access_denied".to_string()),
+                error_description: Some("user cancelled".to_string()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, AuthError::OAuthProviderError));
+
+    // Empty code is also refused before state consumption.
+    let empty_code = provider
+        .handle_callback(
+            &state_store,
+            OAuthCallbackInput {
+                code: Some(String::new()),
+                state: Some(request.state.clone()),
+                iss: None,
+                browser_binding: request.browser_binding.clone(),
+                error: None,
+                error_description: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(empty_code, AuthError::OidcCallback(_)));
+
+    // State was not consumed by either rejected callback.
+    client.set_token_response(signed_id_token(valid_claims(&request.nonce), "rsa01"));
+    provider
+        .handle_callback(&state_store, callback_with_code(&request, "auth-code"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn oidc_login_without_link_external_identity_returns_none_and_does_not_persist() {
+    struct UnlinkedProvisioner;
+    #[async_trait]
+    impl ExternalUserProvisioner for UnlinkedProvisioner {
+        async fn resolve_external_user(
+            &self,
+            _claims: &ValidatedOidcClaims,
+            _existing_identity: Option<&ExternalIdentity>,
+            mapped_claims: &MappedClaims,
+        ) -> crate::AuthResult<ProvisionedExternalUser> {
+            let mut user = ProvisionedExternalUser::from_mapped_claims("local-user", mapped_claims);
+            user.link_external_identity = false;
+            Ok(user)
+        }
+    }
+
+    let (provider, client) = provider_and_client();
+    let state_store = MemoryOAuthStateStore::default();
+    let identity_store = MemoryExternalIdentityStore::default();
+    let auth = test_auth_service_with_user("local-user");
+    let request = provider
+        .create_authorization_request(&state_store)
+        .await
+        .unwrap();
+    client.set_token_response(signed_id_token(valid_claims(&request.nonce), "rsa01"));
+
+    let result = provider
+        .login_with_callback(
+            &auth,
+            &state_store,
+            &identity_store,
+            &UnlinkedProvisioner,
+            &NoopClaimsMapper,
+            callback_with_code(&request, "auth-code"),
+            metadata(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.auth.user.user_id, "local-user");
+    assert!(
+        result.external_identity.is_none(),
+        "unlinked login must return None instead of a fabricated ExternalIdentity"
+    );
+    assert!(
+        identity_store.identities.lock().unwrap().is_empty(),
+        "unlinked login must not persist an external identity"
+    );
+}
+
+#[test]
+fn oidc_config_rejects_scopes_with_whitespace_or_empty_tokens() {
+    for bad_scope in ["", "profile email", "email\n"] {
+        let mut config = OidcProviderConfig::new("generic", DISCOVERY_URL, CLIENT_ID, REDIRECT_URI);
+        config.requested_scopes = vec!["openid".to_string(), bad_scope.to_string()];
+        assert!(
+            matches!(config.validate(), Err(AuthError::InvalidConfiguration(_))),
+            "bad scope {bad_scope:?} should be rejected"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2139,7 +2257,7 @@ async fn empty_code_or_state_does_not_consume_oidc_oauth_state() {
         let err = provider
             .handle_callback(
                 &store,
-                OidcCallbackInput {
+                OAuthCallbackInput {
                     code: bad_code,
                     state: Some(request.state.clone()),
                     iss: None,
@@ -2157,7 +2275,7 @@ async fn empty_code_or_state_does_not_consume_oidc_oauth_state() {
         let err = provider
             .handle_callback(
                 &store,
-                OidcCallbackInput {
+                OAuthCallbackInput {
                     code: Some("auth-code".to_string()),
                     state: bad_state,
                     iss: None,
@@ -2382,8 +2500,8 @@ fn test_auth_service_with_user(
 pub(super) fn callback_with_code(
     request: &OidcAuthorizationRequest,
     code: &str,
-) -> OidcCallbackInput {
-    OidcCallbackInput::code_and_state(code, request.state.clone())
+) -> OAuthCallbackInput {
+    OAuthCallbackInput::code_and_state(code, request.state.clone())
         .with_browser_binding(request.browser_binding.clone().expect("browser binding"))
 }
 

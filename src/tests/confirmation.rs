@@ -425,18 +425,15 @@ async fn auth_service_and_combined_auth_enforce_cnf_with_confirmation_paths() {
         Err(AuthError::InvalidAccessToken)
     ));
     assert!(matches!(
-        auth.inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer))
-            .await,
+        auth.inject_http_auth(Request::new("{ ok }"), Some(&bound_bearer)),
         Err(AuthError::InvalidAccessToken)
     ));
     assert!(matches!(
-        auth.inject_http_auth_with_confirmation(Request::new("{ ok }"), Some(&bound_bearer), None)
-            .await,
+        auth.inject_http_auth_with_confirmation(Request::new("{ ok }"), Some(&bound_bearer), None),
         Err(AuthError::InvalidAccessToken)
     ));
     assert!(matches!(
-        auth.authenticate_connection_init_value(json!({ "Authorization": bound_bearer }))
-            .await,
+        auth.authenticate_connection_init_value(&json!({ "Authorization": bound_bearer }), &[]),
         Err(AuthError::InvalidAccessToken)
     ));
 
@@ -464,16 +461,15 @@ async fn auth_service_and_combined_auth_enforce_cnf_with_confirmation_paths() {
             Some(&bound_bearer),
             Some(&presented),
         )
-        .await
         .unwrap();
     let response = schema.execute(injected).await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);
     assert!(
         auth.authenticate_connection_init_value_with_confirmation(
-            json!({ "Authorization": bound_bearer }),
+            &json!({ "Authorization": bound_bearer }),
+            &[],
             Some(&presented),
         )
-        .await
         .is_ok()
     );
 
@@ -679,7 +675,7 @@ async fn empty_whitespace_and_control_char_cnf_thumbprints_are_rejected() {
         );
         request.cnf = Some(bad_cnf);
         assert!(matches!(
-            auth.issue_access_token_only(request).await,
+            auth.issue_access_token_only(request),
             Err(AuthError::InvalidConfiguration(_))
         ));
     }

@@ -26,7 +26,7 @@ async fn issue_access_token_only_validates_without_refresh_row() {
     )
     .unwrap();
 
-    let grant = auth.issue_access_token_only(request(None)).await.unwrap();
+    let grant = auth.issue_access_token_only(request(None)).unwrap();
 
     assert_eq!(grant.user.user_id, "device-user-1");
     assert_eq!(grant.user.roles, vec!["Device".to_string()]);
@@ -67,7 +67,6 @@ async fn issue_access_token_only_respects_custom_ttl() {
 
     let grant = auth
         .issue_access_token_only(request(Some(Duration::minutes(5))))
-        .await
         .unwrap();
 
     let lower = before + Duration::minutes(5) - Duration::seconds(2);
@@ -88,15 +87,12 @@ async fn issue_access_token_only_rejects_empty_subject_and_non_positive_ttl() {
     let mut empty_subject = request(None);
     empty_subject.user_id = " ".to_string();
     assert!(matches!(
-        auth.issue_access_token_only(empty_subject)
-            .await
-            .unwrap_err(),
+        auth.issue_access_token_only(empty_subject).unwrap_err(),
         AuthError::InvalidConfiguration(_)
     ));
 
     assert!(matches!(
         auth.issue_access_token_only(request(Some(Duration::ZERO)))
-            .await
             .unwrap_err(),
         AuthError::InvalidConfiguration(_)
     ));
@@ -740,7 +736,7 @@ async fn delegated_credentials_cannot_manage_or_chain_the_session() {
         Err(AuthError::Forbidden)
     ));
 
-    let sessionless = auth.issue_access_token_only(request(None)).await.unwrap();
+    let sessionless = auth.issue_access_token_only(request(None)).unwrap();
     assert_eq!(
         sessionless.user.token_claims.grant_kind,
         Some(AccessTokenGrantKind::Sessionless)
@@ -843,7 +839,6 @@ async fn signed_delegation_passes_middleware_current_session_and_protected_resol
             async_graphql::Request::new("{ currentUserContext }"),
             Some(&format!("Bearer {}", grant.access_token)),
         )
-        .await
         .unwrap();
     let response = schema.execute(request).await;
     assert!(response.errors.is_empty(), "{:#?}", response.errors);
@@ -858,7 +853,6 @@ async fn signed_delegation_passes_middleware_current_session_and_protected_resol
             async_graphql::Request::new("{ currentUserContext }"),
             Some(&format!("Bearer {}", grant.access_token)),
         )
-        .await
         .unwrap();
     let revoked = schema.execute(revoked_request).await;
     assert_eq!(revoked.errors.len(), 1);
@@ -874,7 +868,6 @@ async fn signed_delegation_passes_middleware_current_session_and_protected_resol
             async_graphql::Request::new("{ currentUserContext }"),
             Some(&format!("Bearer {}", grant.access_token)),
         )
-        .await
         .unwrap();
     let expired = schema.execute(expired_request).await;
     assert_eq!(expired.errors.len(), 1);

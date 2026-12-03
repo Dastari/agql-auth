@@ -302,7 +302,6 @@ async fn access_token_only_omits_unset_optional_top_level_claims() {
             vec!["jobs.run".to_string()],
             SessionContext::for_auth_method(AuthMethod::ServiceToken),
         ))
-        .await
         .unwrap();
 
     let claims = decode_payload(&grant.access_token);
@@ -369,7 +368,7 @@ async fn populated_optional_access_token_metadata_serializes_and_round_trips() {
     request.resource_id = Some("record-1".to_string());
     request.correlation_id = Some("correlation-1".to_string());
 
-    let grant = auth.issue_access_token_only(request).await.unwrap();
+    let grant = auth.issue_access_token_only(request).unwrap();
     let claims = decode_payload(&grant.access_token);
     assert_eq!(claims["tenant_id"], "tenant-1");
     assert_eq!(claims["organization_id"], "organization-1");
@@ -766,7 +765,6 @@ async fn inject_http_auth_and_guards_work_with_rs256() {
             async_graphql::Request::new("{ roleGuarded scopeGuarded }"),
             Some(&format!("Bearer {}", payload.access_token)),
         )
-        .await
         .unwrap();
     let schema = Schema::build(GuardedQuery, EmptyMutation, EmptySubscription).finish();
     let response = schema.execute(request).await;

@@ -398,25 +398,27 @@ pub(crate) struct AccessTokenDecodeConfig<'a> {
     pub(crate) clock: &'a dyn Clock,
 }
 
-impl<'a> AccessTokenDecodeConfig<'a> {
-    pub(crate) fn for_service(
-        decoding_key: &'a DecodingKey,
-        validation: &'a Validation,
-        claim_requirements: &'a ClaimRequirements,
-        legacy_scope_claims: LegacyScopeClaims,
-        clock: &'a dyn Clock,
-    ) -> Self {
-        Self {
-            decoding_key,
-            validation,
-            leeway_seconds: 0,
-            purpose_policy: PurposePolicy::RequireAccessToken,
-            legacy_scope_claims,
-            claim_requirements,
-            presented_confirmation: None,
-            clock,
-        }
-    }
+pub(crate) fn build_jwt_validation(
+    algorithm: jsonwebtoken::Algorithm,
+    issuer: &str,
+    audiences: &[String],
+    leeway_seconds: u64,
+) -> Validation {
+    let mut validation = Validation::new(algorithm);
+    validation.algorithms = vec![algorithm];
+    validation.set_issuer(std::slice::from_ref(&issuer));
+    validation.set_audience(audiences);
+    validation.leeway = leeway_seconds;
+    // Perform exp/nbf checks with the injectable clock so tests are
+    // deterministic and leeway is applied consistently.
+    validation.validate_exp = false;
+    validation.validate_nbf = false;
+    validation.required_spec_claims.extend(
+        ["exp", "iat", "iss", "aud", "sub"]
+            .into_iter()
+            .map(str::to_string),
+    );
+    validation
 }
 
 pub(crate) fn decode_access_token_claims(

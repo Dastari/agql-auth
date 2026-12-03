@@ -92,7 +92,7 @@ impl<S: RefreshTokenStore + 'static> Harness<S> {
             store.clone(),
         )
         .unwrap()
-        .with_refresh_rotation_clock(Arc::new(clock.clone()));
+        .with_session_clock(Arc::new(clock.clone()));
         if let Some(window) = window {
             auth = auth
                 .with_refresh_reuse_grace(Duration::seconds(window))
@@ -984,7 +984,7 @@ async fn host_grants_without_an_authority_are_refused_inside_the_window() {
         h.store.clone(),
     )
     .unwrap()
-    .with_refresh_rotation_clock(Arc::new(h.clock.clone()))
+    .with_session_clock(Arc::new(h.clock.clone()))
     .with_refresh_reuse_grace(Duration::seconds(WINDOW_SECONDS))
     .unwrap();
 

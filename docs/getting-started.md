@@ -145,8 +145,7 @@ request.
 
 ```rust
 let request = auth
-    .inject_http_auth(graphql_request, bearer_or_cookie_token.as_deref())
-    .await?;
+    .inject_http_auth(graphql_request, bearer_or_cookie_token.as_deref())?;
 ```
 
 Resolvers can then use `AuthUser` directly:
@@ -160,7 +159,7 @@ let user = auth_user_from_ctx(ctx)?;
 For WebSocket connection initialization payloads, use:
 
 ```rust
-let data = auth.authenticate_connection_init_value(connection_init_json)?;
+let data = auth.authenticate_connection_init_value(&connection_init_json, &[])?;
 ```
 
 Attach the returned `async_graphql::Data` to the subscription connection using

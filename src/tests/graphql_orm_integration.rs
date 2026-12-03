@@ -111,7 +111,6 @@ async fn local_issuance_and_jwt_decode_retain_verified_issuer_and_audience() {
             vec!["jobs.run".to_owned()],
             SessionContext::for_auth_method(AuthMethod::ServiceToken),
         ))
-        .await
         .unwrap();
     assert_eq!(
         sessionless.user.token_claims.issuer.as_deref(),
@@ -756,7 +755,6 @@ async fn auth_service_helpers_produce_strict_context_compatible_principals() {
             Request::new("{ strictPrincipal strictUser guardedUser guardedPrincipal }"),
             Some(&format!("Bearer {}", payload.access_token)),
         )
-        .await
         .unwrap();
     let response = schema.execute(request).await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);

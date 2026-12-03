@@ -116,7 +116,7 @@ impl RecordingHttpClient {
 }
 
 #[async_trait]
-impl OidcHttpClient for RecordingHttpClient {
+impl OAuthHttpClient for RecordingHttpClient {
     async fn get_json(&self, url: &str) -> crate::AuthResult<JsonValue> {
         self.get(url, &[])
     }

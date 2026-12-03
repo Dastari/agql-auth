@@ -1,16 +1,31 @@
 use jsonwebtoken::decode;
+use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::{
-    AuthService, PASSWORD_RESET_TOKEN_PURPOSE, PASSWORD_RESET_TOKEN_TYPE, PasswordResetTokenClaims,
-};
+use super::AuthService;
 use crate::config::ClientMetadata;
 use crate::models::AuthRateLimitFlow;
 use crate::models::{PasswordResetToken, VerifiedPasswordResetToken};
 use crate::stores::{PasswordResetTokenStore, RefreshTokenStore, UserStore};
 use crate::util::map_password_reset_decode_error;
 use crate::{AuthError, AuthResult, RefreshTokenRevocationReason};
+
+const PASSWORD_RESET_TOKEN_TYPE: &str = "password_reset";
+const PASSWORD_RESET_TOKEN_PURPOSE: &str = "password_reset";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PasswordResetTokenClaims {
+    sub: String,
+    jti: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    typ: Option<String>,
+    purpose: String,
+    iss: String,
+    aud: String,
+    exp: i64,
+    iat: i64,
+}
 
 impl<U, R> AuthService<U, R>
 where
@@ -123,7 +138,8 @@ where
         let decoding_key = self
             .local_jwt_decoding_key(token)
             .map_err(|_| AuthError::InvalidPasswordResetToken)?;
-        let token_data = decode::<PasswordResetTokenClaims>(token, decoding_key, &self.validation)
+        let validation = self.validation_for_audience(&self.config.audience);
+        let token_data = decode::<PasswordResetTokenClaims>(token, &decoding_key, &validation)
             .map_err(map_password_reset_decode_error)?;
         let claims = token_data.claims;
         if claims.typ.as_deref() != Some(PASSWORD_RESET_TOKEN_TYPE)

@@ -503,3 +503,69 @@ impl MatcherQuery {
         true
     }
 }
+
+#[test]
+fn principal_scope_helpers_delegate_to_custom_has_any_and_has_all_overrides() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct TrackingMatcher {
+        any_calls: AtomicUsize,
+        all_calls: AtomicUsize,
+    }
+
+    impl ScopeMatch for TrackingMatcher {
+        fn matches(&self, granted: &str, required: &str) -> bool {
+            granted == required
+        }
+
+        fn has_any_scope(&self, granted: &[String], required: &[&str]) -> bool {
+            self.any_calls.fetch_add(1, Ordering::SeqCst);
+            required.iter().any(|scope| self.has_scope(granted, scope))
+        }
+
+        fn has_all_scopes(&self, granted: &[String], required: &[&str]) -> bool {
+            self.all_calls.fetch_add(1, Ordering::SeqCst);
+            !required.is_empty() && required.iter().all(|scope| self.has_scope(granted, scope))
+        }
+    }
+
+    let matcher = TrackingMatcher::default();
+    let user = AuthUser {
+        user_id: "user-1".to_string(),
+        session_id: uuid::Uuid::new_v4(),
+        roles: Vec::new(),
+        scopes: vec!["a".to_string(), "b".to_string()],
+        session: SessionContext::for_auth_method(AuthMethod::Password),
+        token_claims: Default::default(),
+    };
+    let api_token = ApiTokenPrincipal {
+        token_id: uuid::Uuid::new_v4(),
+        subject: "svc-1".to_string(),
+        principal_kind: ApiTokenPrincipalKind::service(),
+        scopes: vec!["a".to_string(), "b".to_string()],
+        audience: None,
+        resource_type: None,
+        resource_id: None,
+        expires_at: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+    };
+    let principal = AuthPrincipal::from(user.clone());
+    let principal_ref = principal.as_ref();
+
+    assert!(user.has_any_scope_with(&matcher, &["a", "c"]));
+    assert!(user.has_all_scopes_with(&matcher, &["a", "b"]));
+    assert!(api_token.has_any_scope_with(&matcher, &["a", "c"]));
+    assert!(api_token.has_all_scopes_with(&matcher, &["a", "b"]));
+    assert!(principal.has_any_scope_with(&matcher, &["a", "c"]));
+    assert!(principal.has_all_scopes_with(&matcher, &["a", "b"]));
+    assert!(principal_ref.has_any_scope_with(&matcher, &["a", "c"]));
+    assert!(principal_ref.has_all_scopes_with(&matcher, &["a", "b"]));
+
+    // Also exercise the >8 heap-fallback path.
+    let many: Vec<String> = (0..10).map(|i| format!("scope-{i}")).collect();
+    assert!(!user.has_any_scope_with(&matcher, &many));
+    assert!(!user.has_all_scopes_with(&matcher, &many));
+
+    assert_eq!(matcher.any_calls.load(Ordering::SeqCst), 5);
+    assert_eq!(matcher.all_calls.load(Ordering::SeqCst), 5);
+}

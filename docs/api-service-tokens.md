@@ -200,14 +200,15 @@ that should not create refresh-token rows:
 use agql_auth::{AccessTokenOnlyRequest, AuthMethod, SessionContext};
 use time::Duration;
 
-let grant = auth
-    .issue_access_token_only(AccessTokenOnlyRequest::new(
+let grant = auth.issue_access_token_only(
+    AccessTokenOnlyRequest::new(
         "device-user-1",
         vec!["Device".into()],
         vec!["devices.read".into(), "devices.write".into()],
         SessionContext::for_auth_method(AuthMethod::ServiceToken),
-    ).with_ttl(Duration::minutes(30)))
-    .await?;
+    )
+    .with_ttl(Duration::minutes(30)),
+)?;
 ```
 
 Use API tokens for long-lived, revocable service credentials. Use

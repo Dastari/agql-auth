@@ -101,7 +101,7 @@ async fn start_with_claims(
     request
 }
 
-fn form_post_input(request: &OidcAuthorizationRequest) -> OidcCallbackInput {
+fn form_post_input(request: &OidcAuthorizationRequest) -> OAuthCallbackInput {
     callback_with_code(request, "auth-code")
 }
 
@@ -228,7 +228,7 @@ async fn form_post_error_callback_and_cross_site_failures_fail_closed() {
     let cancelled = provider
         .handle_callback_in_mode(
             &store,
-            OidcCallbackInput {
+            OAuthCallbackInput {
                 code: None,
                 state: Some(request.state.clone()),
                 iss: None,
@@ -240,10 +240,10 @@ async fn form_post_error_callback_and_cross_site_failures_fail_closed() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(cancelled, AuthError::OidcCallback(_)));
+    assert!(matches!(cancelled, AuthError::OAuthProviderError));
 
     for input in [
-        OidcCallbackInput {
+        OAuthCallbackInput {
             code: Some("auth-code".to_string()),
             state: None,
             iss: None,
@@ -251,7 +251,7 @@ async fn form_post_error_callback_and_cross_site_failures_fail_closed() {
             error: None,
             error_description: None,
         },
-        OidcCallbackInput::code_and_state("auth-code", "forged-cross-site-state"),
+        OAuthCallbackInput::code_and_state("auth-code", "forged-cross-site-state"),
     ] {
         let forged = provider
             .handle_callback_in_mode(&store, input, OAuthResponseMode::FormPost)
@@ -340,7 +340,7 @@ async fn oidc_refuses_states_without_a_nonce() {
     let error = provider
         .handle_callback(
             &store,
-            OidcCallbackInput::code_and_state("auth-code", "oauth2-state"),
+            OAuthCallbackInput::code_and_state("auth-code", "oauth2-state"),
         )
         .await
         .unwrap_err();

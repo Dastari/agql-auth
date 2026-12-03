@@ -524,10 +524,12 @@ async fn bearer_and_connection_init_authentication_work() {
     ));
 
     let data = auth
-        .authenticate_connection_init_value(serde_json::json!({
-            "authorization": format!("Bearer {}", payload.access_token)
-        }))
-        .await
+        .authenticate_connection_init_value(
+            &serde_json::json!({
+                "authorization": format!("Bearer {}", payload.access_token)
+            }),
+            &[],
+        )
         .unwrap();
     let data_user = data
         .get(&std::any::TypeId::of::<AuthUser>())
@@ -536,6 +538,38 @@ async fn bearer_and_connection_init_authentication_work() {
     assert_eq!(data_user.user_id, "user-1");
     assert_eq!(data_user.scopes, payload.user.scopes);
     assert_eq!(data_user.session.auth_method, AuthMethod::Password);
+    let data_principal = data
+        .get(&std::any::TypeId::of::<AuthPrincipal>())
+        .and_then(|value| value.downcast_ref::<AuthPrincipal>())
+        .unwrap();
+    assert_eq!(data_principal.as_user(), Some(data_user));
+
+    let custom_key_data = auth
+        .authenticate_connection_init_value(
+            &serde_json::json!({
+                "WsAuthorization": format!("Bearer {}", payload.access_token)
+            }),
+            &["WsAuthorization", "Authorization"],
+        )
+        .unwrap();
+    let custom_principal = custom_key_data
+        .get(&std::any::TypeId::of::<AuthPrincipal>())
+        .and_then(|value| value.downcast_ref::<AuthPrincipal>())
+        .unwrap();
+    assert_eq!(custom_principal.subject(), "user-1");
+
+    let http_req = auth
+        .inject_http_auth(
+            async_graphql::Request::new("{ __typename }"),
+            Some(&format!("Bearer {}", payload.access_token)),
+        )
+        .unwrap();
+    let http_principal = http_req
+        .data
+        .get(&std::any::TypeId::of::<AuthPrincipal>())
+        .and_then(|value| value.downcast_ref::<AuthPrincipal>())
+        .unwrap();
+    assert_eq!(http_principal.subject(), "user-1");
 }
 
 #[tokio::test]

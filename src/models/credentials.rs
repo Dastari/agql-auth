@@ -1,0 +1,524 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+use zeroize::Zeroize;
+
+/// Request used to issue a short-lived JWT for one narrow purpose.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PurposeTokenIssueRequest {
+    /// Token subject.
+    pub subject: String,
+    /// Purpose expected by validators, such as `mobile_capture`.
+    pub purpose: String,
+    /// Intended audience for this token.
+    pub audience: String,
+    /// Token lifetime.
+    pub ttl: Duration,
+    /// Optional local session ID bound to the token.
+    pub session_id: Option<Uuid>,
+    /// Optional scopes carried by the token.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Additional custom JWT claims.
+    #[serde(default)]
+    pub claims: BTreeMap<String, JsonValue>,
+}
+
+impl PurposeTokenIssueRequest {
+    /// Creates a purpose-token issue request.
+    pub fn new(
+        subject: impl Into<String>,
+        purpose: impl Into<String>,
+        audience: impl Into<String>,
+        ttl: Duration,
+    ) -> Self {
+        Self {
+            subject: subject.into(),
+            purpose: purpose.into(),
+            audience: audience.into(),
+            ttl,
+            session_id: None,
+            scopes: Vec::new(),
+            claims: BTreeMap::new(),
+        }
+    }
+
+    /// Binds the token to a local session ID.
+    pub fn with_session_id(mut self, session_id: Uuid) -> Self {
+        self.session_id = Some(session_id);
+        self
+    }
+
+    /// Sets scopes carried by the token.
+    pub fn with_scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.scopes = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Adds a custom JWT claim.
+    pub fn with_claim(mut self, name: impl Into<String>, value: JsonValue) -> Self {
+        self.claims.insert(name.into(), value);
+        self
+    }
+}
+
+/// Purpose-token validation requirements.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PurposeTokenValidation {
+    /// Required purpose claim.
+    pub purpose: String,
+    /// Required audience claim.
+    pub audience: String,
+}
+
+impl PurposeTokenValidation {
+    /// Creates purpose-token validation requirements.
+    pub fn new(purpose: impl Into<String>, audience: impl Into<String>) -> Self {
+        Self {
+            purpose: purpose.into(),
+            audience: audience.into(),
+        }
+    }
+}
+
+/// Purpose token returned at issuance time.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct IssuedPurposeToken {
+    /// Raw signed JWT.
+    pub token: String,
+    /// Unique token id carried in the `jti` claim.
+    pub token_id: Uuid,
+    /// Token subject.
+    pub subject: String,
+    /// Purpose claim.
+    pub purpose: String,
+    /// Audience claim.
+    pub audience: String,
+    /// Optional bound local session ID.
+    pub session_id: Option<Uuid>,
+    /// Token scopes.
+    pub scopes: Vec<String>,
+    /// Custom claims.
+    pub claims: BTreeMap<String, JsonValue>,
+    /// Token expiry time.
+    pub expires_at: OffsetDateTime,
+}
+
+impl fmt::Debug for IssuedPurposeToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedPurposeToken")
+            .field("token", &"[redacted]")
+            .field("token_id", &self.token_id)
+            .field("subject", &self.subject)
+            .field("purpose", &self.purpose)
+            .field("audience", &self.audience)
+            .field("session_id", &self.session_id)
+            .field("scopes", &self.scopes)
+            .field("claims", &self.claims)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl IssuedPurposeToken {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+impl Drop for IssuedPurposeToken {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+/// Validated short-lived purpose token.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VerifiedPurposeToken {
+    /// Token id from the `jti` claim; `None` only for tokens minted before
+    /// 0.27, which cannot be consumed.
+    #[serde(default)]
+    pub token_id: Option<Uuid>,
+    /// Token subject.
+    pub subject: String,
+    /// Purpose claim.
+    pub purpose: String,
+    /// Audience claim.
+    pub audience: String,
+    /// Optional bound local session ID.
+    pub session_id: Option<Uuid>,
+    /// Token scopes.
+    pub scopes: Vec<String>,
+    /// Custom claims.
+    pub claims: BTreeMap<String, JsonValue>,
+    /// Issued-at time.
+    pub issued_at: OffsetDateTime,
+    /// Expiry time.
+    pub expires_at: OffsetDateTime,
+}
+
+/// Password-reset token issued by [`crate::AuthService`].
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasswordResetToken {
+    /// Local user ID.
+    pub user_id: String,
+    /// Token ID used for one-time storage.
+    pub token_id: Uuid,
+    /// Signed reset token sent to the user.
+    pub token: String,
+    /// Expiry time.
+    pub expires_at: OffsetDateTime,
+}
+
+impl fmt::Debug for PasswordResetToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordResetToken")
+            .field("user_id", &self.user_id)
+            .field("token_id", &self.token_id)
+            .field("token", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl PasswordResetToken {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+impl Drop for PasswordResetToken {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+/// Verified password-reset token claims.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifiedPasswordResetToken {
+    /// Local user ID.
+    pub user_id: String,
+    /// Token ID used for one-time consume.
+    pub token_id: Uuid,
+    /// Token issued-at time.
+    pub issued_at: OffsetDateTime,
+    /// Token expiry time.
+    pub expires_at: OffsetDateTime,
+}
+
+/// Host-persisted one-time login challenge.
+///
+/// `Debug` redacts `code_hash`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredLoginChallenge {
+    /// Challenge ID.
+    pub id: Uuid,
+    /// Principal being challenged.
+    pub principal: String,
+    /// Password hash of the one-time code.
+    pub code_hash: String,
+    /// Creation time.
+    pub created_at: OffsetDateTime,
+    /// Expiry time.
+    pub expires_at: OffsetDateTime,
+    /// Atomically admitted verification attempts, including successful,
+    /// cancelled, and interrupted work. Reservations are never refunded.
+    pub attempts: u32,
+    /// Maximum admitted verification attempts.
+    pub max_attempts: u32,
+    /// Consumption time, if consumed.
+    pub consumed_at: Option<OffsetDateTime>,
+    /// Optional delivery channel label.
+    pub channel: Option<String>,
+}
+
+impl fmt::Debug for StoredLoginChallenge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredLoginChallenge")
+            .field("id", &self.id)
+            .field("principal", &self.principal)
+            .field("code_hash", &"[redacted]")
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("attempts", &self.attempts)
+            .field("max_attempts", &self.max_attempts)
+            .field("consumed_at", &self.consumed_at)
+            .field("channel", &self.channel)
+            .finish()
+    }
+}
+
+impl Drop for StoredLoginChallenge {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+impl StoredLoginChallenge {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.code_hash.zeroize();
+    }
+
+    /// Returns `true` when the challenge has expired.
+    pub fn is_expired(&self, now: OffsetDateTime) -> bool {
+        self.expires_at <= now
+    }
+
+    /// Returns `true` when the challenge has been consumed.
+    pub fn is_consumed(&self) -> bool {
+        self.consumed_at.is_some()
+    }
+
+    /// Returns `true` when no further verification attempt may be admitted.
+    pub fn attempts_exhausted(&self) -> bool {
+        self.attempts >= self.max_attempts
+    }
+}
+
+/// Options for a one-time login challenge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginChallengeOptions {
+    /// Numeric code length, 6 to 12 digits.
+    pub code_length: usize,
+    /// Challenge lifetime.
+    pub ttl: Duration,
+    /// Maximum admitted verification attempts before rejecting further work,
+    /// 1 to 10.
+    pub max_attempts: u32,
+    /// Optional delivery channel label.
+    pub channel: Option<String>,
+}
+
+impl Default for LoginChallengeOptions {
+    fn default() -> Self {
+        Self {
+            code_length: 6,
+            ttl: Duration::minutes(10),
+            max_attempts: 5,
+            channel: None,
+        }
+    }
+}
+
+/// Principal and delivery channel a login-challenge verification requires.
+///
+/// Pass this to [`crate::AuthService::verify_login_challenge_for`] when the
+/// host already knows who is completing the challenge, such as a second factor
+/// after a password or a step-up for the current session, or when the flow
+/// accepts only one delivery channel. Values are compared exactly with the
+/// stored challenge, so normalize them the same way as at creation. Every
+/// constructor sets at least one value; an unset value is not checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginChallengeExpectation {
+    principal: Option<String>,
+    channel: Option<String>,
+}
+
+impl LoginChallengeExpectation {
+    /// Requires the challenge to have been created for exactly this principal.
+    pub fn for_principal(principal: impl Into<String>) -> Self {
+        Self {
+            principal: Some(principal.into()),
+            channel: None,
+        }
+    }
+
+    /// Requires the challenge to carry exactly this delivery channel label.
+    pub fn for_channel(channel: impl Into<String>) -> Self {
+        Self {
+            principal: None,
+            channel: Some(channel.into()),
+        }
+    }
+
+    /// Also requires exactly this principal.
+    pub fn with_principal(mut self, principal: impl Into<String>) -> Self {
+        self.principal = Some(principal.into());
+        self
+    }
+
+    /// Also requires exactly this delivery channel label. A challenge created
+    /// without a channel never matches.
+    pub fn with_channel(mut self, channel: impl Into<String>) -> Self {
+        self.channel = Some(channel.into());
+        self
+    }
+
+    /// Returns the required principal, if any.
+    pub fn principal(&self) -> Option<&str> {
+        self.principal.as_deref()
+    }
+
+    /// Returns the required channel label, if any.
+    pub fn channel(&self) -> Option<&str> {
+        self.channel.as_deref()
+    }
+
+    /// Returns whether a stored challenge satisfies every set value.
+    pub(crate) fn matches(&self, challenge: &StoredLoginChallenge) -> bool {
+        self.principal
+            .as_ref()
+            .is_none_or(|principal| principal == &challenge.principal)
+            && self
+                .channel
+                .as_ref()
+                .is_none_or(|channel| challenge.channel.as_ref() == Some(channel))
+    }
+}
+
+/// One-time login challenge returned to the host for delivery.
+///
+/// `Debug` redacts the raw `code`; serialization still contains it.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IssuedLoginChallenge {
+    /// Challenge ID.
+    pub challenge_id: Uuid,
+    /// Principal being challenged.
+    pub principal: String,
+    /// Raw code to deliver to the user.
+    pub code: String,
+    /// Expiry time.
+    pub expires_at: OffsetDateTime,
+    /// Maximum failed attempts.
+    pub max_attempts: u32,
+    /// Optional delivery channel label.
+    pub channel: Option<String>,
+}
+
+impl fmt::Debug for IssuedLoginChallenge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedLoginChallenge")
+            .field("challenge_id", &self.challenge_id)
+            .field("principal", &self.principal)
+            .field("code", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .field("max_attempts", &self.max_attempts)
+            .field("channel", &self.channel)
+            .finish()
+    }
+}
+
+impl IssuedLoginChallenge {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.code.zeroize();
+    }
+}
+
+impl Drop for IssuedLoginChallenge {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+/// Result of a successfully verified login challenge.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifiedLoginChallenge {
+    /// Challenge ID.
+    pub challenge_id: Uuid,
+    /// Principal that completed the challenge.
+    pub principal: String,
+    /// Verification time.
+    pub verified_at: OffsetDateTime,
+    /// Optional delivery channel label.
+    pub channel: Option<String>,
+}
+
+/// Generated TOTP secret.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TotpSecret {
+    /// Raw random secret bytes.
+    pub raw_secret: Vec<u8>,
+    /// Base32-encoded secret used in authenticator apps.
+    pub base32_secret: String,
+}
+
+impl fmt::Debug for TotpSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TotpSecret")
+            .field("raw_secret", &"[redacted]")
+            .field("base32_secret", &"[redacted]")
+            .finish()
+    }
+}
+
+impl TotpSecret {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.raw_secret.zeroize();
+        self.base32_secret.zeroize();
+    }
+}
+
+impl Drop for TotpSecret {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+/// TOTP provisioning details for authenticator apps.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TotpProvisioning {
+    /// Issuer displayed by authenticator apps.
+    pub issuer: String,
+    /// Account name displayed by authenticator apps.
+    pub account_name: String,
+    /// Base32 secret.
+    pub secret: String,
+    /// `otpauth://` provisioning URI.
+    pub uri: String,
+}
+
+impl fmt::Debug for TotpProvisioning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TotpProvisioning")
+            .field("issuer", &self.issuer)
+            .field("account_name", &self.account_name)
+            .field("secret", &"[redacted]")
+            .field("uri", &"[redacted]")
+            .finish()
+    }
+}
+
+impl TotpProvisioning {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.secret.zeroize();
+        self.uri.zeroize();
+    }
+}
+
+impl Drop for TotpProvisioning {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+/// TOTP generation and validation options.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TotpOptions {
+    /// Number of digits in generated codes, 6 to 8.
+    pub digits: u32,
+    /// TOTP period length, 15 to 300 seconds.
+    pub period_seconds: u64,
+    /// Allowed number of time steps before and after the current step, 0 to 2.
+    pub allowed_skew: u64,
+}
+
+impl Default for TotpOptions {
+    fn default() -> Self {
+        Self {
+            digits: 6,
+            period_seconds: 30,
+            allowed_skew: 1,
+        }
+    }
+}

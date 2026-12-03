@@ -1,5 +1,85 @@
 # Migration Guide
 
+## Unreleased (post-0.27.0): architecture unification and OIDC/OAuth 2.0 deduplication
+
+This release unifies local JWT validation across `AuthService` and
+`AccessTokenValidator`, deduplicates OIDC and OAuth 2.0 flows into a shared
+internal engine, and fixes edge-case drift between them.
+
+### Breaking changes
+
+1. **Synchronous `AuthService` validation and sessionless issuance helpers.**
+   `AuthService::inject_http_auth`, `AuthService::inject_http_auth_with_confirmation`,
+   `AuthService::authenticate_connection_init_value`,
+   `AuthService::authenticate_connection_init_value_with_confirmation`,
+   and `AuthService::issue_access_token_only` perform no async I/O and are now
+   synchronous `fn`s. Remove `.await` at their call sites:
+
+   ```rust
+   // Before
+   let request = auth.inject_http_auth(request, auth_header).await?;
+   let grant = auth.issue_access_token_only(req).await?;
+
+   // After
+   let request = auth.inject_http_auth(request, auth_header)?;
+   let grant = auth.issue_access_token_only(req)?;
+   ```
+
+   `AuthService::inject_http_auth` and `AuthService::authenticate_connection_init_value`
+   continue to inject `AuthPrincipal::User(Box<AuthUser>)` alongside `AuthUser`
+   and `AuthRuntime`, matching `AccessTokenValidator::inject_http_auth`.
+
+2. **Aligned `AuthService::authenticate_connection_init_value` signature.**
+   `AuthService::authenticate_connection_init_value` and
+   `AuthService::authenticate_connection_init_value_with_confirmation` now borrow
+   `&JsonValue` and accept custom `authorization_keys: &[&str]` to match
+   `AccessTokenValidator::authenticate_connection_init_value`:
+
+   ```rust
+   // Before
+   let data = auth.authenticate_connection_init_value(payload).await?;
+
+   // After (default `authorization`/`Authorization`/`access_token`/`accessToken` keys)
+   let data = auth.authenticate_connection_init_value(&payload, &[])?;
+   ```
+
+3. **Unified `AuthError::OAuthProviderError` on OIDC error callbacks.**
+   When an OIDC provider redirects back with `input.error = Some(...)`,
+   `OidcProvider::handle_callback` and `OidcProvider::handle_callback_in_mode`
+   now return `AuthError::OAuthProviderError` (matching `OAuth2Provider`) instead
+   of `AuthError::OidcCallback(_)`. The public error code (`UNAUTHENTICATED`)
+   and public message (`"unauthenticated"`) are unchanged, and state is still
+   not consumed. Update any internal match arms checking `AuthError::OidcCallback(_)`
+   for provider-initiated cancellations or denials.
+
+4. **`Option<ExternalIdentity>` on `OidcLoginResult` and `OAuth2LoginResult`.**
+   `OidcLoginResult::external_identity` and `OAuth2LoginResult::external_identity`
+   are now `Option<ExternalIdentity>`. When a provisioner sets
+   `link_external_identity: false` and no existing external identity is linked,
+   the field is `None` rather than a fabricated, unpersisted record. When an
+   existing identity is updated or a new identity is linked, it is `Some(identity)`.
+
+5. **Stricter OIDC callback and scope validation (parity with OAuth 2.0).**
+   - `OidcProvider::handle_callback*` rejects empty `code: Some("")` and
+     empty `state: Some("")` values before consuming state.
+   - `OidcProviderConfig::validate` rejects empty scope tokens or scopes
+     containing whitespace or control characters.
+
+6. **`ScopeMatch` override delegation on principals.**
+   `AuthUser::{has_any_scope_with, has_all_scopes_with}`,
+   `ApiTokenPrincipal::{has_any_scope_with, has_all_scopes_with}`,
+   `AuthPrincipal::{has_any_scope_with, has_all_scopes_with}`, and
+   `AuthPrincipalRef::{has_any_scope_with, has_all_scopes_with}` now delegate
+   directly to `ScopeMatch::has_any_scope` and `ScopeMatch::has_all_scopes`
+   instead of bypassing overrides with a manual loop over `has_scope`.
+
+### Deprecations
+
+- `AuthService::with_refresh_rotation_clock` is now `#[deprecated]`; use
+  `AuthService::with_session_clock`.
+- `OidcHttpClient` is now a `#[deprecated]` alias for `OAuthHttpClient`.
+- `OidcCallbackInput` is now a `#[deprecated]` alias for `OAuthCallbackInput`.
+
 ## Unreleased (post-0.27.0): hot-path performance & concurrency hardening
 
 ### Breaking API changes

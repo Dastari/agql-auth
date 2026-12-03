@@ -436,7 +436,7 @@ fn host_config_and_policy_structs_deny_unknown_fields() {
         "state": "xyz",
         "unknown_provider_param": "keep-working"
     });
-    assert!(serde_json::from_value::<OidcCallbackInput>(callback_with_extra).is_ok());
+    assert!(serde_json::from_value::<OAuthCallbackInput>(callback_with_extra).is_ok());
 
     let now = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
     let stored_refresh = StoredRefreshToken {

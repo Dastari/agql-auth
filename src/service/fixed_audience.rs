@@ -152,7 +152,7 @@ where
                 "fixed delegation audience must differ from the normal audience".to_string(),
             ));
         }
-        if self.signing_algorithm != Algorithm::RS256 {
+        if self.jwt_keys.algorithm() != Algorithm::RS256 {
             return Err(AuthError::InvalidConfiguration(
                 "fixed-audience delegation requires an RS256 owner".to_string(),
             ));

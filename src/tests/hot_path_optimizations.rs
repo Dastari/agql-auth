@@ -285,7 +285,6 @@ async fn principal_ref_helpers_static_guards_and_auth_service_injection_work() {
             ),
             Some(&bearer),
         )
-        .await
         .unwrap();
     let resp = schema.execute(req).await;
     assert!(resp.errors.is_empty(), "{:?}", resp.errors);
@@ -302,7 +301,6 @@ async fn principal_ref_helpers_static_guards_and_auth_service_injection_work() {
     // Empty static slice still denies.
     let denied_req = auth
         .inject_http_auth(Request::new("{ staticEmptyDenies }"), Some(&bearer))
-        .await
         .unwrap();
     let denied = schema.execute(denied_req).await;
     assert_eq!(denied.errors.len(), 1);
@@ -313,8 +311,7 @@ async fn principal_ref_helpers_static_guards_and_auth_service_injection_work() {
 
     // WebSocket connection_init also injects AuthPrincipal::User.
     let ws_data = auth
-        .authenticate_connection_init_value(json!({ "Authorization": bearer }))
-        .await
+        .authenticate_connection_init_value(&json!({ "Authorization": bearer }), &[])
         .unwrap();
     let ws_principal = ws_data
         .get(&std::any::TypeId::of::<AuthPrincipal>())

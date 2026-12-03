@@ -472,9 +472,75 @@ fn auth_config_uses_jwt_signing_as_single_source_of_truth_and_zeroizes_on_drop()
     assert!(std::mem::needs_drop::<PasswordResetToken>());
     assert!(std::mem::needs_drop::<IssuedLoginChallenge>());
     assert!(std::mem::needs_drop::<OidcAuthorizationRequest>());
-    assert!(std::mem::needs_drop::<OidcCallbackInput>());
+    assert!(std::mem::needs_drop::<OAuthCallbackInput>());
     assert!(std::mem::needs_drop::<StoredUser>());
     assert!(std::mem::needs_drop::<StoredRefreshToken>());
     assert!(std::mem::needs_drop::<StoredApiToken>());
     assert!(std::mem::needs_drop::<StoredLoginChallenge>());
+}
+
+#[tokio::test]
+async fn synchronous_service_helpers_and_deprecated_aliases_work_via_prelude() {
+    let (auth, _users, _sessions) = setup();
+    let clock = Arc::new(FixedClock::new(OffsetDateTime::now_utc()));
+    #[allow(deprecated)]
+    let auth = auth.with_refresh_rotation_clock(clock);
+
+    let grant = auth
+        .issue_access_token_only(AccessTokenOnlyRequest::new(
+            "user-1",
+            vec!["member".to_string()],
+            vec!["orders.read".to_string()],
+            SessionContext::for_auth_method(AuthMethod::ServiceToken),
+        ))
+        .unwrap();
+    let bearer = format!("Bearer {}", grant.access_token);
+
+    let req = auth
+        .inject_http_auth(async_graphql::Request::new("{ ok }"), Some(&bearer))
+        .unwrap();
+    assert!(
+        req.data
+            .get(&std::any::TypeId::of::<AuthPrincipal>())
+            .is_some()
+    );
+
+    let ws_data = auth
+        .authenticate_connection_init_value(
+            &serde_json::json!({ "Authorization": bearer }),
+            &["Authorization"],
+        )
+        .unwrap();
+    assert!(
+        ws_data
+            .get(&std::any::TypeId::of::<AuthPrincipal>())
+            .is_some()
+    );
+
+    assert!(has_scope(&grant.user.scopes, "orders.read"));
+    assert!(has_any_scope(&grant.user.scopes, &["orders.read"]));
+    assert!(has_all_scopes(&grant.user.scopes, &["orders.read"]));
+
+    let callback = OAuthCallbackInput::code_and_state("code", "state");
+    #[allow(deprecated)]
+    let deprecated_callback: OidcCallbackInput = callback;
+    assert_eq!(deprecated_callback.code.as_deref(), Some("code"));
+
+    struct DummyClient;
+    #[async_trait]
+    #[allow(deprecated)]
+    impl OidcHttpClient for DummyClient {
+        async fn get_json(&self, _url: &str) -> AuthResult<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+
+        async fn post_form_json(
+            &self,
+            _url: &str,
+            _form: &[(String, String)],
+        ) -> AuthResult<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+    }
+    let _client: Arc<dyn OAuthHttpClient> = Arc::new(DummyClient);
 }

@@ -37,7 +37,7 @@ fn session(max_session_lifetime: Option<Duration>, grace: bool) -> Session {
     let clock = FixedClock::new(login);
     let mut auth = AuthService::new(config, Arc::new(users), Arc::new(store.clone()))
         .unwrap()
-        .with_refresh_rotation_clock(Arc::new(clock.clone()));
+        .with_session_clock(Arc::new(clock.clone()));
     if grace {
         auth = auth
             .with_refresh_reuse_grace(Duration::seconds(10))

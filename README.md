@@ -123,8 +123,7 @@ Authenticate an `async-graphql` request:
 
 ```rust
 let request = auth
-    .inject_http_auth(graphql_request, bearer_or_cookie_token.as_deref())
-    .await?;
+    .inject_http_auth(graphql_request, bearer_or_cookie_token.as_deref())?;
 ```
 
 Use guards in GraphQL resolvers:
@@ -281,17 +280,15 @@ Issue a user-shaped access token without a refresh-token row:
 use agql_auth::{AccessTokenOnlyRequest, AuthMethod, SessionContext};
 use time::Duration;
 
-let grant = auth
-    .issue_access_token_only(
-        AccessTokenOnlyRequest::new(
-            "device-user-1",
-            vec!["Device".to_string()],
-            vec!["devices.read".to_string()],
-            SessionContext::for_auth_method(AuthMethod::ServiceToken),
-        )
-        .with_ttl(Duration::minutes(30)),
+let grant = auth.issue_access_token_only(
+    AccessTokenOnlyRequest::new(
+        "device-user-1",
+        vec!["Device".to_string()],
+        vec!["devices.read".to_string()],
+        SessionContext::for_auth_method(AuthMethod::ServiceToken),
     )
-    .await?;
+    .with_ttl(Duration::minutes(30)),
+)?;
 ```
 
 For short-lived application-tool delegation that must retain an already
