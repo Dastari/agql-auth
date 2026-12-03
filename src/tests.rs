@@ -48,6 +48,7 @@ mod token_config;
 mod totp;
 mod validation_defaults;
 mod validator;
+mod zeroization;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};

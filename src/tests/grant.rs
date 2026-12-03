@@ -803,7 +803,7 @@ async fn delegated_credentials_cannot_manage_or_chain_the_session() {
         )),
         Err(AuthError::Forbidden)
     ));
-    let impersonated_principal = AuthPrincipal::User(impersonated.user);
+    let impersonated_principal = AuthPrincipal::User(impersonated.user.clone());
     let resolved_impersonated = ResolvedPrincipal::new(
         impersonated_principal.reference(),
         impersonated_principal,

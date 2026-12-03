@@ -373,9 +373,9 @@ impl ClientJwtSigner {
             .checked_add(self.claims.lifetime.whole_seconds())
             .ok_or_else(|| AuthError::TokenCreation("client JWT expiry overflowed".to_string()))?;
         let jti = include_jti.then(|| {
-            let mut bytes = [0u8; 32];
-            fill_os_random(&mut bytes);
-            URL_SAFE_NO_PAD.encode(bytes)
+            let mut bytes = Zeroizing::new([0u8; 32]);
+            fill_os_random(bytes.as_mut_slice());
+            URL_SAFE_NO_PAD.encode(bytes.as_slice())
         });
         let payload = ClientJwtPayload {
             iss: &self.claims.issuer,
@@ -445,10 +445,60 @@ pub(crate) fn validate_client_authentication(
     }
 }
 
+/// RAII guard for sensitive `(name, value)` request pairs that zeroizes every
+/// string on drop, including when an async request future is cancelled.
+pub(crate) struct ZeroizingPairs(Vec<(String, String)>);
+
+impl ZeroizingPairs {
+    pub(crate) fn new(pairs: Vec<(String, String)>) -> Self {
+        Self(pairs)
+    }
+
+    pub(crate) fn push(&mut self, pair: (String, String)) {
+        self.0.push(pair);
+    }
+
+    pub(crate) fn extend_from(&mut self, mut other: Self) {
+        self.0.append(&mut other.0);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::ops::Deref for ZeroizingPairs {
+    type Target = [(String, String)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ZEROIZING_PAIRS_DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn zeroizing_pairs_drop_count() -> usize {
+    ZEROIZING_PAIRS_DROPPED.with(std::cell::Cell::get)
+}
+
+impl Drop for ZeroizingPairs {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        if !self.0.is_empty() {
+            ZEROIZING_PAIRS_DROPPED.with(|count| count.set(count.get() + 1));
+        }
+        zeroize_pairs(&mut self.0);
+    }
+}
+
 /// Header and form parameters authenticating one token request.
 pub(crate) struct ClientAuthentication {
-    pub(crate) headers: Vec<(String, String)>,
-    pub(crate) form: Vec<(String, String)>,
+    pub(crate) headers: ZeroizingPairs,
+    pub(crate) form: ZeroizingPairs,
 }
 
 /// Default `aud` values for client JWTs minted for one token request.
@@ -469,8 +519,8 @@ pub(crate) fn zeroize_pairs(pairs: &mut [(String, String)]) {
 
 /// Builds the client-authentication parts of a token request.
 ///
-/// Secret values exist only in the returned request parts; callers zeroize
-/// them with [`zeroize_pairs`] once the request is sent.
+/// Secret values exist only in the returned [`ZeroizingPairs`] guards, which
+/// zeroize them automatically on drop.
 pub(crate) fn client_authentication(
     method: TokenEndpointAuthMethod,
     client_id: &str,
@@ -485,8 +535,8 @@ pub(crate) fn client_authentication(
         (_, None, Some(signer)) => Some(signer.sign(now, audiences.signed_secret, false)?),
         (_, None, None) => None,
     };
-    let mut headers = Vec::new();
-    let mut form = Vec::new();
+    let mut headers = ZeroizingPairs::new(Vec::new());
+    let mut form = ZeroizingPairs::new(Vec::new());
     match method {
         TokenEndpointAuthMethod::ClientSecretPost => {
             form.push(("client_id".to_string(), client_id.to_string()));

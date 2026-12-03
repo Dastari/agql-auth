@@ -131,6 +131,7 @@ fn users_hash(users: &MemoryUserStore) -> String {
         .unwrap()
         .unwrap()
         .password_hash
+        .clone()
 }
 
 fn futures_block_on<F: std::future::Future>(future: F) -> F::Output {

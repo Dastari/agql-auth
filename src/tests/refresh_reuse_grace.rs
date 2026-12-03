@@ -123,7 +123,7 @@ impl<S: RefreshTokenStore + 'static> Harness<S> {
     }
 
     async fn rotated(&self, raw: &str) -> String {
-        self.refresh(raw).await.unwrap().refresh_token
+        self.refresh(raw).await.unwrap().refresh_token.clone()
     }
 
     async fn record(&self, raw: &str) -> StoredRefreshToken {
@@ -600,7 +600,7 @@ async fn race<S: RefreshTokenStore + 'static>(h: &Harness<S>, tokens: Vec<String
         .collect();
     let mut issued = Vec::new();
     for task in tasks {
-        issued.push(task.await.unwrap().unwrap().refresh_token);
+        issued.push(task.await.unwrap().unwrap().refresh_token.clone());
     }
     assert_eq!(h.live_count().await, 1, "a family keeps one live token");
     let mut live = 0;
@@ -649,11 +649,9 @@ pub(super) async fn logout_racing_rotation_contract<S: RefreshTokenStore + 'stat
     });
     let h = Harness::new(racing.clone()).await;
     let seed = h.record(SEED_TOKEN).await;
-    let competitor = StoredRefreshToken {
-        id: Uuid::new_v4(),
-        token_hash: hash_refresh_token(COMPETITOR_TOKEN),
-        ..seed.clone()
-    };
+    let mut competitor = seed.clone();
+    competitor.id = Uuid::new_v4();
+    competitor.token_hash = hash_refresh_token(COMPETITOR_TOKEN);
     let rotated_at = h.clock.now() - Duration::seconds(1);
     *racing.armed.lock().unwrap() = Some((competitor.clone(), rotated_at));
 
@@ -1327,11 +1325,9 @@ impl RefreshTokenStore for ScriptedStore {
         match before {
             BeforeRotate::Nothing => {}
             BeforeRotate::CompetitorRotates(seconds_ago) => {
-                let competitor = StoredRefreshToken {
-                    id: Uuid::new_v4(),
-                    token_hash: hash_refresh_token(COMPETITOR_TOKEN),
-                    ..replacement.clone()
-                };
+                let mut competitor = replacement.clone();
+                competitor.id = Uuid::new_v4();
+                competitor.token_hash = hash_refresh_token(COMPETITOR_TOKEN);
                 assert!(
                     self.inner
                         .rotate_refresh_token(

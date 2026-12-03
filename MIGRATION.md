@@ -1,5 +1,26 @@
 # Migration Guide
 
+## Unreleased: secret zeroization and `AuthConfig::jwt_secret` removal
+
+### Breaking API changes
+
+- **`AuthConfig::jwt_secret` removed.** `AuthConfig::jwt_signing` is now the single
+  authoritative signing configuration (removing the legacy mirror field that was
+  silently ignored when mutated). Replace `config.jwt_secret = ...` or struct
+  literals setting `jwt_secret` with `AuthConfig::new(...)`,
+  `AuthConfig::with_hs256_secret(...)`, `AuthConfig::with_rs256_pem(...)`, or
+  `config.set_jwt_signing(...)`.
+- **New `Drop` types that zeroize secrets.** `JwtSigningConfig`, `TotpSecret`,
+  `TotpProvisioning`, `OAuthLoginState`, `AuthPayload`, `IssuedApiToken`,
+  `IssuedPurposeToken`, `PasswordResetToken`, `IssuedLoginChallenge`,
+  `OidcAuthorizationRequest`, `OidcCallbackInput`, `StoredUser`,
+  `StoredRefreshToken`, `StoredApiToken`, and `StoredLoginChallenge` now implement
+  `Drop` to zeroize secret material (signing keys, tokens, codes, TOTP secrets,
+  PKCE verifiers, and stored hashes). Partial field moves (`let token = payload.access_token;`)
+  and `..record` struct update syntax from these types are no longer permitted.
+  Borrow the field, `.clone()` it, mutate a cloned value, or use
+  `std::mem::take(&mut value.field)`.
+
 ## Unreleased (post-0.27.0): delegation, principal reference, and purpose-grant hardening
 
 ### Breaking API changes

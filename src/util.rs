@@ -7,6 +7,7 @@ use serde_json::Value as JsonValue;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
+use zeroize::Zeroizing;
 
 use crate::{AuthError, AuthResult, LoginChallengeOptions, TotpOptions};
 
@@ -218,10 +219,10 @@ pub(crate) fn fill_os_random(dest: &mut [u8]) {
 
 pub(crate) fn generate_numeric_code(length: usize) -> String {
     let mut out = String::with_capacity(length);
+    let mut bytes = Zeroizing::new([0u8; 32]);
     while out.len() < length {
-        let mut bytes = [0u8; 32];
-        fill_os_random(&mut bytes);
-        for byte in bytes {
+        fill_os_random(bytes.as_mut_slice());
+        for &byte in bytes.as_slice() {
             if byte < 250 {
                 out.push(char::from(b'0' + (byte % 10)));
                 if out.len() == length {
@@ -234,9 +235,9 @@ pub(crate) fn generate_numeric_code(length: usize) -> String {
 }
 
 pub(crate) fn generate_opaque_token() -> String {
-    let mut bytes = [0u8; 48];
-    fill_os_random(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
+    let mut bytes = Zeroizing::new([0u8; 48]);
+    fill_os_random(bytes.as_mut_slice());
+    URL_SAFE_NO_PAD.encode(bytes.as_slice())
 }
 
 /// Whether `value` has the shape of [`generate_opaque_token`] output.
@@ -309,10 +310,11 @@ pub(crate) fn generate_totp_code_for_step(
 }
 
 /// Decodes a stored TOTP secret, rejecting secrets shorter than 128 bits.
-pub(crate) fn decode_base32_secret(secret_base32: &str) -> AuthResult<Vec<u8>> {
+pub(crate) fn decode_base32_secret(secret_base32: &str) -> AuthResult<Zeroizing<Vec<u8>>> {
     BASE32_NOPAD
         .decode(secret_base32.as_bytes())
         .ok()
+        .map(Zeroizing::new)
         .filter(|secret| secret.len() >= MIN_TOTP_SECRET_BYTES)
         .ok_or(AuthError::InvalidTotpSecret)
 }

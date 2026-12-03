@@ -19,23 +19,19 @@ pub const DEFAULT_MAX_SESSION_LIFETIME: Duration = Duration::days(90);
 
 /// Runtime configuration for [`crate::AuthService`].
 ///
-/// `AuthConfig::new(secret)` and [`AuthConfig::with_hs256_secret`] preserve the
-/// legacy HS256 behavior with a minimum 32-byte secret. Use
+/// `AuthConfig::new(secret)` and [`AuthConfig::with_hs256_secret`] configure
+/// HS256 signing with a minimum 32-byte secret. Use
 /// [`AuthConfig::with_rs256_pem`] when local
 /// `agql-auth` tokens need to be validated by routers or services that should
 /// only receive public key material.
+///
+/// Dropping `AuthConfig` zeroizes signing secrets through [`JwtSigningConfig`].
 #[derive(Clone)]
 pub struct AuthConfig {
     /// Expected issuer for locally issued JWTs.
     pub issuer: String,
     /// Expected audience for locally issued JWTs.
     pub audience: String,
-    /// Legacy HS256 secret field retained for backward compatibility.
-    ///
-    /// New code should prefer [`AuthConfig::jwt_signing`] and
-    /// [`AuthConfig::set_jwt_signing`]. This field is a legacy mirror and is
-    /// not authoritative when it differs from `jwt_signing`.
-    pub jwt_secret: String,
     /// Configured local JWT signing mode.
     pub jwt_signing: JwtSigningConfig,
     /// Verification-only RS256 public keys from earlier signing keys.
@@ -96,7 +92,6 @@ impl fmt::Debug for AuthConfig {
         f.debug_struct("AuthConfig")
             .field("issuer", &self.issuer)
             .field("audience", &self.audience)
-            .field("jwt_secret", &"[redacted]")
             .field("jwt_signing", &self.jwt_signing)
             .field(
                 "previous_verification_keys",
@@ -135,12 +130,12 @@ impl AuthConfig {
     /// The secret is validated by [`crate::AuthService::new`] and must be at
     /// least 32 bytes.
     pub fn with_hs256_secret(secret: impl Into<String>) -> Self {
-        let secret = secret.into();
         Self {
             issuer: "agql-auth".to_string(),
             audience: "agql-auth-clients".to_string(),
-            jwt_secret: secret.clone(),
-            jwt_signing: JwtSigningConfig::Hs256 { secret },
+            jwt_signing: JwtSigningConfig::Hs256 {
+                secret: secret.into(),
+            },
             previous_verification_keys: Vec::new(),
             access_token_ttl: Duration::minutes(15),
             max_access_token_ttl: Duration::hours(24),
@@ -166,7 +161,6 @@ impl AuthConfig {
         Self {
             issuer: "agql-auth".to_string(),
             audience: "agql-auth-clients".to_string(),
-            jwt_secret: String::new(),
             jwt_signing: JwtSigningConfig::Rs256 {
                 private_key_pem: private_key_pem.into(),
                 public_key_pem: public_key_pem.into(),
@@ -187,12 +181,9 @@ impl AuthConfig {
 
     /// Replaces the local JWT signing configuration.
     ///
-    /// This also keeps the legacy `jwt_secret` field in sync for HS256 callers.
+    /// The previous signing configuration is dropped and its secret material
+    /// is zeroized.
     pub fn set_jwt_signing(&mut self, signing: JwtSigningConfig) {
-        self.jwt_secret = match &signing {
-            JwtSigningConfig::Hs256 { secret } => secret.clone(),
-            JwtSigningConfig::Rs256 { .. } => String::new(),
-        };
         self.jwt_signing = signing;
     }
 
@@ -488,6 +479,9 @@ impl AuthRateLimitPolicy {
 }
 
 /// Signing configuration for locally issued `agql-auth` JWTs.
+///
+/// `Debug` redacts key material, and `Drop` zeroizes the HS256 secret or RS256
+/// private key PEM.
 #[derive(Clone)]
 pub enum JwtSigningConfig {
     /// HS256 signing with a shared symmetric secret.
@@ -504,6 +498,23 @@ pub enum JwtSigningConfig {
         /// Key identifier placed in JWT headers and JWKS output.
         key_id: String,
     },
+}
+
+impl JwtSigningConfig {
+    pub(crate) fn zeroize_secrets(&mut self) {
+        match self {
+            JwtSigningConfig::Hs256 { secret } => secret.zeroize(),
+            JwtSigningConfig::Rs256 {
+                private_key_pem, ..
+            } => private_key_pem.zeroize(),
+        }
+    }
+}
+
+impl Drop for JwtSigningConfig {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
 }
 
 impl fmt::Debug for JwtSigningConfig {

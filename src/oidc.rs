@@ -13,10 +13,10 @@ use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::client_auth::{
-    ClientJwtAudiences, TokenEndpointAuthMethod, client_authentication, zeroize_pairs,
+    ClientJwtAudiences, TokenEndpointAuthMethod, ZeroizingPairs, client_authentication,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::config::{
@@ -549,10 +549,9 @@ impl OidcProvider {
             .map_err(|_| {
                 AuthError::OidcDiscovery("provider discovery request failed".to_string())
             })?;
-        let mut document: OidcDiscoveryDocument =
-            serde_json::from_value(raw.clone()).map_err(|_| {
-                AuthError::OidcDiscovery("provider discovery response was invalid".to_string())
-            })?;
+        let mut document = OidcDiscoveryDocument::deserialize(&raw).map_err(|_| {
+            AuthError::OidcDiscovery("provider discovery response was invalid".to_string())
+        })?;
         document.raw = raw;
         self.validate_discovery_document(&document)?;
         let expires_at = now
@@ -784,21 +783,26 @@ impl OidcProvider {
             ));
         }
 
-        if let Some(error) = input.error {
-            let _ = (error, input.error_description);
+        if let Some(error) = input.error.as_deref() {
+            let _ = (error, input.error_description.as_deref());
             return Err(AuthError::OidcCallback(
                 "provider returned an authorization error".to_string(),
             ));
         }
 
-        let code = input.code.filter(|code| !code.is_empty()).ok_or_else(|| {
-            AuthError::OidcCallback("authorization callback is missing code".to_string())
-        })?;
+        let code = input
+            .code
+            .as_deref()
+            .filter(|code| !code.is_empty())
+            .ok_or_else(|| {
+                AuthError::OidcCallback("authorization callback is missing code".to_string())
+            })?;
         let raw_state = input
             .state
+            .as_deref()
             .filter(|state| !state.is_empty())
             .ok_or(AuthError::InvalidOAuthState)?;
-        let state_hash = hash_oauth_state(&raw_state);
+        let state_hash = hash_oauth_state(raw_state);
         let now = self.clock.now();
         let state = state_store
             .consume_oauth_state(&self.config.provider_name, &state_hash, now)
@@ -855,7 +859,7 @@ impl OidcProvider {
             _ => {}
         }
 
-        let token_response = self.exchange_code(&code, &state).await?;
+        let token_response = self.exchange_code(code, &state).await?;
         let claims = self
             .validate_id_token(&token_response.id_token, &state.nonce)
             .await?;
@@ -1072,13 +1076,13 @@ impl OidcProvider {
         .map_err(|_| {
             AuthError::OidcTokenExchange("client authentication could not be prepared".to_string())
         })?;
-        let mut form = vec![
+        let mut form = ZeroizingPairs::new(vec![
             ("grant_type".to_string(), "authorization_code".to_string()),
             ("code".to_string(), code.to_string()),
             ("redirect_uri".to_string(), state.redirect_uri.clone()),
             ("code_verifier".to_string(), state.code_verifier.clone()),
-        ];
-        form.extend(authentication.form);
+        ]);
+        form.extend_from(authentication.form);
 
         let response = if authentication.headers.is_empty() {
             self.http_client
@@ -1087,14 +1091,11 @@ impl OidcProvider {
         } else {
             let mut headers = authentication.headers;
             headers.push((ACCEPT_JSON.0.to_string(), ACCEPT_JSON.1.to_string()));
-            let response = self
-                .http_client
+            self.http_client
                 .post_form_json_with_headers(&discovery.token_endpoint, &headers, &form)
-                .await;
-            zeroize_pairs(&mut headers);
-            response
+                .await
         };
-        zeroize_pairs(&mut form);
+        drop(form);
         let mut raw = response.map_err(|_| {
             AuthError::OidcTokenExchange("provider token endpoint request failed".to_string())
         })?;
@@ -1106,7 +1107,7 @@ impl OidcProvider {
             ));
         }
 
-        let mut token_response: OidcTokenResponse = match serde_json::from_value(raw.clone()) {
+        let mut token_response = match OidcTokenResponse::deserialize(&raw) {
             Ok(token_response) => token_response,
             Err(_) => {
                 zeroize_json(&mut raw);
@@ -1115,6 +1116,7 @@ impl OidcProvider {
                 ));
             }
         };
+        zeroize_json(&mut token_response.raw);
         token_response.raw = raw;
         if token_response
             .expires_in
@@ -1697,9 +1699,9 @@ impl OneOrMany {
 
 /// Generates a random PKCE verifier and S256 challenge.
 pub fn generate_pkce_pair() -> PkcePair {
-    let mut bytes = [0u8; 32];
-    fill_os_random(&mut bytes);
-    let code_verifier = URL_SAFE_NO_PAD.encode(bytes);
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    fill_os_random(bytes.as_mut_slice());
+    let code_verifier = URL_SAFE_NO_PAD.encode(bytes.as_slice());
     let code_challenge = pkce_s256_challenge(&code_verifier);
     PkcePair {
         code_verifier,
@@ -1943,9 +1945,9 @@ pub(crate) fn parse_email_verified(value: &JsonValue) -> Option<bool> {
 }
 
 fn generate_urlsafe_secret() -> String {
-    let mut bytes = [0u8; 48];
-    fill_os_random(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
+    let mut bytes = Zeroizing::new([0u8; 48]);
+    fill_os_random(bytes.as_mut_slice());
+    URL_SAFE_NO_PAD.encode(bytes.as_slice())
 }
 
 /// Longest accepted OAuth state lifetime (one hour) for

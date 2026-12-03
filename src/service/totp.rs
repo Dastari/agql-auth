@@ -1,6 +1,7 @@
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
+use zeroize::Zeroizing;
 
 use super::AuthService;
 use crate::config::ClientMetadata;
@@ -124,7 +125,9 @@ where
             .reserve_credential_attempt(policy, &rate_limit_keys)
             .await?;
 
-        match match_totp_code(&secret, code, &options, now) {
+        let match_result = match_totp_code(&secret, code, &options, now);
+        drop(secret);
+        match match_result {
             Ok(_) => self.settle_rate_limit_success(policy, reservation).await,
             Err(AuthError::InvalidTotpCode) => {
                 self.settle_rate_limit_failure(policy, reservation).await?;
@@ -209,7 +212,9 @@ where
             .reserve_credential_attempt(policy, &rate_limit_keys)
             .await?;
 
-        let step = match match_totp_code(&secret, code, &options, now) {
+        let match_result = match_totp_code(&secret, code, &options, now);
+        drop(secret);
+        let step = match match_result {
             Ok(step) => step,
             Err(AuthError::InvalidTotpCode) => {
                 self.settle_rate_limit_failure(policy, reservation).await?;
@@ -245,7 +250,10 @@ where
 }
 
 /// Validates host-supplied options and secret before any attempt is counted.
-fn prepare_totp_secret(secret_base32: &str, options: &TotpOptions) -> AuthResult<Vec<u8>> {
+fn prepare_totp_secret(
+    secret_base32: &str,
+    options: &TotpOptions,
+) -> AuthResult<Zeroizing<Vec<u8>>> {
     validate_totp_options(options)?;
     decode_base32_secret(secret_base32)
 }

@@ -15,8 +15,8 @@ use serde_json::Value as JsonValue;
 use time::{Duration, OffsetDateTime};
 
 use crate::client_auth::{
-    ClientJwtAudiences, ClientJwtSigner, TokenEndpointAuthMethod, client_authentication,
-    validate_client_authentication, zeroize_pairs,
+    ClientJwtAudiences, ClientJwtSigner, TokenEndpointAuthMethod, ZeroizingPairs,
+    client_authentication, validate_client_authentication,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::config::{ClientMetadata, OAuthBrowserBinding, OAuthResponseMode, zeroize_secret};
@@ -749,18 +749,23 @@ impl OAuth2Provider {
         if input.error.is_some() {
             return Err(AuthError::OAuthProviderError);
         }
-        let code = input.code.filter(|code| !code.is_empty()).ok_or_else(|| {
-            AuthError::OAuthCallback("authorization callback is missing code".to_string())
-        })?;
+        let code = input
+            .code
+            .as_deref()
+            .filter(|code| !code.is_empty())
+            .ok_or_else(|| {
+                AuthError::OAuthCallback("authorization callback is missing code".to_string())
+            })?;
         let raw_state = input
             .state
+            .as_deref()
             .filter(|state| !state.is_empty())
             .ok_or(AuthError::InvalidOAuthState)?;
         let now = self.clock.now();
         let state = state_store
             .consume_oauth_state(
                 &self.config.provider_name,
-                &hash_oauth_state(&raw_state),
+                &hash_oauth_state(raw_state),
                 now,
             )
             .await?
@@ -792,7 +797,7 @@ impl OAuth2Provider {
             }
         }
 
-        let token_response = self.exchange_code(&code, &state).await?;
+        let token_response = self.exchange_code(code, &state).await?;
         let profile = self.fetch_profile(&token_response.access_token).await?;
         Ok(OAuth2CallbackOutcome {
             state,
@@ -933,13 +938,13 @@ impl OAuth2Provider {
         .map_err(|_| {
             AuthError::OAuthTokenExchange("client authentication could not be prepared".to_string())
         })?;
-        let mut form = vec![
+        let mut form = ZeroizingPairs::new(vec![
             ("grant_type".to_string(), "authorization_code".to_string()),
             ("code".to_string(), code.to_string()),
             ("redirect_uri".to_string(), state.redirect_uri.clone()),
             ("code_verifier".to_string(), state.code_verifier.clone()),
-        ];
-        form.extend(authentication.form);
+        ]);
+        form.extend_from(authentication.form);
         let mut headers = authentication.headers;
         headers.push((ACCEPT_JSON.0.to_string(), ACCEPT_JSON.1.to_string()));
 
@@ -947,8 +952,8 @@ impl OAuth2Provider {
             .http_client
             .post_form_json_with_headers(&self.config.token_endpoint, &headers, &form)
             .await;
-        zeroize_pairs(&mut headers);
-        zeroize_pairs(&mut form);
+        drop(headers);
+        drop(form);
         let mut raw = response.map_err(|_| {
             AuthError::OAuthTokenExchange("provider token endpoint request failed".to_string())
         })?;
@@ -1125,15 +1130,15 @@ impl OAuth2Provider {
     }
 
     async fn bearer_get(&self, url: &str, access_token: &str) -> AuthResult<JsonValue> {
-        let mut headers = [
+        let headers = ZeroizingPairs::new(vec![
             (
                 "Authorization".to_string(),
                 format!("Bearer {access_token}"),
             ),
             (ACCEPT_JSON.0.to_string(), ACCEPT_JSON.1.to_string()),
-        ];
+        ]);
         let response = self.http_client.get_json_with_headers(url, &headers).await;
-        zeroize_pairs(&mut headers);
+        drop(headers);
         response
             .map_err(|_| AuthError::OAuthUserInfo("provider profile request failed".to_string()))
     }
