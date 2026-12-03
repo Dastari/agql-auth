@@ -60,8 +60,9 @@ use crate::token_decode::{
     issued_scope_claims,
 };
 use crate::util::{
-    dedupe_stable, extract_connection_init_token, generate_opaque_token, hash_rate_limit_value,
-    hash_refresh_token, map_purpose_token_decode_error, strip_bearer_prefix,
+    dedupe_stable, extract_connection_init_token, generate_opaque_token, hash_rate_limit_segments,
+    hash_rate_limit_segments_ascii_lower_last, hash_refresh_token, map_purpose_token_decode_error,
+    strip_bearer_prefix,
 };
 
 const PASSWORD_RESET_TOKEN_TYPE: &str = "password_reset";
@@ -737,11 +738,12 @@ where
             )
             .await?;
 
+        let new_record_expires_at = new_record.expires_at;
         let rotated = self
             .refresh_store
             .rotate_refresh_token(
                 existing.id,
-                new_record.clone(),
+                new_record,
                 now,
                 metadata.ip_address.clone(),
                 metadata.user_agent.clone(),
@@ -778,7 +780,7 @@ where
             access_token,
             access_token_expires_at,
             refresh_token: new_raw_refresh_token,
-            refresh_token_expires_at: new_record.expires_at,
+            refresh_token_expires_at: new_record_expires_at,
         })
     }
 
@@ -832,11 +834,13 @@ where
                 )
                 .await?;
 
+            let new_record_id = new_record.id;
+            let new_record_expires_at = new_record.expires_at;
             let replaced = self
                 .refresh_store
                 .rotate_refresh_token(
                     newest.id,
-                    new_record.clone(),
+                    new_record,
                     now,
                     metadata.ip_address.clone(),
                     metadata.user_agent.clone(),
@@ -857,7 +861,7 @@ where
                         presented_token_id: presented.id,
                         presented_revoked_at,
                         superseded_token_id: newest.id,
-                        replacement_token_id: new_record.id,
+                        replacement_token_id: new_record_id,
                         occurred_at: now,
                         ip_address: metadata.ip_address.clone(),
                         user_agent: metadata.user_agent.clone(),
@@ -870,7 +874,7 @@ where
                 access_token,
                 access_token_expires_at,
                 refresh_token: new_raw_refresh_token,
-                refresh_token_expires_at: new_record.expires_at,
+                refresh_token_expires_at: new_record_expires_at,
             }));
         }
 
@@ -1846,16 +1850,15 @@ where
             )
             .await?;
 
-        self.refresh_store
-            .insert_refresh_token(record.clone())
-            .await?;
+        let refresh_token_expires_at = record.expires_at;
+        self.refresh_store.insert_refresh_token(record).await?;
 
         Ok(AuthPayload {
             user,
             access_token,
             access_token_expires_at,
             refresh_token,
-            refresh_token_expires_at: record.expires_at,
+            refresh_token_expires_at,
         })
     }
 
@@ -2132,6 +2135,16 @@ where
         .await
     }
 
+    pub(super) fn principal_rate_limit_keys(
+        &self,
+        flow: AuthRateLimitFlow,
+        principal: &str,
+    ) -> Vec<AuthRateLimitKey> {
+        normalize_principal_bucket(principal)
+            .map(|trimmed| vec![principal_rate_limit_key(flow, trimmed)])
+            .unwrap_or_default()
+    }
+
     pub(super) fn rate_limit_keys(
         &self,
         flow: AuthRateLimitFlow,
@@ -2140,18 +2153,14 @@ where
     ) -> Vec<AuthRateLimitKey> {
         let mut keys = Vec::with_capacity(2);
         if let Some(principal) = principal.and_then(normalize_principal_bucket) {
-            keys.push(rate_limit_key(
-                flow.clone(),
-                AuthRateLimitBucket::Principal,
-                &principal,
-            ));
+            keys.push(principal_rate_limit_key(flow.clone(), principal));
         }
         if let Some(client) = metadata
             .ip_address
             .as_deref()
             .and_then(normalize_client_bucket)
         {
-            keys.push(rate_limit_key(flow, AuthRateLimitBucket::Client, &client));
+            keys.push(rate_limit_key(flow, AuthRateLimitBucket::Client, client));
         }
         keys
     }
@@ -2193,28 +2202,21 @@ where
                 .rate_limit_store
                 .find_auth_rate_limit_state(key)
                 .await?;
-            let Some(snapshot) = snapshot else {
-                observations.push(RateLimitObservation {
-                    key: key.clone(),
-                    revision: None,
-                });
-                continue;
-            };
+            if let Some(ref snapshot) = snapshot
+                && snapshot.state.expires_at > now
+            {
+                if let Some(until) = snapshot.state.locked_until.filter(|until| *until > now) {
+                    locked_until = Some(max_time(locked_until, until));
+                } else if let Some(until) =
+                    snapshot.state.backoff_until.filter(|until| *until > now)
+                {
+                    backoff_until = Some(max_time(backoff_until, until));
+                }
+            }
             observations.push(RateLimitObservation {
                 key: key.clone(),
-                revision: Some(snapshot.revision),
+                snapshot,
             });
-            let state = snapshot.state;
-
-            if state.expires_at <= now {
-                continue;
-            }
-
-            if let Some(until) = state.locked_until.filter(|until| *until > now) {
-                locked_until = Some(max_time(locked_until, until));
-            } else if let Some(until) = state.backoff_until.filter(|until| *until > now) {
-                backoff_until = Some(max_time(backoff_until, until));
-            }
         }
 
         if let Some(until) = locked_until {
@@ -2247,7 +2249,40 @@ where
         let now = self.rate_limit_clock.now();
         for key in keys {
             match self
-                .record_rate_limit_attempt_for_key(policy, key, now, false)
+                .record_rate_limit_attempt_for_key(policy, key, now, false, None)
+                .await?
+            {
+                RateLimitRecordOutcome::Recorded(_) => {}
+                RateLimitRecordOutcome::Denied(_) => {
+                    return Err(AuthError::Store(
+                        "credential failure recording was unexpectedly denied".to_string(),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(super) async fn record_rate_limit_attempt_with_permit(
+        &self,
+        policy: &AuthRateLimitPolicy,
+        permit: RateLimitPermit,
+    ) -> AuthResult<()> {
+        if !policy.enabled || permit.observations.is_empty() {
+            return Ok(());
+        }
+
+        let now = self.rate_limit_clock.now();
+        for observation in permit.observations {
+            match self
+                .record_rate_limit_attempt_for_key(
+                    policy,
+                    &observation.key,
+                    now,
+                    false,
+                    Some(observation.snapshot),
+                )
                 .await?
             {
                 RateLimitRecordOutcome::Recorded(_) => {}
@@ -2293,26 +2328,54 @@ where
         self.reserve_rate_limit_keys(policy, keys, true).await
     }
 
+    pub(super) async fn reserve_credential_attempt_with_permit(
+        &self,
+        policy: &AuthRateLimitPolicy,
+        permit: RateLimitPermit,
+    ) -> AuthResult<RateLimitReservation> {
+        self.reserve_rate_limit_observations(policy, permit.observations, true)
+            .await
+    }
+
     async fn reserve_rate_limit_keys(
         &self,
         policy: &AuthRateLimitPolicy,
         keys: &[AuthRateLimitKey],
         defer_client: bool,
     ) -> AuthResult<RateLimitReservation> {
-        let mut reservation = RateLimitReservation::default();
         if !policy.enabled || keys.is_empty() {
+            return Ok(RateLimitReservation::default());
+        }
+        let permit = self.reject_if_rate_limited(policy, keys).await?;
+        self.reserve_rate_limit_observations(policy, permit.observations, defer_client)
+            .await
+    }
+
+    async fn reserve_rate_limit_observations(
+        &self,
+        policy: &AuthRateLimitPolicy,
+        observations: Vec<RateLimitObservation>,
+        defer_client: bool,
+    ) -> AuthResult<RateLimitReservation> {
+        let mut reservation = RateLimitReservation::default();
+        if !policy.enabled || observations.is_empty() {
             return Ok(reservation);
         }
-        self.reject_if_rate_limited(policy, keys).await?;
 
         let now = self.rate_limit_clock.now();
-        for key in keys {
-            if defer_client && key.bucket == AuthRateLimitBucket::Client {
-                reservation.deferred_client_keys.push(key.clone());
+        for observation in observations {
+            if defer_client && observation.key.bucket == AuthRateLimitBucket::Client {
+                reservation.deferred_client_keys.push(observation.key);
                 continue;
             }
             let denial = match self
-                .record_rate_limit_attempt_for_key(policy, key, now, true)
+                .record_rate_limit_attempt_for_key(
+                    policy,
+                    &observation.key,
+                    now,
+                    true,
+                    Some(observation.snapshot),
+                )
                 .await
             {
                 Ok(RateLimitRecordOutcome::Recorded(record)) => {
@@ -2462,12 +2525,17 @@ where
         key: &AuthRateLimitKey,
         now: OffsetDateTime,
         enforce_before_record: bool,
+        mut initial_snapshot: Option<Option<AuthRateLimitSnapshot>>,
     ) -> AuthResult<RateLimitRecordOutcome> {
         for _ in 0..MAX_RATE_LIMIT_CAS_RETRIES {
-            let current = self
-                .rate_limit_store
-                .find_auth_rate_limit_state(key)
-                .await?;
+            let current = match initial_snapshot.take() {
+                Some(snapshot) => snapshot,
+                None => {
+                    self.rate_limit_store
+                        .find_auth_rate_limit_state(key)
+                        .await?
+                }
+            };
 
             if enforce_before_record
                 && let Some(denial) = current
@@ -2525,7 +2593,13 @@ where
         {
             let _cleared = self
                 .rate_limit_store
-                .clear_auth_rate_limit_state(&observation.key, observation.revision)
+                .clear_auth_rate_limit_state(
+                    &observation.key,
+                    observation
+                        .snapshot
+                        .as_ref()
+                        .map(|snapshot| snapshot.revision),
+                )
                 .await?;
         }
 
@@ -2538,9 +2612,15 @@ pub(super) struct RateLimitPermit {
     observations: Vec<RateLimitObservation>,
 }
 
+impl RateLimitPermit {
+    pub(super) fn extend(&mut self, other: Self) {
+        self.observations.extend(other.observations);
+    }
+}
+
 struct RateLimitObservation {
     key: AuthRateLimitKey,
-    revision: Option<Uuid>,
+    snapshot: Option<AuthRateLimitSnapshot>,
 }
 
 /// Attempts counted before verification. Settle it on success, settle it as a
@@ -2627,21 +2707,32 @@ fn active_rate_limit_error(state: &AuthRateLimitState, now: OffsetDateTime) -> O
         })
 }
 
-fn normalize_principal_bucket(value: &str) -> Option<String> {
-    let normalized = value.trim().to_ascii_lowercase();
-    (!normalized.is_empty()).then_some(normalized)
+fn normalize_principal_bucket(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
-fn normalize_client_bucket(value: &str) -> Option<String> {
-    let normalized = value.trim().to_string();
-    (!normalized.is_empty()).then_some(normalized)
+fn normalize_client_bucket(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 /// Account keys hash an `account` segment that the `principal` form never
 /// produces, so no submitted principal collides with a user ID.
 fn account_rate_limit_key(flow: AuthRateLimitFlow, user_id: &str) -> AuthRateLimitKey {
     AuthRateLimitKey {
-        value_hash: hash_rate_limit_value(&format!("{}:account:{user_id}", flow.as_str())),
+        value_hash: hash_rate_limit_segments(&[flow.as_str(), "account", user_id]),
+        flow,
+        bucket: AuthRateLimitBucket::Principal,
+    }
+}
+
+fn principal_rate_limit_key(flow: AuthRateLimitFlow, trimmed_value: &str) -> AuthRateLimitKey {
+    AuthRateLimitKey {
+        value_hash: hash_rate_limit_segments_ascii_lower_last(
+            &[flow.as_str(), AuthRateLimitBucket::Principal.as_str()],
+            trimmed_value,
+        ),
         flow,
         bucket: AuthRateLimitBucket::Principal,
     }
@@ -2653,12 +2744,7 @@ fn rate_limit_key(
     normalized_value: &str,
 ) -> AuthRateLimitKey {
     AuthRateLimitKey {
-        value_hash: hash_rate_limit_value(&format!(
-            "{}:{}:{}",
-            flow.as_str(),
-            bucket.as_str(),
-            normalized_value
-        )),
+        value_hash: hash_rate_limit_segments(&[flow.as_str(), bucket.as_str(), normalized_value]),
         flow,
         bucket,
     }

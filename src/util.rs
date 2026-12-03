@@ -251,8 +251,34 @@ pub(crate) fn hash_api_token(token: &str) -> String {
     hash_opaque_token(token)
 }
 
-pub(crate) fn hash_rate_limit_value(value: &str) -> String {
-    hash_opaque_token(value)
+pub(crate) fn hash_rate_limit_segments(segments: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for (index, segment) in segments.iter().enumerate() {
+        if index > 0 {
+            hasher.update(b":");
+        }
+        hasher.update(segment.as_bytes());
+    }
+    encode_hex(hasher.finalize())
+}
+
+pub(crate) fn hash_rate_limit_segments_ascii_lower_last(
+    prefix_segments: &[&str],
+    last_segment: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    for segment in prefix_segments {
+        hasher.update(segment.as_bytes());
+        hasher.update(b":");
+    }
+    let mut buf = [0u8; 256];
+    for chunk in last_segment.as_bytes().chunks(buf.len()) {
+        for (dst, &src) in buf.iter_mut().zip(chunk) {
+            *dst = src.to_ascii_lowercase();
+        }
+        hasher.update(&buf[..chunk.len()]);
+    }
+    encode_hex(hasher.finalize())
 }
 
 fn hash_opaque_token(token: &str) -> String {
@@ -262,11 +288,13 @@ fn hash_opaque_token(token: &str) -> String {
     encode_hex(digest)
 }
 
-fn encode_hex(bytes: impl AsRef<[u8]>) -> String {
+pub(crate) fn encode_hex(bytes: impl AsRef<[u8]>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = bytes.as_ref();
     let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     out
 }

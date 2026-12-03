@@ -7,13 +7,19 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{
     Arc, Mutex, OnceLock,
+    atomic::{AtomicUsize, Ordering},
     mpsc::{self, Receiver, SyncSender},
 };
+use std::time::{Duration, Instant};
 
 use crate::{AuthError, AuthResult};
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 type Spawner = Box<dyn Fn(Job) -> std::io::Result<()> + Send + Sync>;
+
+/// Cooldown before re-attempting `thread::spawn` after a partial worker spawn
+/// failure when at least one worker is already running.
+const DEFAULT_PARTIAL_SPAWN_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// Upper bound for [`PasswordWorkPoolConfig::workers`].
 pub const MAX_PASSWORD_WORKERS: usize = 256;
@@ -70,11 +76,19 @@ impl Default for PasswordWorkPoolConfig {
 /// full queue is not counted as a credential failure. Throttle the login route
 /// at the edge, per client and globally, so that a modest request rate cannot
 /// keep the queue full and turn legitimate logins away.
+#[derive(Default)]
+struct StartedWorkers {
+    count: usize,
+    last_partial_spawn_failure: Option<Instant>,
+}
+
 pub struct PasswordWorkPool {
     sender: SyncSender<Job>,
     receiver: Arc<Mutex<Receiver<Job>>>,
     workers: usize,
-    started: Mutex<usize>,
+    started_fast: AtomicUsize,
+    started: Mutex<StartedWorkers>,
+    spawn_retry_cooldown: Duration,
     spawn: Spawner,
 }
 
@@ -82,10 +96,7 @@ impl std::fmt::Debug for PasswordWorkPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PasswordWorkPool")
             .field("workers", &self.workers)
-            .field(
-                "started",
-                &self.started.lock().map_or(0, |started| *started),
-            )
+            .field("started", &self.started_fast.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
 }
@@ -96,7 +107,7 @@ impl PasswordWorkPool {
     /// Returns [`AuthError::InvalidConfiguration`] for sizes outside the
     /// documented bounds.
     pub fn new(config: PasswordWorkPoolConfig) -> AuthResult<Arc<Self>> {
-        Self::with_spawner(
+        Self::with_spawner_and_cooldown(
             config,
             Box::new(|worker| {
                 std::thread::Builder::new()
@@ -104,6 +115,7 @@ impl PasswordWorkPool {
                     .spawn(worker)
                     .map(|_| ())
             }),
+            DEFAULT_PARTIAL_SPAWN_RETRY_COOLDOWN,
         )
         .map(Arc::new)
     }
@@ -118,7 +130,16 @@ impl PasswordWorkPool {
             .clone()
     }
 
+    #[cfg(test)]
     fn with_spawner(config: PasswordWorkPoolConfig, spawn: Spawner) -> AuthResult<Self> {
+        Self::with_spawner_and_cooldown(config, spawn, Duration::ZERO)
+    }
+
+    fn with_spawner_and_cooldown(
+        config: PasswordWorkPoolConfig,
+        spawn: Spawner,
+        spawn_retry_cooldown: Duration,
+    ) -> AuthResult<Self> {
         if !(1..=MAX_PASSWORD_WORKERS).contains(&config.workers)
             || !(1..=MAX_QUEUED_PASSWORD_JOBS).contains(&config.queued_jobs)
         {
@@ -132,18 +153,33 @@ impl PasswordWorkPool {
             sender,
             receiver: Arc::new(Mutex::new(receiver)),
             workers: config.workers,
-            started: Mutex::new(0),
+            started_fast: AtomicUsize::new(0),
+            started: Mutex::new(StartedWorkers::default()),
+            spawn_retry_cooldown,
             spawn,
         })
     }
 
     /// Starts any workers not yet running. Fails only when none runs.
     fn ensure_workers(&self) -> AuthResult<()> {
+        if self.started_fast.load(Ordering::Acquire) >= self.workers {
+            return Ok(());
+        }
         let mut started = self
             .started
             .lock()
             .map_err(|_| AuthError::AuthServiceUnavailable)?;
-        while *started < self.workers {
+        if started.count >= self.workers {
+            return Ok(());
+        }
+        if started.count > 0
+            && let Some(last_failure) = started.last_partial_spawn_failure
+            && last_failure.elapsed() < self.spawn_retry_cooldown
+        {
+            return Ok(());
+        }
+        let mut failed_spawn = false;
+        while started.count < self.workers {
             let receiver = self.receiver.clone();
             let worker: Job = Box::new(move || {
                 while let Some(job) = receive(&receiver) {
@@ -153,11 +189,18 @@ impl PasswordWorkPool {
                 }
             });
             if (self.spawn)(worker).is_err() {
+                failed_spawn = true;
                 break;
             }
-            *started += 1;
+            started.count += 1;
         }
-        if *started == 0 {
+        if started.count >= self.workers {
+            started.last_partial_spawn_failure = None;
+        } else if failed_spawn && started.count > 0 {
+            started.last_partial_spawn_failure = Some(Instant::now());
+        }
+        self.started_fast.store(started.count, Ordering::Release);
+        if started.count == 0 {
             return Err(AuthError::AuthServiceUnavailable);
         }
         Ok(())
@@ -322,6 +365,58 @@ mod tests {
         assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(pool.execute(|| Ok(3)).await.unwrap(), 3);
         assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn partial_spawn_failure_respects_retry_cooldown_and_recovers_after() {
+        let allowed = Arc::new(AtomicUsize::new(1));
+        let remaining = allowed.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempt_counter = attempts.clone();
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let spawn_counter = spawned.clone();
+        let pool = PasswordWorkPool::with_spawner_and_cooldown(
+            PasswordWorkPoolConfig {
+                workers: 3,
+                queued_jobs: 1,
+            },
+            Box::new(move |worker| {
+                attempt_counter.fetch_add(1, Ordering::SeqCst);
+                remaining
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .map_err(|_| std::io::Error::other("synthetic spawn failure"))?;
+                spawn_counter.fetch_add(1, Ordering::SeqCst);
+                std::thread::Builder::new().spawn(worker).map(|_| ())
+            }),
+            Duration::from_millis(30),
+        )
+        .unwrap();
+
+        // First call spawns 1 worker, then fails on worker 2 (2 spawn attempts).
+        assert_eq!(pool.execute(|| Ok(1)).await.unwrap(), 1);
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // Immediately allowing more spawns still skips thread::spawn during cooldown.
+        allowed.store(5, Ordering::SeqCst);
+        assert_eq!(pool.execute(|| Ok(2)).await.unwrap(), 2);
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // Once the cooldown elapses, the next call spawns the remaining workers.
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(pool.execute(|| Ok(3)).await.unwrap(), 3);
+        assert_eq!(spawned.load(Ordering::SeqCst), 3);
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+
+        // Once full, the AtomicUsize fast-path skips locking `self.started` completely.
+        {
+            let _guard = pool.started.lock().unwrap();
+            pool.ensure_workers().unwrap();
+        }
+        assert_eq!(pool.execute(|| Ok(4)).await.unwrap(), 4);
     }
 
     #[test]

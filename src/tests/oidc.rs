@@ -788,6 +788,90 @@ async fn unknown_kid_uses_forced_refresh_cooldown() {
 }
 
 #[tokio::test]
+async fn callback_uses_one_discovery_snapshot_even_when_ttl_is_short() {
+    let clock = FixedClock::new(OffsetDateTime::now_utc());
+    let client = MockOidcHttpClient::new();
+    let mut config = MicrosoftEntraConfig::single_tenant(TENANT_ID, CLIENT_ID, REDIRECT_URI)
+        .into_oidc_provider_config()
+        .unwrap();
+    config.discovery_cache_ttl = Duration::seconds(1);
+    let provider =
+        OidcProvider::new_with_clock(config, Arc::new(client.clone()), Arc::new(clock.clone()))
+            .unwrap();
+    let state_store = MemoryOAuthStateStore::default();
+    let request = provider
+        .create_authorization_request(&state_store)
+        .await
+        .unwrap();
+    assert_eq!(client.get_count(DISCOVERY_URL), 1);
+
+    // Expire discovery right before callback, then verify callback fetches it once
+    // (not 3x across iss check, token exchange, and ID token validation).
+    clock.advance_seconds(2);
+    client.set_token_response(signed_id_token(valid_claims(&request.nonce), "rsa01"));
+    provider
+        .handle_callback(&state_store, callback_with_code(&request, "auth-code"))
+        .await
+        .unwrap();
+    assert_eq!(client.get_count(DISCOVERY_URL), 2);
+}
+
+#[tokio::test]
+async fn transient_forced_jwks_refresh_failure_does_not_burn_full_cooldown() {
+    let clock = FixedClock::new(OffsetDateTime::now_utc());
+    let client = MockOidcHttpClient::new();
+    let mut config = MicrosoftEntraConfig::single_tenant(TENANT_ID, CLIENT_ID, REDIRECT_URI)
+        .into_oidc_provider_config()
+        .unwrap();
+    config.jwks_forced_refresh_cooldown = Duration::seconds(60);
+    let provider =
+        OidcProvider::new_with_clock(config, Arc::new(client.clone()), Arc::new(clock.clone()))
+            .unwrap();
+
+    // Prime the JWKS cache with rsa01.
+    let token_v1 = signed_id_token(valid_claims("nonce-1"), "rsa01");
+    provider
+        .validate_id_token(&token_v1, "nonce-1")
+        .await
+        .unwrap();
+    assert_eq!(client.get_count(JWKS_URI), 1);
+
+    // Rotate to rsa02, but simulate a transient JWKS HTTP outage during forced refresh.
+    client.get_responses.lock().unwrap().remove(JWKS_URI);
+    let token_v2 = signed_id_token(valid_claims("nonce-2"), "rsa02");
+    let err = provider
+        .validate_id_token(&token_v2, "nonce-2")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AuthError::OidcDiscovery(_)));
+    assert_eq!(client.get_count(JWKS_URI), 2);
+
+    // Restore JWKS with rsa02. Immediate retry is within the 5s failure backoff,
+    // so it does not hammer the endpoint.
+    client
+        .get_responses
+        .lock()
+        .unwrap()
+        .insert(JWKS_URI.to_string(), jwks_document("rsa02"));
+    let err = provider
+        .validate_id_token(&token_v2, "nonce-2")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AuthError::OidcTokenValidation(_)));
+    assert_eq!(client.get_count(JWKS_URI), 2);
+
+    // After the short 5s failure backoff (well before the 60s success cooldown),
+    // forced refresh retries and validates the rotated key.
+    clock.advance_seconds(5);
+    let claims = provider
+        .validate_id_token(&token_v2, "nonce-2")
+        .await
+        .unwrap();
+    assert_eq!(claims.subject, SUBJECT);
+    assert_eq!(client.get_count(JWKS_URI), 3);
+}
+
+#[tokio::test]
 async fn discovery_cache_respects_ttl() {
     let client = MockOidcHttpClient::new();
     let mut config = MicrosoftEntraConfig::single_tenant(TENANT_ID, CLIENT_ID, REDIRECT_URI)

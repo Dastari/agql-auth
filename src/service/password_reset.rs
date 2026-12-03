@@ -204,40 +204,38 @@ where
     where
         S: PasswordResetTokenStore,
     {
+        let policy = &self.config.rate_limits.credential;
         let client_keys = self.rate_limit_keys(
             AuthRateLimitFlow::PasswordResetTokenConsumption,
             None,
             &metadata,
         );
-        self.reject_if_rate_limited(&self.config.rate_limits.credential, &client_keys)
-            .await?;
+        let client_permit = self.reject_if_rate_limited(policy, &client_keys).await?;
 
         let verified = match self.authenticate_password_reset_token(token) {
             Ok(verified) => verified,
             Err(err) => {
-                self.record_rate_limit_attempt(&self.config.rate_limits.credential, &client_keys)
+                self.record_rate_limit_attempt_with_permit(policy, client_permit)
                     .await?;
                 return Err(err);
             }
         };
-        let rate_limit_keys = self.rate_limit_keys(
+        let principal_keys = self.principal_rate_limit_keys(
             AuthRateLimitFlow::PasswordResetTokenConsumption,
-            Some(&verified.user_id),
-            &metadata,
+            &verified.user_id,
         );
-        let rate_limit_permit = self
-            .reject_if_rate_limited(&self.config.rate_limits.credential, &rate_limit_keys)
-            .await?;
+        let mut rate_limit_permit = self.reject_if_rate_limited(policy, &principal_keys).await?;
 
         let consumed = store
             .consume_password_reset_token(verified.token_id, self.session_clock.now())
             .await?;
         if !consumed {
-            self.record_rate_limit_attempt(&self.config.rate_limits.credential, &rate_limit_keys)
+            rate_limit_permit.extend(client_permit);
+            self.record_rate_limit_attempt_with_permit(policy, rate_limit_permit)
                 .await?;
             return Err(AuthError::PasswordResetTokenReplayed);
         }
-        self.clear_rate_limit_attempts(&self.config.rate_limits.credential, &rate_limit_permit)
+        self.clear_rate_limit_attempts(policy, &rate_limit_permit)
             .await?;
         Ok(verified)
     }
