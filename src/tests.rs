@@ -200,21 +200,6 @@ impl RefreshTokenStore for MemoryRefreshTokenStore {
         Ok(revoked)
     }
 
-    async fn touch_refresh_token(
-        &self,
-        token_id: Uuid,
-        used_at: OffsetDateTime,
-        ip_address: Option<String>,
-        user_agent: Option<String>,
-    ) -> crate::AuthResult<()> {
-        if let Some(token) = self.tokens_by_id.lock().unwrap().get_mut(&token_id) {
-            token.last_used_at = Some(used_at);
-            token.ip_address = ip_address;
-            token.user_agent = user_agent;
-        }
-        Ok(())
-    }
-
     async fn rotate_refresh_token(
         &self,
         current_token_id: Uuid,

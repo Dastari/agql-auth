@@ -276,18 +276,6 @@ impl RefreshTokenStore for RotationRaceRefreshTokenStore {
             .await
     }
 
-    async fn touch_refresh_token(
-        &self,
-        token_id: Uuid,
-        used_at: OffsetDateTime,
-        ip_address: Option<String>,
-        user_agent: Option<String>,
-    ) -> crate::AuthResult<()> {
-        self.inner
-            .touch_refresh_token(token_id, used_at, ip_address, user_agent)
-            .await
-    }
-
     async fn rotate_refresh_token(
         &self,
         _current_token_id: Uuid,
@@ -349,18 +337,6 @@ impl RefreshTokenStore for FailingRotationRefreshTokenStore {
     ) -> crate::AuthResult<u64> {
         self.inner
             .revoke_refresh_tokens_for_user(user_id, revoked_at, reason)
-            .await
-    }
-
-    async fn touch_refresh_token(
-        &self,
-        token_id: Uuid,
-        used_at: OffsetDateTime,
-        ip_address: Option<String>,
-        user_agent: Option<String>,
-    ) -> crate::AuthResult<()> {
-        self.inner
-            .touch_refresh_token(token_id, used_at, ip_address, user_agent)
             .await
     }
 

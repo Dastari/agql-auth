@@ -271,3 +271,34 @@ async fn touch_failure_is_reported_to_the_observer() {
         .unwrap();
     assert_eq!(observer.0.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn accepts_binding_rejects_malformed_half_set_resource_bindings() {
+    let store = MemoryApiTokenStore::default();
+    let service = ApiTokenService::new(Arc::new(store.clone()));
+
+    let type_only = service.issue_token(request()).await.unwrap();
+    store
+        .tokens_by_id
+        .lock()
+        .unwrap()
+        .get_mut(&type_only.token_id)
+        .unwrap()
+        .resource_type = Some("integration".into());
+
+    let id_only = service.issue_token(request()).await.unwrap();
+    store
+        .tokens_by_id
+        .lock()
+        .unwrap()
+        .get_mut(&id_only.token_id)
+        .unwrap()
+        .resource_id = Some("inventory".into());
+
+    for raw in [&type_only.token, &id_only.token] {
+        assert!(matches!(
+            service.authenticate_token(raw, metadata()).await,
+            Err(AuthError::InvalidApiToken)
+        ));
+    }
+}

@@ -407,7 +407,7 @@ fn valid_scope_token(scope: &str) -> bool {
             .all(|byte| matches!(byte, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
 }
 
-fn valid_scope_set(scopes: &[String]) -> bool {
+pub(crate) fn valid_scope_set(scopes: &[String]) -> bool {
     scopes.len() <= MAX_ACCESS_TOKEN_SCOPES
         && scopes.iter().all(|scope| valid_scope_token(scope))
         && scopes

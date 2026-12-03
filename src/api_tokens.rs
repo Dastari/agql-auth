@@ -9,8 +9,10 @@ use uuid::Uuid;
 use crate::clock::{Clock, SystemClock};
 use crate::config::ClientMetadata;
 use crate::models::{ApiTokenIssueRequest, AuthPrincipal, IssuedApiToken, StoredApiToken};
+use crate::scope_match::{AuthRuntime, ExactScopeMatch, ScopeMatch};
 use crate::stores::ApiTokenStore;
-use crate::util::{generate_opaque_token, hash_api_token, strip_bearer_prefix};
+use crate::token_decode::valid_scope_set;
+use crate::util::{dedupe_stable, generate_opaque_token, hash_api_token, strip_bearer_prefix};
 use crate::{AuthError, AuthResult};
 
 /// Default prefix for generated API tokens.
@@ -44,6 +46,7 @@ pub struct ApiTokenService<S> {
     expected_resource: Option<(String, String)>,
     touch_observer: Option<Arc<dyn ApiTokenTouchObserver>>,
     clock: Arc<dyn Clock>,
+    scope_matcher: Arc<dyn ScopeMatch>,
 }
 
 impl<S> fmt::Debug for ApiTokenService<S> {
@@ -70,6 +73,7 @@ where
             expected_resource: None,
             touch_observer: None,
             clock: Arc::new(SystemClock),
+            scope_matcher: Arc::new(ExactScopeMatch),
         }
     }
 
@@ -142,14 +146,29 @@ where
         self
     }
 
+    /// Sets the request-time scope matcher injected into GraphQL request data
+    /// by [`Self::inject_http_auth`].
+    pub fn with_scope_matcher(mut self, matcher: Arc<dyn ScopeMatch>) -> Self {
+        self.scope_matcher = matcher;
+        self
+    }
+
+    /// Returns a clone of the configured request-time scope matcher.
+    pub fn scope_matcher(&self) -> Arc<dyn ScopeMatch> {
+        self.scope_matcher.clone()
+    }
+
     /// Returns the configured token prefix.
     pub fn token_prefix(&self) -> &str {
         &self.token_prefix
     }
 
     /// Issues a new opaque API token and stores only its hash.
-    pub async fn issue_token(&self, request: ApiTokenIssueRequest) -> AuthResult<IssuedApiToken> {
-        validate_issue_request(&request)?;
+    pub async fn issue_token(
+        &self,
+        mut request: ApiTokenIssueRequest,
+    ) -> AuthResult<IssuedApiToken> {
+        validate_issue_request(&mut request)?;
 
         let now = self.clock.now();
         let expires_at = crate::util::checked_expiry(now, request.ttl, "API-token ttl")?;
@@ -235,14 +254,14 @@ where
             return Err(AuthError::ApiTokenRevoked);
         }
 
-        if stored.is_expired(self.clock.now()) {
+        let now = self.clock.now();
+        if stored.is_expired(now) {
             return Err(AuthError::ApiTokenExpired);
         }
 
-        let used_at = self.clock.now();
         if let Err(error) = self
             .store
-            .touch_api_token(stored.id, used_at, metadata.ip_address, metadata.user_agent)
+            .touch_api_token(stored.id, now, metadata.ip_address, metadata.user_agent)
             .await
             && let Some(observer) = &self.touch_observer
         {
@@ -258,13 +277,17 @@ where
             (None, None) => true,
             _ => false,
         };
-        let resource =
-            self.expected_resource
-                .as_ref()
-                .is_none_or(|(resource_type, resource_id)| {
-                    stored.resource_type.as_ref() == Some(resource_type)
-                        && stored.resource_id.as_ref() == Some(resource_id)
-                });
+        let resource = match (
+            &self.expected_resource,
+            &stored.resource_type,
+            &stored.resource_id,
+        ) {
+            (Some((expected_type, expected_id)), Some(resource_type), Some(resource_id)) => {
+                expected_type == resource_type && expected_id == resource_id
+            }
+            (None, Some(_), Some(_)) | (None, None, None) => true,
+            _ => false,
+        };
         audience && resource
     }
 
@@ -279,7 +302,8 @@ where
             .await
     }
 
-    /// Injects an API-token principal into an `async-graphql` request when a token is present.
+    /// Injects `AuthRuntime`, `ApiTokenPrincipal`, and `AuthPrincipal` into an
+    /// `async-graphql` request when a token is present.
     ///
     /// Passing `None` leaves the request unchanged.
     pub async fn inject_http_auth(
@@ -291,6 +315,7 @@ where
         if let Some(raw) = bearer_or_token {
             let principal = self.authenticate_bearer(raw, metadata).await?;
             request = request
+                .data(AuthRuntime::new(self.scope_matcher()))
                 .data(principal.clone())
                 .data(AuthPrincipal::ApiToken(principal));
         }
@@ -306,9 +331,12 @@ fn validate_token_prefix(token_prefix: &str) -> AuthResult<()> {
         ));
     }
 
-    if token_prefix.chars().any(char::is_whitespace) {
+    if token_prefix
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
         return Err(AuthError::InvalidConfiguration(
-            "api token prefix must not contain whitespace".to_string(),
+            "api token prefix must not contain whitespace or control characters".to_string(),
         ));
     }
 
@@ -330,24 +358,18 @@ fn validate_binding_value(field: &str, value: &str) -> AuthResult<()> {
     Ok(())
 }
 
-fn validate_issue_request(request: &ApiTokenIssueRequest) -> AuthResult<()> {
-    if request.display_name.trim().is_empty() {
-        return Err(AuthError::InvalidConfiguration(
-            "api token display_name must not be empty".to_string(),
-        ));
-    }
+fn validate_issue_request(request: &mut ApiTokenIssueRequest) -> AuthResult<()> {
+    validate_binding_value("api token display_name", &request.display_name)?;
+    validate_binding_value("api token subject", &request.subject)?;
+    validate_binding_value("api token principal_kind", request.principal_kind.as_str())?;
 
-    if request.subject.trim().is_empty() {
+    if !valid_scope_set(&request.scopes) {
         return Err(AuthError::InvalidConfiguration(
-            "api token subject must not be empty".to_string(),
+            "api token scopes must be bounded printable ASCII tokens without whitespace, quotes, or backslashes"
+                .to_string(),
         ));
     }
-
-    if request.principal_kind.as_str().trim().is_empty() {
-        return Err(AuthError::InvalidConfiguration(
-            "api token principal_kind must not be empty".to_string(),
-        ));
-    }
+    request.scopes = dedupe_stable(std::mem::take(&mut request.scopes));
 
     if let Some(audience) = &request.audience {
         validate_binding_value("api token audience", audience)?;

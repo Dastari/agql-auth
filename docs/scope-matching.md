@@ -220,5 +220,5 @@ surface `matcher.validation_warnings()` rather than hiding those diagnostics.
 `Require*PrincipalScope` guards read `AuthRuntime` from request data and fall
 back to exact matching when no runtime is present. Guards with an empty scope
 list deny, and `has_all_scopes` returns `false` for an empty list. `AuthService`,
-`AccessTokenValidator`, and `CombinedAuth` inject runtime data on successful
-authentication.
+`AccessTokenValidator`, `ApiTokenService`, and `CombinedAuth` inject runtime
+data on successful authentication.

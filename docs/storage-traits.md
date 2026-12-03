@@ -34,7 +34,6 @@ Important refresh-token behavior:
   for `AuthService::revoke_user_sessions`. It is required and has no default, so
   a store cannot appear to support it without doing it. Return the number of
   tokens revoked and index `user_id`.
-- `touch_refresh_token` records use metadata outside refresh rotation.
 - `rotate_refresh_token` atomically revokes the current token and inserts the
   replacement during refresh.
 
