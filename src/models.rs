@@ -224,12 +224,198 @@ impl ApiTokenPrincipal {
 
 /// Authenticated principal that can represent a user session or an API token.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[allow(clippy::large_enum_variant)]
 pub enum AuthPrincipal {
     /// Existing local user-session principal.
-    User(AuthUser),
+    User(Box<AuthUser>),
     /// Opaque API/service-token principal.
     ApiToken(ApiTokenPrincipal),
+}
+
+/// Borrowed view of an authenticated principal without cloning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthPrincipalRef<'a> {
+    /// Borrowed local user-session principal.
+    User(&'a AuthUser),
+    /// Borrowed opaque API/service-token principal.
+    ApiToken(&'a ApiTokenPrincipal),
+}
+
+impl<'a> AuthPrincipalRef<'a> {
+    /// Returns the principal subject.
+    pub fn subject(&self) -> &'a str {
+        match self {
+            Self::User(user) => &user.user_id,
+            Self::ApiToken(token) => &token.subject,
+        }
+    }
+
+    /// Returns local roles. API-token principals have no roles by default.
+    pub fn roles(&self) -> &'a [String] {
+        match self {
+            Self::User(user) => &user.roles,
+            Self::ApiToken(_) => &[],
+        }
+    }
+
+    /// Returns local scopes.
+    pub fn scopes(&self) -> &'a [String] {
+        match self {
+            Self::User(user) => &user.scopes,
+            Self::ApiToken(token) => &token.scopes,
+        }
+    }
+
+    /// Returns `true` when the exact required scope is present.
+    pub fn has_scope(&self, required: &str) -> bool {
+        scope_exists(self.scopes(), required)
+    }
+
+    /// Returns `true` when any required scope is present.
+    pub fn has_any_scope<S>(&self, required: &[S]) -> bool
+    where
+        S: AsRef<str>,
+    {
+        scopes_include_any(self.scopes(), required)
+    }
+
+    /// Returns `true` when all required scopes are present.
+    pub fn has_all_scopes<S>(&self, required: &[S]) -> bool
+    where
+        S: AsRef<str>,
+    {
+        scopes_include_all(self.scopes(), required)
+    }
+
+    /// Returns `true` when the configured matcher satisfies the required scope.
+    pub fn has_scope_with(&self, matcher: &dyn ScopeMatch, required: &str) -> bool {
+        match self {
+            Self::User(user) => user.has_scope_with(matcher, required),
+            Self::ApiToken(token) => token.has_scope_with(matcher, required),
+        }
+    }
+
+    /// Returns `true` when the configured matcher satisfies any required scope.
+    pub fn has_any_scope_with<S>(&self, matcher: &dyn ScopeMatch, required: &[S]) -> bool
+    where
+        S: AsRef<str>,
+    {
+        required
+            .iter()
+            .any(|scope| self.has_scope_with(matcher, scope.as_ref()))
+    }
+
+    /// Returns `true` when the configured matcher satisfies all required scopes.
+    /// An empty requirement list returns `false`.
+    pub fn has_all_scopes_with<S>(&self, matcher: &dyn ScopeMatch, required: &[S]) -> bool
+    where
+        S: AsRef<str>,
+    {
+        !required.is_empty()
+            && required
+                .iter()
+                .all(|scope| self.has_scope_with(matcher, scope.as_ref()))
+    }
+
+    /// Returns the API-token audience, if this is an API-token principal.
+    pub fn audience(&self) -> Option<&'a str> {
+        match self {
+            Self::User(_) => None,
+            Self::ApiToken(token) => token.audience.as_deref(),
+        }
+    }
+
+    /// Returns the API-token resource type, if this is an API-token principal.
+    pub fn resource_type(&self) -> Option<&'a str> {
+        match self {
+            Self::User(_) => None,
+            Self::ApiToken(token) => token.resource_type.as_deref(),
+        }
+    }
+
+    /// Returns the API-token resource ID, if this is an API-token principal.
+    pub fn resource_id(&self) -> Option<&'a str> {
+        match self {
+            Self::User(_) => None,
+            Self::ApiToken(token) => token.resource_id.as_deref(),
+        }
+    }
+
+    /// Returns the API token ID, if this is an API-token principal.
+    pub fn token_id(&self) -> Option<Uuid> {
+        match self {
+            Self::User(_) => None,
+            Self::ApiToken(token) => Some(token.token_id),
+        }
+    }
+
+    /// Returns the credential expiry: the access-token `exp` for a user
+    /// principal (when known) or the API-token expiry.
+    pub fn expires_at(&self) -> Option<OffsetDateTime> {
+        match self {
+            Self::User(user) => user.token_claims.expires_at,
+            Self::ApiToken(token) => Some(token.expires_at),
+        }
+    }
+
+    /// Returns the API-token principal kind, if this is an API-token principal.
+    pub fn principal_kind(&self) -> Option<&'a ApiTokenPrincipalKind> {
+        match self {
+            Self::User(_) => None,
+            Self::ApiToken(token) => Some(&token.principal_kind),
+        }
+    }
+
+    /// Returns the contained user principal, if present.
+    pub fn as_user(&self) -> Option<&'a AuthUser> {
+        match self {
+            Self::User(user) => Some(user),
+            Self::ApiToken(_) => None,
+        }
+    }
+
+    /// Returns the contained API-token principal, if present.
+    pub fn as_api_token(&self) -> Option<&'a ApiTokenPrincipal> {
+        match self {
+            Self::User(_) => None,
+            Self::ApiToken(token) => Some(token),
+        }
+    }
+
+    /// Returns tenant ID from a user principal's token claims, if present.
+    pub fn tenant_id(&self) -> Option<&'a str> {
+        match self {
+            Self::User(user) => user.token_claims.tenant_id.as_deref(),
+            Self::ApiToken(_) => None,
+        }
+    }
+
+    /// Returns safe claim metadata for bridge layers such as `graphql-orm`.
+    pub fn access_token_metadata(&self) -> Option<&'a AccessTokenMetadata> {
+        match self {
+            Self::User(user) => Some(&user.token_claims),
+            Self::ApiToken(_) => None,
+        }
+    }
+
+    /// Clones the underlying principal into an owned [`AuthPrincipal`].
+    pub fn to_owned_principal(self) -> AuthPrincipal {
+        match self {
+            Self::User(user) => AuthPrincipal::User(Box::new(user.clone())),
+            Self::ApiToken(token) => AuthPrincipal::ApiToken(token.clone()),
+        }
+    }
+}
+
+impl<'a> From<&'a AuthPrincipal> for AuthPrincipalRef<'a> {
+    fn from(value: &'a AuthPrincipal) -> Self {
+        value.as_ref()
+    }
+}
+
+impl From<AuthPrincipalRef<'_>> for AuthPrincipal {
+    fn from(value: AuthPrincipalRef<'_>) -> Self {
+        value.to_owned_principal()
+    }
 }
 
 impl AuthPrincipal {
@@ -393,6 +579,14 @@ impl AuthPrincipal {
         }
     }
 
+    /// Returns a zero-clone borrowed view of this principal.
+    pub fn as_ref(&self) -> AuthPrincipalRef<'_> {
+        match self {
+            Self::User(user) => AuthPrincipalRef::User(user),
+            Self::ApiToken(token) => AuthPrincipalRef::ApiToken(token),
+        }
+    }
+
     /// Returns safe claim metadata for bridge layers such as `graphql-orm`.
     pub fn access_token_metadata(&self) -> Option<&AccessTokenMetadata> {
         match self {
@@ -404,7 +598,7 @@ impl AuthPrincipal {
 
 impl From<AuthUser> for AuthPrincipal {
     fn from(value: AuthUser) -> Self {
-        Self::User(value)
+        Self::User(Box::new(value))
     }
 }
 

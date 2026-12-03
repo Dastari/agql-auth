@@ -56,13 +56,13 @@ fn user_of(principal: &AuthPrincipal) -> &AuthUser {
 
 #[test]
 fn resolved_delegation_never_exceeds_the_delegated_token() {
-    let accepted = AuthPrincipal::User(delegated());
+    let accepted = AuthPrincipal::from(delegated());
     // A job persists the reference and later resolves it to the parent session.
     let persisted = serde_json::to_string(&accepted.reference()).unwrap();
     let reference: PrincipalReference = serde_json::from_str(&persisted).unwrap();
     let resolved = ResolvedPrincipal::new(
         reference,
-        AuthPrincipal::User(parent()),
+        AuthPrincipal::from(parent()),
         OffsetDateTime::now_utc(),
     )
     .unwrap();
@@ -100,13 +100,13 @@ fn resolved_delegation_never_exceeds_the_delegated_token() {
 
 #[test]
 fn resolved_delegation_drops_grants_the_parent_lost() {
-    let accepted = AuthPrincipal::User(delegated());
+    let accepted = AuthPrincipal::from(delegated());
     let mut current = parent();
     current.scopes.retain(|scope| scope != "records.read");
     current.token_claims.authorization_roles.clear();
     let resolved = ResolvedPrincipal::new(
         accepted.reference(),
-        AuthPrincipal::User(current),
+        AuthPrincipal::from(current),
         OffsetDateTime::now_utc(),
     )
     .unwrap();
@@ -118,20 +118,20 @@ fn resolved_delegation_drops_grants_the_parent_lost() {
 
 #[test]
 fn delegation_reference_without_a_ceiling_cannot_be_resolved() {
-    let mut reference = AuthPrincipal::User(delegated()).reference();
+    let mut reference = AuthPrincipal::from(delegated()).reference();
     assert!(reference.grant_ceiling.is_some());
     reference.grant_ceiling = None;
     assert!(matches!(
         ResolvedPrincipal::new(
             reference,
-            AuthPrincipal::User(parent()),
+            AuthPrincipal::from(parent()),
             OffsetDateTime::now_utc()
         ),
         Err(AuthError::Forbidden)
     ));
     // Other kinds carry no ceiling.
     assert!(
-        AuthPrincipal::User(parent())
+        AuthPrincipal::from(parent())
             .reference()
             .grant_ceiling
             .is_none()
@@ -155,11 +155,11 @@ fn resolved_delegation_keeps_assurance_only_for_the_same_authentication() {
     };
     let mut token = delegated();
     token.token_claims.auth_time = Some(authenticated_at.unix_timestamp());
-    let reference = AuthPrincipal::User(token).reference();
+    let reference = AuthPrincipal::from(token).reference();
 
     let same = ResolvedPrincipal::new(
         reference.clone(),
-        AuthPrincipal::User(assured(authenticated_at)),
+        AuthPrincipal::from(assured(authenticated_at)),
         OffsetDateTime::now_utc(),
     )
     .unwrap();
@@ -168,7 +168,7 @@ fn resolved_delegation_keeps_assurance_only_for_the_same_authentication() {
     // A later step-up on the parent is not authority the delegated token had.
     let stepped_up = ResolvedPrincipal::new(
         reference,
-        AuthPrincipal::User(assured(authenticated_at + Duration::minutes(1))),
+        AuthPrincipal::from(assured(authenticated_at + Duration::minutes(1))),
         OffsetDateTime::now_utc(),
     )
     .unwrap();
@@ -189,7 +189,7 @@ impl CurrentPrincipalResolver for ParentResolver {
     ) -> crate::AuthResult<ResolvedPrincipal> {
         ResolvedPrincipal::new(
             reference.clone(),
-            AuthPrincipal::User(self.0.clone()),
+            AuthPrincipal::from(self.0.clone()),
             OffsetDateTime::now_utc(),
         )
     }
@@ -206,7 +206,7 @@ impl TokenStatusChecker for Active {
 
 #[tokio::test]
 async fn sensitive_revalidation_of_a_delegation_still_narrows_to_the_token() {
-    let accepted = AuthPrincipal::User(delegated());
+    let accepted = AuthPrincipal::from(delegated());
     let narrowed = revalidate_sensitive_principal(
         &accepted,
         &ParentResolver(parent()),
@@ -221,8 +221,8 @@ async fn sensitive_revalidation_of_a_delegation_still_narrows_to_the_token() {
 #[tokio::test]
 async fn resolved_delegation_cannot_prepare_a_further_delegation() {
     let resolved = ResolvedPrincipal::new(
-        AuthPrincipal::User(delegated()).reference(),
-        AuthPrincipal::User(parent()),
+        AuthPrincipal::from(delegated()).reference(),
+        AuthPrincipal::from(parent()),
         OffsetDateTime::now_utc(),
     )
     .unwrap();
@@ -251,7 +251,7 @@ async fn resolved_delegation_cannot_prepare_a_further_delegation() {
 
 #[test]
 fn expired_or_expiry_less_delegation_references_are_refused() {
-    let accepted = AuthPrincipal::User(delegated());
+    let accepted = AuthPrincipal::from(delegated());
     let reference = accepted.reference();
     // Two hours after the five-minute delegation, while the parent lives on.
     let mut parent_session = parent();
@@ -259,7 +259,7 @@ fn expired_or_expiry_less_delegation_references_are_refused() {
     assert!(matches!(
         ResolvedPrincipal::new(
             reference.clone(),
-            AuthPrincipal::User(parent_session.clone()),
+            AuthPrincipal::from(parent_session.clone()),
             OffsetDateTime::now_utc() + Duration::hours(2),
         ),
         Err(AuthError::AccessTokenExpired)
@@ -273,7 +273,7 @@ fn expired_or_expiry_less_delegation_references_are_refused() {
     assert!(matches!(
         ResolvedPrincipal::new(
             stripped,
-            AuthPrincipal::User(parent_session),
+            AuthPrincipal::from(parent_session),
             OffsetDateTime::now_utc(),
         ),
         Err(AuthError::AccessTokenExpired)

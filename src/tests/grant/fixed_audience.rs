@@ -910,8 +910,8 @@ async fn facade_creates_no_refresh_row_or_idle_extension_and_cannot_chain() {
         delegated.require_session_management_eligible(),
         Err(AuthError::Forbidden)
     ));
-    let reference = AuthPrincipal::User(delegated).reference();
-    let current = AuthPrincipal::User(
+    let reference = AuthPrincipal::from(delegated).reference();
+    let current = AuthPrincipal::from(
         sessions
             .resolve_active_user_session(&reference)
             .await

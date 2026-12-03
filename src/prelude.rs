@@ -41,7 +41,8 @@ pub use crate::graphql::{
     GraphqlRefreshCookieConfig, GraphqlRefreshCookieDirective, GraphqlTopLevelField,
     auth_runtime_from_ctx_opt, auth_user_from_ctx, auth_user_from_ctx_opt,
     channel_identity_from_ctx, channel_identity_from_ctx_opt, graphql_refresh_cookie_directive,
-    principal_from_ctx, principal_from_ctx_opt, scope_matcher_from_ctx,
+    principal_from_ctx, principal_from_ctx_opt, principal_ref_from_ctx, principal_ref_from_ctx_opt,
+    scope_matcher_from_ctx,
 };
 pub use crate::guards::{
     RequireAllPrincipalScopes, RequireAllRoles, RequireAllScopes, RequireAnyPrincipalScope,
@@ -49,19 +50,20 @@ pub use crate::guards::{
     RequirePrincipalScope, RequireScope,
 };
 pub use crate::keys::{
-    AccessTokenKeyResolver, KeyRefreshPolicy, RotatingJwksKeySet, StaleKeyPolicy, StaticJwksKeySet,
-    StaticRs256Key,
+    AccessTokenKeyResolver, ForcedRefreshGuard, KeyRefreshPolicy, RotatingJwksKeySet,
+    StaleKeyPolicy, StaticJwksKeySet, StaticRs256Key,
 };
 pub use crate::models::{
     ApiTokenIssueRequest, ApiTokenPrincipal, ApiTokenPrincipalKind, ApiTokenRevocationReason,
-    AuthPayload, AuthPrincipal, AuthRateLimitBucket, AuthRateLimitFlow, AuthRateLimitKey,
-    AuthRateLimitSnapshot, AuthRateLimitState, AuthUser, ExternalIdentity, IssuedApiToken,
-    IssuedLoginChallenge, IssuedPurposeToken, LoginChallengeExpectation, LoginChallengeOptions,
-    MicrosoftEntraClaims, OAuthLoginState, OidcAuthorizationRequest, OidcCallbackInput,
-    OidcLoginResult, OidcTokenResponse, PasswordResetToken, PurposeTokenIssueRequest,
-    PurposeTokenValidation, RefreshTokenRevocationReason, StoredApiToken, StoredLoginChallenge,
-    StoredRefreshToken, StoredUser, TotpOptions, TotpProvisioning, TotpSecret, ValidatedOidcClaims,
-    VerifiedLoginChallenge, VerifiedPasswordResetToken, VerifiedPurposeToken,
+    AuthPayload, AuthPrincipal, AuthPrincipalRef, AuthRateLimitBucket, AuthRateLimitFlow,
+    AuthRateLimitKey, AuthRateLimitSnapshot, AuthRateLimitState, AuthUser, ExternalIdentity,
+    IssuedApiToken, IssuedLoginChallenge, IssuedPurposeToken, LoginChallengeExpectation,
+    LoginChallengeOptions, MicrosoftEntraClaims, OAuthLoginState, OidcAuthorizationRequest,
+    OidcCallbackInput, OidcLoginResult, OidcTokenResponse, PasswordResetToken,
+    PurposeTokenIssueRequest, PurposeTokenValidation, RefreshTokenRevocationReason, StoredApiToken,
+    StoredLoginChallenge, StoredRefreshToken, StoredUser, TotpOptions, TotpProvisioning,
+    TotpSecret, ValidatedOidcClaims, VerifiedLoginChallenge, VerifiedPasswordResetToken,
+    VerifiedPurposeToken,
 };
 pub use crate::oauth2::{
     OAuth2AuthorizationRequest, OAuth2CallbackOutcome, OAuth2EmailVerification, OAuth2LoginResult,

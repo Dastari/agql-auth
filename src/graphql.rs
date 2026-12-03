@@ -1,12 +1,14 @@
 use async_graphql::Value as GqlValue;
 use async_graphql::{Context, ErrorExtensions, Result as GraphqlResult};
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::{
-    ApiTokenPrincipal, AuthError, AuthPrincipal, AuthRuntime, AuthUser, ChannelIdentity,
-    ExactScopeMatch, ScopeMatch,
+    ApiTokenPrincipal, AuthError, AuthPrincipal, AuthPrincipalRef, AuthRuntime, AuthUser,
+    ChannelIdentity, ExactScopeMatch, ScopeMatch,
 };
+
+static DEFAULT_SCOPE_MATCHER: OnceLock<Arc<dyn ScopeMatch>> = OnceLock::new();
 
 /// Reads the authenticated user from an `async-graphql` context.
 ///
@@ -21,26 +23,48 @@ pub fn auth_user_from_ctx_opt<'a>(ctx: &'a Context<'_>) -> Option<&'a AuthUser> 
     ctx.data_opt::<AuthUser>()
 }
 
+/// Reads a borrowed generic authenticated principal from an `async-graphql`
+/// context without cloning.
+///
+/// This accepts an explicitly injected [`AuthPrincipal`], a user-session
+/// [`AuthUser`], or an API-token [`ApiTokenPrincipal`]. Returns an
+/// unauthenticated GraphQL error when no principal has been injected.
+pub fn principal_ref_from_ctx<'a>(ctx: &'a Context<'_>) -> GraphqlResult<AuthPrincipalRef<'a>> {
+    principal_ref_from_ctx_opt(ctx).ok_or(AuthError::Unauthenticated.extend())
+}
+
+/// Reads a borrowed generic authenticated principal from an `async-graphql`
+/// context without cloning, if present.
+///
+/// This accepts an explicitly injected [`AuthPrincipal`], a user-session
+/// [`AuthUser`], or an API-token [`ApiTokenPrincipal`].
+pub fn principal_ref_from_ctx_opt<'a>(ctx: &'a Context<'_>) -> Option<AuthPrincipalRef<'a>> {
+    if let Some(principal) = ctx.data_opt::<AuthPrincipal>() {
+        return Some(principal.as_ref());
+    }
+
+    if let Some(user) = ctx.data_opt::<AuthUser>() {
+        return Some(AuthPrincipalRef::User(user));
+    }
+
+    ctx.data_opt::<ApiTokenPrincipal>()
+        .map(AuthPrincipalRef::ApiToken)
+}
+
 /// Reads a generic authenticated principal from an `async-graphql` context.
 ///
-/// This accepts either an explicitly injected [`AuthPrincipal`], an existing
-/// user-session [`AuthUser`], or an API-token [`ApiTokenPrincipal`].
+/// This clones the principal into an owned [`AuthPrincipal`]. Prefer
+/// [`principal_ref_from_ctx`] when a borrowed view is sufficient.
 pub fn principal_from_ctx(ctx: &Context<'_>) -> GraphqlResult<AuthPrincipal> {
     principal_from_ctx_opt(ctx).ok_or(AuthError::Unauthenticated.extend())
 }
 
 /// Reads a generic authenticated principal from an `async-graphql` context, if present.
+///
+/// This clones the principal into an owned [`AuthPrincipal`]. Prefer
+/// [`principal_ref_from_ctx_opt`] when a borrowed view is sufficient.
 pub fn principal_from_ctx_opt(ctx: &Context<'_>) -> Option<AuthPrincipal> {
-    if let Some(principal) = ctx.data_opt::<AuthPrincipal>() {
-        return Some(principal.clone());
-    }
-
-    if let Some(user) = ctx.data_opt::<AuthUser>() {
-        return Some(AuthPrincipal::User(user.clone()));
-    }
-
-    ctx.data_opt::<ApiTokenPrincipal>()
-        .map(|principal| AuthPrincipal::ApiToken(principal.clone()))
+    principal_ref_from_ctx_opt(ctx).map(AuthPrincipalRef::to_owned_principal)
 }
 
 /// Reads auth runtime data from an `async-graphql` context, if present.
@@ -51,8 +75,10 @@ pub fn auth_runtime_from_ctx_opt<'a>(ctx: &'a Context<'_>) -> Option<&'a AuthRun
 /// Reads the configured scope matcher from context or returns exact matching.
 pub fn scope_matcher_from_ctx(ctx: &Context<'_>) -> Arc<dyn ScopeMatch> {
     auth_runtime_from_ctx_opt(ctx)
-        .map(|runtime| runtime.scope_matcher.clone())
-        .unwrap_or_else(|| Arc::new(ExactScopeMatch))
+        .map(|runtime| Arc::clone(&runtime.scope_matcher))
+        .unwrap_or_else(|| {
+            Arc::clone(DEFAULT_SCOPE_MATCHER.get_or_init(|| Arc::new(ExactScopeMatch)))
+        })
 }
 
 /// Reads the host-verified channel identity from context.

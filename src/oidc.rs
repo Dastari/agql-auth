@@ -1700,7 +1700,7 @@ pub fn generate_oidc_nonce() -> String {
 /// Hashes an OAuth state value for storage.
 pub fn hash_oauth_state(state: &str) -> String {
     let digest = Sha256::digest(state.as_bytes());
-    encode_hex(digest)
+    crate::util::encode_hex(digest)
 }
 
 /// Selects the stable external subject used for account linking.
@@ -1962,13 +1962,4 @@ pub(crate) fn append_query(base_url: &str, params: &[(String, String)]) -> Strin
         .collect::<Vec<_>>()
         .join("&");
     format!("{base_url}{separator}{query}")
-}
-
-fn encode_hex(bytes: impl AsRef<[u8]>) -> String {
-    let bytes = bytes.as_ref();
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
-    }
-    out
 }

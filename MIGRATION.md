@@ -1,5 +1,30 @@
 # Migration Guide
 
+## 0.27.0 to next breaking release: hot-path performance & concurrency hardening
+
+### Breaking API changes
+
+1. **`AuthPrincipal::User` now boxes `AuthUser` (`AuthPrincipal::User(Box<AuthUser>)`).**
+   - This reduces `AuthPrincipal`'s stack size from ~850 bytes to ~184 bytes and removes the `large_enum_variant` allowance.
+   - Serialization (`serde`) is unchanged.
+   - Update construction sites from `AuthPrincipal::User(user)` to `AuthPrincipal::User(Box::new(user))` or `AuthPrincipal::from(user)`.
+   - Reference pattern matches (`match &principal { AuthPrincipal::User(user) => ... }`) continue to deref cleanly to `&AuthUser`; by-value matches (`match principal { AuthPrincipal::User(user) => ... }`) now bind `user: Box<AuthUser>` (dereference with `*user` if you need an unboxed `AuthUser`).
+   - Prefer the new zero-clone `AuthPrincipalRef<'a>` (`principal_ref_from_ctx` / `principal_ref_from_ctx_opt`) in resolvers that only inspect the principal.
+
+2. **`ResolvedKey::decoding_key` is now `Arc<DecodingKey>`.**
+   - Avoids deep-cloning RSA/EC/HMAC verification key material on every JWT validation.
+   - Custom `AccessTokenKeyResolver` implementations must wrap their `DecodingKey` in `Arc::new(...)` (preferably once at construction time, then `Arc::clone(&self.decoding_key)` in `resolve`).
+
+3. **`RotatingJwksKeySet::begin_forced_refresh` now returns `Option<ForcedRefreshGuard>` and `end_forced_refresh` is removed.**
+   - Holding the returned `ForcedRefreshGuard` keeps the in-flight refresh active across `.await` points; dropping it clears the in-flight flag automatically (including on fetch errors, invalid JWKS JSON parses, early returns, panics, or cancelled futures).
+   - Call `guard.replace_jwks(&doc)` (or `rotating.replace_jwks(&doc)` while holding the guard) to install the refreshed document.
+   - `should_force_refresh_for_unknown_kid()` now also returns `false` while a forced refresh is in flight, and poisoned lock errors now map to `AuthError::AuthServiceUnavailable` instead of `AuthError::InvalidConfiguration`.
+
+4. **GraphQL guard constructors accept `impl Into<Cow<'static, str>>`.**
+   - `RequireScope::new`, `RequirePrincipalScope::new`, `RequireChannelScheme::new`, `RequireAnyRole::new`, `RequireAllRoles::new`, `RequireAnyScope::new`, `RequireAllScopes::new`, `RequireAnyPrincipalScope::new`, and `RequireAllPrincipalScopes::new` accept both `&'static str` literals (zero allocation for single-value guards) and owned `String`s seamlessly.
+   - Callers passing a non-`'static` borrowed `&str` should pass `.to_owned()`.
+   - Multi-value guards also provide zero-allocation `from_static(&'static [&'static str])` constructors.
+
 ## 0.26.0 to 0.27.0: security hardening
 
 This is a security release and a breaking pre-1.0 minor. Every host must act:

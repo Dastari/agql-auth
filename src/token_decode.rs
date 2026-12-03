@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::fmt;
 
-use jsonwebtoken::{DecodingKey, Validation, decode, decode_header};
+use jsonwebtoken::{DecodingKey, Header, Validation, decode};
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
@@ -12,7 +13,7 @@ use crate::claims::{
     AccessTokenGrantKind, AccessTokenMetadata, ActorIdentity, ClaimRequirements,
     ConfirmationClaims, ExactOperationBinding, PresentedConfirmation,
 };
-use crate::clock::{Clock, SystemClock};
+use crate::clock::Clock;
 use crate::config::{AccessTokenScopeClaimFormat, LegacyScopeClaims};
 use crate::errors::AuthError;
 use crate::models::AuthUser;
@@ -57,18 +58,14 @@ pub enum BearerParseMode {
     RequireBearer,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct AccessTokenClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) typ: Option<String>,
     pub(crate) sub: String,
     pub(crate) sid: String,
     pub(crate) roles: Vec<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_authorization_roles"
-    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) authorization_roles: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) scope: Option<String>,
@@ -118,86 +115,370 @@ pub(crate) struct AccessTokenClaims {
     pub(crate) additional: BTreeMap<String, JsonValue>,
 }
 
-pub(crate) struct AccessTokenDecodeConfig {
-    pub(crate) decoding_key: DecodingKey,
-    pub(crate) validation: Validation,
-    pub(crate) expected_kid: Option<String>,
+struct AuthorizationRolesField(Vec<String>);
+
+impl<'de> Deserialize<'de> for AuthorizationRolesField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_authorization_roles(deserializer).map(Self)
+    }
+}
+
+enum AccessTokenClaimField {
+    Typ,
+    Sub,
+    Sid,
+    Roles,
+    AuthorizationRoles,
+    Scope,
+    LegacyScopes,
+    Ctx,
+    Iss,
+    Aud,
+    Exp,
+    Iat,
+    Nbf,
+    Purpose,
+    Jti,
+    TenantId,
+    OrganizationId,
+    SessionFamilyId,
+    GrantKind,
+    SessionVersion,
+    Actor,
+    AuthTime,
+    Amr,
+    Acr,
+    Cnf,
+    ResourceType,
+    ResourceId,
+    CorrelationId,
+    Operation,
+    Additional(String),
+}
+
+impl AccessTokenClaimField {
+    fn from_known(value: &str) -> Option<Self> {
+        Some(match value {
+            "typ" => Self::Typ,
+            "sub" => Self::Sub,
+            "sid" => Self::Sid,
+            "roles" => Self::Roles,
+            "authorization_roles" => Self::AuthorizationRoles,
+            "scope" => Self::Scope,
+            "scopes" => Self::LegacyScopes,
+            "ctx" => Self::Ctx,
+            "iss" => Self::Iss,
+            "aud" => Self::Aud,
+            "exp" => Self::Exp,
+            "iat" => Self::Iat,
+            "nbf" => Self::Nbf,
+            "purpose" => Self::Purpose,
+            "jti" => Self::Jti,
+            "tenant_id" => Self::TenantId,
+            "organization_id" => Self::OrganizationId,
+            "session_family_id" => Self::SessionFamilyId,
+            "grant_kind" => Self::GrantKind,
+            "session_version" => Self::SessionVersion,
+            "actor" => Self::Actor,
+            "auth_time" => Self::AuthTime,
+            "amr" => Self::Amr,
+            "acr" => Self::Acr,
+            "cnf" => Self::Cnf,
+            "resource_type" => Self::ResourceType,
+            "resource_id" => Self::ResourceId,
+            "correlation_id" => Self::CorrelationId,
+            "operation" => Self::Operation,
+            _ => return None,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for AccessTokenClaimField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FieldVisitor;
+
+        impl Visitor<'_> for FieldVisitor {
+            type Value = AccessTokenClaimField;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JWT claim name")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(AccessTokenClaimField::from_known(value)
+                    .unwrap_or_else(|| AccessTokenClaimField::Additional(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(AccessTokenClaimField::from_known(&value)
+                    .unwrap_or(AccessTokenClaimField::Additional(value)))
+            }
+        }
+
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for AccessTokenClaims {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AccessTokenClaimsVisitor;
+
+        impl<'de> Visitor<'de> for AccessTokenClaimsVisitor {
+            type Value = AccessTokenClaims;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("access token claims object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                macro_rules! set_once {
+                    ($slot:ident, $name:literal) => {{
+                        if $slot.is_some() {
+                            return Err(de::Error::duplicate_field($name));
+                        }
+                        $slot = Some(map.next_value()?);
+                    }};
+                }
+
+                let mut typ: Option<Option<String>> = None;
+                let mut sub: Option<String> = None;
+                let mut sid: Option<String> = None;
+                let mut roles: Option<Vec<String>> = None;
+                let mut authorization_roles: Option<Vec<String>> = None;
+                let mut scope: Option<Option<String>> = None;
+                let mut legacy_scopes: Option<Option<Vec<String>>> = None;
+                let mut ctx: Option<SessionContext> = None;
+                let mut iss: Option<String> = None;
+                let mut aud: Option<JsonValue> = None;
+                let mut exp: Option<i64> = None;
+                let mut iat: Option<i64> = None;
+                let mut nbf: Option<Option<i64>> = None;
+                let mut purpose: Option<Option<String>> = None;
+                let mut jti: Option<Option<String>> = None;
+                let mut tenant_id: Option<Option<String>> = None;
+                let mut organization_id: Option<Option<String>> = None;
+                let mut session_family_id: Option<Option<String>> = None;
+                let mut grant_kind: Option<Option<AccessTokenGrantKind>> = None;
+                let mut session_version: Option<Option<String>> = None;
+                let mut actor: Option<Option<ActorIdentity>> = None;
+                let mut auth_time: Option<Option<i64>> = None;
+                let mut amr: Option<Option<Vec<String>>> = None;
+                let mut acr: Option<Option<String>> = None;
+                let mut cnf: Option<Option<ConfirmationClaims>> = None;
+                let mut resource_type: Option<Option<String>> = None;
+                let mut resource_id: Option<Option<String>> = None;
+                let mut correlation_id: Option<Option<String>> = None;
+                let mut operation: Option<Option<ExactOperationBinding>> = None;
+                let mut additional: BTreeMap<String, JsonValue> = BTreeMap::new();
+
+                while let Some(field) = map.next_key::<AccessTokenClaimField>()? {
+                    match field {
+                        AccessTokenClaimField::Typ => set_once!(typ, "typ"),
+                        AccessTokenClaimField::Sub => set_once!(sub, "sub"),
+                        AccessTokenClaimField::Sid => set_once!(sid, "sid"),
+                        AccessTokenClaimField::Roles => set_once!(roles, "roles"),
+                        AccessTokenClaimField::AuthorizationRoles => {
+                            if authorization_roles.is_some() {
+                                return Err(de::Error::duplicate_field("authorization_roles"));
+                            }
+                            authorization_roles =
+                                Some(map.next_value::<AuthorizationRolesField>()?.0);
+                        }
+                        AccessTokenClaimField::Scope => set_once!(scope, "scope"),
+                        AccessTokenClaimField::LegacyScopes => {
+                            set_once!(legacy_scopes, "scopes");
+                        }
+                        AccessTokenClaimField::Ctx => set_once!(ctx, "ctx"),
+                        AccessTokenClaimField::Iss => set_once!(iss, "iss"),
+                        AccessTokenClaimField::Aud => set_once!(aud, "aud"),
+                        AccessTokenClaimField::Exp => set_once!(exp, "exp"),
+                        AccessTokenClaimField::Iat => set_once!(iat, "iat"),
+                        AccessTokenClaimField::Nbf => set_once!(nbf, "nbf"),
+                        AccessTokenClaimField::Purpose => set_once!(purpose, "purpose"),
+                        AccessTokenClaimField::Jti => set_once!(jti, "jti"),
+                        AccessTokenClaimField::TenantId => set_once!(tenant_id, "tenant_id"),
+                        AccessTokenClaimField::OrganizationId => {
+                            set_once!(organization_id, "organization_id");
+                        }
+                        AccessTokenClaimField::SessionFamilyId => {
+                            set_once!(session_family_id, "session_family_id");
+                        }
+                        AccessTokenClaimField::GrantKind => set_once!(grant_kind, "grant_kind"),
+                        AccessTokenClaimField::SessionVersion => {
+                            set_once!(session_version, "session_version");
+                        }
+                        AccessTokenClaimField::Actor => set_once!(actor, "actor"),
+                        AccessTokenClaimField::AuthTime => set_once!(auth_time, "auth_time"),
+                        AccessTokenClaimField::Amr => set_once!(amr, "amr"),
+                        AccessTokenClaimField::Acr => set_once!(acr, "acr"),
+                        AccessTokenClaimField::Cnf => set_once!(cnf, "cnf"),
+                        AccessTokenClaimField::ResourceType => {
+                            set_once!(resource_type, "resource_type");
+                        }
+                        AccessTokenClaimField::ResourceId => {
+                            set_once!(resource_id, "resource_id");
+                        }
+                        AccessTokenClaimField::CorrelationId => {
+                            set_once!(correlation_id, "correlation_id");
+                        }
+                        AccessTokenClaimField::Operation => set_once!(operation, "operation"),
+                        AccessTokenClaimField::Additional(name) => {
+                            additional.insert(name, map.next_value()?);
+                        }
+                    }
+                }
+
+                Ok(AccessTokenClaims {
+                    typ: typ.flatten(),
+                    sub: sub.ok_or_else(|| de::Error::missing_field("sub"))?,
+                    sid: sid.ok_or_else(|| de::Error::missing_field("sid"))?,
+                    roles: roles.ok_or_else(|| de::Error::missing_field("roles"))?,
+                    authorization_roles: authorization_roles.unwrap_or_default(),
+                    scope: scope.flatten(),
+                    legacy_scopes: legacy_scopes.flatten(),
+                    ctx: ctx.unwrap_or_default(),
+                    iss: iss.ok_or_else(|| de::Error::missing_field("iss"))?,
+                    aud: aud.ok_or_else(|| de::Error::missing_field("aud"))?,
+                    exp: exp.ok_or_else(|| de::Error::missing_field("exp"))?,
+                    iat: iat.ok_or_else(|| de::Error::missing_field("iat"))?,
+                    nbf: nbf.flatten(),
+                    purpose: purpose.flatten(),
+                    jti: jti.flatten(),
+                    tenant_id: tenant_id.flatten(),
+                    organization_id: organization_id.flatten(),
+                    session_family_id: session_family_id.flatten(),
+                    grant_kind: grant_kind.flatten(),
+                    session_version: session_version.flatten(),
+                    actor: actor.flatten(),
+                    auth_time: auth_time.flatten(),
+                    amr: amr.flatten(),
+                    acr: acr.flatten(),
+                    cnf: cnf.flatten(),
+                    resource_type: resource_type.flatten(),
+                    resource_id: resource_id.flatten(),
+                    correlation_id: correlation_id.flatten(),
+                    operation: operation.flatten(),
+                    additional,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(AccessTokenClaimsVisitor)
+    }
+}
+
+pub(crate) struct AccessTokenDecodeConfig<'a> {
+    pub(crate) decoding_key: &'a DecodingKey,
+    pub(crate) validation: &'a Validation,
     pub(crate) leeway_seconds: u64,
     pub(crate) purpose_policy: PurposePolicy,
     pub(crate) legacy_scope_claims: LegacyScopeClaims,
-    pub(crate) claim_requirements: ClaimRequirements,
+    pub(crate) claim_requirements: &'a ClaimRequirements,
     /// Key or certificate the host verified for this request, compared with
     /// `cnf` when [`ClaimRequirements::require_cnf`] is set.
-    pub(crate) presented_confirmation: Option<PresentedConfirmation>,
-    pub(crate) clock: Arc<dyn Clock>,
-    /// When set, algorithm is taken from the resolved key path instead.
-    pub(crate) allowed_algorithms: Vec<jsonwebtoken::Algorithm>,
+    pub(crate) presented_confirmation: Option<&'a PresentedConfirmation>,
+    pub(crate) clock: &'a dyn Clock,
 }
 
-impl AccessTokenDecodeConfig {
+impl<'a> AccessTokenDecodeConfig<'a> {
     pub(crate) fn for_service(
-        decoding_key: DecodingKey,
-        validation: Validation,
-        expected_kid: Option<String>,
+        decoding_key: &'a DecodingKey,
+        validation: &'a Validation,
+        claim_requirements: &'a ClaimRequirements,
         legacy_scope_claims: LegacyScopeClaims,
+        clock: &'a dyn Clock,
     ) -> Self {
-        let allowed_algorithms = validation.algorithms.clone();
         Self {
             decoding_key,
             validation,
-            expected_kid,
             leeway_seconds: 0,
             purpose_policy: PurposePolicy::RequireAccessToken,
             legacy_scope_claims,
-            claim_requirements: ClaimRequirements::default(),
+            claim_requirements,
             presented_confirmation: None,
-            clock: Arc::new(SystemClock),
-            allowed_algorithms,
+            clock,
         }
     }
 }
 
 pub(crate) fn decode_access_token_claims(
     token: &str,
-    config: &AccessTokenDecodeConfig,
+    header: &Header,
+    config: &AccessTokenDecodeConfig<'_>,
 ) -> AuthResult<DecodedAccessTokenClaims> {
-    let header = decode_header(token).map_err(|_| AuthError::InvalidAccessToken)?;
-    if !config.allowed_algorithms.contains(&header.alg)
-        && !config.validation.algorithms.contains(&header.alg)
-    {
+    if !config.validation.algorithms.contains(&header.alg) {
         return Err(AuthError::InvalidAccessToken);
     }
 
-    if let Some(expected_kid) = &config.expected_kid {
-        match header.kid.as_deref() {
-            Some(actual_kid) if actual_kid == expected_kid => {}
-            _ => return Err(AuthError::InvalidAccessToken),
-        }
-    }
+    // Callers pre-build `Validation` with `validate_exp = false` and
+    // `validate_nbf = false` so time checks use the injectable clock and
+    // consistent leeway without cloning `Validation` per request.
+    debug_assert!(!config.validation.validate_exp);
+    debug_assert!(!config.validation.validate_nbf);
 
-    let mut validation = config.validation.clone();
-    // Perform exp/nbf checks with the injectable clock so tests are deterministic
-    // and leeway is applied consistently.
-    validation.validate_exp = false;
-    validation.validate_nbf = false;
-
-    let token_data = decode::<AccessTokenClaims>(token, &config.decoding_key, &validation)
+    let token_data = decode::<AccessTokenClaims>(token, config.decoding_key, config.validation)
         .map_err(map_access_token_decode_error)?;
-    let claims = token_data.claims;
+    let mut claims = token_data.claims;
 
-    validate_time_claims(&claims, config)?;
+    let expires_at = validate_time_claims(&claims, config)?;
     validate_type_and_purpose(&claims, config.purpose_policy)?;
-    Uuid::parse_str(&claims.sid).map_err(|_| AuthError::InvalidAccessToken)?;
-    let scopes = parse_access_token_scopes(&claims, config.legacy_scope_claims)?;
+    let session_id = Uuid::parse_str(&claims.sid).map_err(|_| AuthError::InvalidAccessToken)?;
+    let scopes = parse_access_token_scopes(
+        claims.scope.as_deref(),
+        claims.legacy_scopes.take(),
+        config.legacy_scope_claims,
+    )?;
 
-    let metadata = claims_to_metadata(&claims);
+    let metadata = AccessTokenMetadata {
+        jti: claims.jti,
+        tenant_id: claims.tenant_id,
+        organization_id: claims.organization_id,
+        session_family_id: claims.session_family_id,
+        grant_kind: claims.grant_kind,
+        session_version: claims.session_version,
+        actor: claims.actor,
+        auth_time: claims.auth_time,
+        amr: claims.amr,
+        acr: claims.acr,
+        cnf: claims.cnf,
+        resource_type: claims.resource_type,
+        resource_id: claims.resource_id,
+        correlation_id: claims.correlation_id,
+        operation: claims.operation,
+        authorization_roles: claims.authorization_roles,
+        purpose: claims.purpose,
+        expires_at: Some(expires_at),
+        additional: claims.additional,
+    };
+
     config
         .claim_requirements
-        .validate_with_confirmation(&metadata, config.presented_confirmation.as_ref())
+        .validate_with_confirmation(&metadata, config.presented_confirmation)
         .map_err(|_| AuthError::InvalidAccessToken)?;
     // A caller that presents proof-of-possession material always gets the
     // binding checked when the token carries one, even without require_cnf.
-    if let Some(presented) = &config.presented_confirmation
+    // When require_cnf is set, validate_with_confirmation already ran the
+    // constant-time check above.
+    if !config.claim_requirements.require_cnf
+        && let Some(presented) = config.presented_confirmation
         && metadata.cnf.is_some()
     {
         metadata
@@ -205,27 +486,37 @@ pub(crate) fn decode_access_token_claims(
             .map_err(|_| AuthError::InvalidAccessToken)?;
     }
 
-    Ok(DecodedAccessTokenClaims { claims, scopes })
+    Ok(DecodedAccessTokenClaims {
+        user_id: claims.sub,
+        session_id,
+        roles: claims.roles,
+        scopes,
+        session: claims.ctx,
+        metadata,
+    })
 }
 
 pub(crate) struct DecodedAccessTokenClaims {
-    claims: AccessTokenClaims,
+    user_id: String,
+    session_id: Uuid,
+    roles: Vec<String>,
     scopes: Vec<String>,
+    session: SessionContext,
+    metadata: AccessTokenMetadata,
 }
 
 fn validate_time_claims(
     claims: &AccessTokenClaims,
-    config: &AccessTokenDecodeConfig,
-) -> AuthResult<()> {
+    config: &AccessTokenDecodeConfig<'_>,
+) -> AuthResult<OffsetDateTime> {
     // A successfully accepted token must retain a representable expiry in its
     // principal metadata; silently turning an out-of-range expiry into None
     // would lose that security boundary for downstream guards.
-    for timestamp in [Some(claims.exp), Some(claims.iat), claims.nbf]
-        .into_iter()
-        .flatten()
-    {
-        OffsetDateTime::from_unix_timestamp(timestamp)
-            .map_err(|_| AuthError::InvalidAccessToken)?;
+    let expires_at = OffsetDateTime::from_unix_timestamp(claims.exp)
+        .map_err(|_| AuthError::InvalidAccessToken)?;
+    OffsetDateTime::from_unix_timestamp(claims.iat).map_err(|_| AuthError::InvalidAccessToken)?;
+    if let Some(nbf) = claims.nbf {
+        OffsetDateTime::from_unix_timestamp(nbf).map_err(|_| AuthError::InvalidAccessToken)?;
     }
     let now = i128::from(config.clock.now().unix_timestamp());
     let leeway = i128::from(config.leeway_seconds);
@@ -238,7 +529,7 @@ fn validate_time_claims(
     {
         return Err(AuthError::InvalidAccessToken);
     }
-    Ok(())
+    Ok(expires_at)
 }
 
 fn validate_type_and_purpose(
@@ -259,31 +550,6 @@ fn validate_type_and_purpose(
         Ok(())
     } else {
         Err(AuthError::InvalidAccessToken)
-    }
-}
-
-pub(crate) fn claims_to_metadata(claims: &AccessTokenClaims) -> AccessTokenMetadata {
-    let expires_at = OffsetDateTime::from_unix_timestamp(claims.exp).ok();
-    AccessTokenMetadata {
-        jti: claims.jti.clone(),
-        tenant_id: claims.tenant_id.clone(),
-        organization_id: claims.organization_id.clone(),
-        session_family_id: claims.session_family_id.clone(),
-        grant_kind: claims.grant_kind,
-        session_version: claims.session_version.clone(),
-        actor: claims.actor.clone(),
-        auth_time: claims.auth_time,
-        amr: claims.amr.clone(),
-        acr: claims.acr.clone(),
-        cnf: claims.cnf.clone(),
-        resource_type: claims.resource_type.clone(),
-        resource_id: claims.resource_id.clone(),
-        correlation_id: claims.correlation_id.clone(),
-        operation: claims.operation.clone(),
-        authorization_roles: claims.authorization_roles.clone(),
-        purpose: claims.purpose.clone(),
-        expires_at,
-        additional: claims.additional.clone(),
     }
 }
 
@@ -314,15 +580,13 @@ where
 pub(crate) fn access_token_claims_to_user(
     decoded: DecodedAccessTokenClaims,
 ) -> AuthResult<AuthUser> {
-    let claims = decoded.claims;
-    let metadata = claims_to_metadata(&claims);
     Ok(AuthUser {
-        user_id: claims.sub,
-        session_id: Uuid::parse_str(&claims.sid).map_err(|_| AuthError::InvalidAccessToken)?,
-        roles: claims.roles,
+        user_id: decoded.user_id,
+        session_id: decoded.session_id,
+        roles: decoded.roles,
         scopes: decoded.scopes,
-        session: claims.ctx,
-        token_claims: metadata,
+        session: decoded.session,
+        token_claims: decoded.metadata,
     })
 }
 
@@ -346,15 +610,12 @@ pub(crate) fn issued_scope_claims(
 }
 
 fn parse_access_token_scopes(
-    claims: &AccessTokenClaims,
+    scope: Option<&str>,
+    legacy_scopes: Option<Vec<String>>,
     legacy_policy: LegacyScopeClaims,
 ) -> AuthResult<Vec<String>> {
-    let standard = claims
-        .scope
-        .as_deref()
-        .map(parse_standard_scope)
-        .transpose()?;
-    let legacy = match claims.legacy_scopes.as_deref() {
+    let standard = scope.map(parse_standard_scope).transpose()?;
+    let legacy = match legacy_scopes {
         None => None,
         Some(_) if legacy_policy == LegacyScopeClaims::Reject => {
             return Err(AuthError::InvalidAccessToken);
@@ -385,11 +646,11 @@ fn parse_standard_scope(value: &str) -> AuthResult<Vec<String>> {
     Ok(dedupe_stable(scopes))
 }
 
-fn parse_legacy_scopes(scopes: &[String]) -> AuthResult<Vec<String>> {
-    if !valid_scope_set(scopes) {
+fn parse_legacy_scopes(scopes: Vec<String>) -> AuthResult<Vec<String>> {
+    if !valid_scope_set(&scopes) {
         return Err(AuthError::InvalidAccessToken);
     }
-    Ok(dedupe_stable(scopes.to_vec()))
+    Ok(dedupe_stable(scopes))
 }
 
 fn canonical_scopes(scopes: &[String]) -> Vec<&str> {

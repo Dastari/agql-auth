@@ -60,15 +60,35 @@ pub(crate) fn checked_jwt_expiry(
 }
 
 /// Removes duplicates while keeping first-seen order.
-pub(crate) fn dedupe_stable(values: Vec<String>) -> Vec<String> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::with_capacity(values.len());
-    for value in values {
-        if seen.insert(value.clone()) {
-            out.push(value);
-        }
+pub(crate) fn dedupe_stable(mut values: Vec<String>) -> Vec<String> {
+    if values.len() <= 1 {
+        return values;
     }
-    out
+    if values.len() <= 16 {
+        let mut write = 0;
+        for read in 0..values.len() {
+            if !values[..write]
+                .iter()
+                .any(|existing| existing == &values[read])
+            {
+                if write != read {
+                    values.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        values.truncate(write);
+        return values;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(values.len());
+    let keep: Vec<bool> = values
+        .iter()
+        .map(|value| seen.insert(value.as_str()))
+        .collect();
+    drop(seen);
+    let mut keep_iter = keep.into_iter();
+    values.retain(|_| keep_iter.next().unwrap_or(false));
+    values
 }
 
 /// Parses an `Authorization` value, which must use the `Bearer` scheme.
@@ -103,7 +123,7 @@ pub(crate) fn strip_bearer_prefix_with_mode(
     }
 
     let token = rest.trim();
-    if token.is_empty() || token.split_whitespace().count() != 1 {
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
         return Err(AuthError::InvalidBearerToken);
     }
 
@@ -117,14 +137,14 @@ pub(crate) fn strip_bearer_prefix_with_mode(
 pub(crate) fn extract_connection_init_token(
     value: &JsonValue,
     bearer_mode: crate::token_decode::BearerParseMode,
-) -> AuthResult<String> {
+) -> AuthResult<&str> {
     let Some(object) = value.as_object() else {
         return Err(AuthError::MissingConnectionInitAuth);
     };
 
     for key in ["authorization", "Authorization"] {
         if let Some(raw) = object.get(key).and_then(JsonValue::as_str) {
-            return strip_bearer_prefix_with_mode(raw, bearer_mode).map(str::to_string);
+            return strip_bearer_prefix_with_mode(raw, bearer_mode);
         }
     }
     for key in ["access_token", "accessToken"] {
@@ -132,8 +152,7 @@ pub(crate) fn extract_connection_init_token(
             return strip_bearer_prefix_with_mode(
                 raw,
                 crate::token_decode::BearerParseMode::BearerOrRaw,
-            )
-            .map(str::to_string);
+            );
         }
     }
 
@@ -262,11 +281,13 @@ fn hash_opaque_token(token: &str) -> String {
     encode_hex(digest)
 }
 
-fn encode_hex(bytes: impl AsRef<[u8]>) -> String {
+pub(crate) fn encode_hex(bytes: impl AsRef<[u8]>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = bytes.as_ref();
     let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     out
 }

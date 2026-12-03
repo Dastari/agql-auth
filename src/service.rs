@@ -1090,7 +1090,11 @@ where
 
     /// Validates a local JWT access token and returns the authenticated user.
     pub fn authenticate_access_token(&self, token: &str) -> AuthResult<AuthUser> {
-        let claims = decode_access_token_claims(token, &self.access_token_decode_config(token)?)?;
+        let header =
+            jsonwebtoken::decode_header(token).map_err(|_| AuthError::InvalidAccessToken)?;
+        let requirements = ClaimRequirements::default();
+        let config = self.access_token_decode_config_for_header(&header, &requirements)?;
+        let claims = decode_access_token_claims(token, &header, &config)?;
         access_token_claims_to_user(claims)
     }
 
@@ -1099,10 +1103,10 @@ where
         token: &str,
         audience: &str,
     ) -> AuthResult<AuthUser> {
-        let mut config = self.access_token_decode_config(token)?;
-        config.validation = self.validation_for_audience(audience);
-        config.purpose_policy = PurposePolicy::RequireAccessToken;
-        config.claim_requirements = ClaimRequirements {
+        let header =
+            jsonwebtoken::decode_header(token).map_err(|_| AuthError::InvalidAccessToken)?;
+        let validation = self.validation_for_audience(audience);
+        let requirements = ClaimRequirements {
             require_jti: true,
             require_purpose: true,
             require_actor: true,
@@ -1113,7 +1117,10 @@ where
             require_operation_binding: true,
             ..ClaimRequirements::default()
         };
-        access_token_claims_to_user(decode_access_token_claims(token, &config)?)
+        let mut config = self.access_token_decode_config_for_header(&header, &requirements)?;
+        config.validation = &validation;
+        config.purpose_policy = PurposePolicy::RequireAccessToken;
+        access_token_claims_to_user(decode_access_token_claims(token, &header, &config)?)
     }
 
     /// Validates an `Authorization` value, which must use the `Bearer` scheme.
@@ -1793,7 +1800,8 @@ where
         Ok(())
     }
 
-    /// Injects an authenticated user into an `async-graphql` request when a token is present.
+    /// Injects `AuthUser`, `AuthPrincipal`, and `AuthRuntime` into an
+    /// `async-graphql` request when a token is present.
     ///
     /// Passing `None` leaves the request unauthenticated.
     pub async fn inject_http_auth(
@@ -1804,19 +1812,22 @@ where
         if let Some(raw) = bearer_or_token {
             let auth_user = self.authenticate_bearer(raw)?;
             request = request
-                .data(auth_user)
-                .data(AuthRuntime::new(self.scope_matcher()));
+                .data(AuthRuntime::new(self.scope_matcher()))
+                .data(AuthPrincipal::User(Box::new(auth_user.clone())))
+                .data(auth_user);
         }
 
         Ok(request)
     }
 
-    /// Authenticates an `async-graphql` WebSocket connection-init payload.
+    /// Authenticates an `async-graphql` WebSocket connection-init payload and
+    /// populates `AuthUser`, `AuthPrincipal`, and `AuthRuntime`.
     pub async fn authenticate_connection_init_value(&self, value: JsonValue) -> AuthResult<Data> {
         let token = extract_connection_init_token(&value, crate::BearerParseMode::RequireBearer)?;
-        let auth_user = self.authenticate_access_token(&token)?;
+        let auth_user = self.authenticate_access_token(token)?;
         let mut data = Data::default();
         data.insert(AuthRuntime::new(self.scope_matcher()));
+        data.insert(AuthPrincipal::User(Box::new(auth_user.clone())));
         data.insert(auth_user);
         Ok(data)
     }
@@ -2039,6 +2050,13 @@ where
     pub(super) fn local_jwt_decoding_key(&self, token: &str) -> AuthResult<&DecodingKey> {
         let header =
             jsonwebtoken::decode_header(token).map_err(|_| AuthError::InvalidAccessToken)?;
+        self.local_jwt_decoding_key_for_header(&header)
+    }
+
+    pub(super) fn local_jwt_decoding_key_for_header(
+        &self,
+        header: &Header,
+    ) -> AuthResult<&DecodingKey> {
         if header.alg != self.signing_algorithm {
             return Err(AuthError::InvalidAccessToken);
         }
@@ -2057,26 +2075,27 @@ where
             .ok_or(AuthError::InvalidAccessToken)
     }
 
-    pub(super) fn access_token_decode_config(
-        &self,
-        token: &str,
-    ) -> AuthResult<AccessTokenDecodeConfig> {
+    pub(super) fn access_token_decode_config_for_header<'a>(
+        &'a self,
+        header: &Header,
+        claim_requirements: &'a ClaimRequirements,
+    ) -> AuthResult<AccessTokenDecodeConfig<'a>> {
         // The key was selected by kid above, so the decode core does not pin
         // one kid again.
-        let mut config = AccessTokenDecodeConfig::for_service(
-            self.local_jwt_decoding_key(token)?.clone(),
-            self.validation.clone(),
-            None,
+        Ok(AccessTokenDecodeConfig::for_service(
+            self.local_jwt_decoding_key_for_header(header)?,
+            &self.validation,
+            claim_requirements,
             self.config.legacy_scope_claims,
-        );
-        config.clock = self.session_clock.clone();
-        Ok(config)
+            self.session_clock.as_ref(),
+        ))
     }
 
     fn validation_for_audience(&self, audience: &str) -> Validation {
         let mut validation = Validation::new(self.signing_algorithm);
-        // Expiry is checked against the session clock by each caller.
+        // Expiry and nbf are checked against the service's session clock by each caller.
         validation.validate_exp = false;
+        validation.validate_nbf = false;
         validation.set_issuer(std::slice::from_ref(&self.config.issuer));
         validation.set_audience(&[audience]);
         validation.required_spec_claims.extend(
@@ -3113,8 +3132,9 @@ impl JwtKeyMaterial {
         };
 
         let mut validation = Validation::new(algorithm);
-        // Expiry is checked against the service's session clock by each caller.
+        // Expiry and nbf are checked against the service's session clock by each caller.
         validation.validate_exp = false;
+        validation.validate_nbf = false;
         validation.set_issuer(std::slice::from_ref(&config.issuer));
         validation.set_audience(std::slice::from_ref(&config.audience));
         validation.required_spec_claims.extend(

@@ -276,7 +276,7 @@ async fn guards_admit_delegated_tokens_only_when_opted_in() {
     let response = schema
         .execute(
             Request::new("{ scope auth principalScope allRoles }")
-                .data(AuthPrincipal::User(user.clone()))
+                .data(AuthPrincipal::User(Box::new(user.clone())))
                 .data(user)
                 .data(AuthRuntime::new(Arc::new(ExactScopeMatch))),
         )

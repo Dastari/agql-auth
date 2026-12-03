@@ -244,7 +244,7 @@ fn key_resolver_returning_hmac_keys_requires_accept_hs256() {
     }
 
     let hs384 = Arc::new(FixedResolver(ResolvedKey {
-        decoding_key: DecodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+        decoding_key: Arc::new(DecodingKey::from_secret(TEST_HS256_SECRET.as_bytes())),
         algorithm: Algorithm::HS384,
         kid: None,
     }));
@@ -278,12 +278,14 @@ fn key_resolver_switching_to_hmac_at_request_time_is_refused() {
         fn resolve(&self, kid: Option<&str>) -> AuthResult<ResolvedKey> {
             Ok(match kid {
                 Some("hmac") => ResolvedKey {
-                    decoding_key: DecodingKey::from_secret(TEST_HS256_SECRET.as_bytes()),
+                    decoding_key: Arc::new(DecodingKey::from_secret(TEST_HS256_SECRET.as_bytes())),
                     algorithm: Algorithm::HS256,
                     kid: Some("hmac".into()),
                 },
                 _ => ResolvedKey {
-                    decoding_key: DecodingKey::from_rsa_pem(RSA_PUBLIC_KEY_A.as_bytes()).unwrap(),
+                    decoding_key: Arc::new(
+                        DecodingKey::from_rsa_pem(RSA_PUBLIC_KEY_A.as_bytes()).unwrap(),
+                    ),
                     algorithm: Algorithm::RS256,
                     kid: kid.map(str::to_string),
                 },

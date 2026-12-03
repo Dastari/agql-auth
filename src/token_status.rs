@@ -228,11 +228,7 @@ pub async fn revalidate_sensitive_principal(
         return Err(AuthError::Forbidden);
     }
     let current = resolved.principal();
-    if current
-        .reference()
-        .expires_at
-        .is_none_or(|expiry| expiry <= now)
-    {
+    if current.expires_at().is_none_or(|expiry| expiry <= now) {
         return Err(AuthError::AccessTokenExpired);
     }
     let mut narrowed = accepted.clone();

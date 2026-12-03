@@ -46,9 +46,10 @@ session context.
 ## Generic Principals
 
 `AuthUser` remains the user-session type. For code that can accept either user
-sessions or API/service tokens, use `AuthPrincipal`:
+sessions or API/service tokens, use `AuthPrincipal` (or the zero-clone borrowed
+`AuthPrincipalRef` via `principal_ref_from_ctx` / `principal_ref_from_ctx_opt`):
 
-- `AuthPrincipal::User(AuthUser)`
+- `AuthPrincipal::User(Box<AuthUser>)`
 - `AuthPrincipal::ApiToken(ApiTokenPrincipal)`
 
 `AuthPrincipal` exposes `subject()`, `roles()`, `scopes()`, scope helper

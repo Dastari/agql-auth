@@ -114,10 +114,13 @@ if rotating.needs_refresh() {
 }
 
 // Unknown kid: refresh at most once per cooldown, stampede-safe.
-if rotating.should_force_refresh_for_unknown_kid() && rotating.begin_forced_refresh() {
-    match fetch_jwks_over_https().await {
-        Ok(doc) => { let _ = rotating.replace_jwks(&doc); }
-        Err(_) => rotating.end_forced_refresh(),
+// Dropping the returned `ForcedRefreshGuard` clears the in-flight flag
+// automatically on error, cancellation, or invalid JWKS JSON.
+if rotating.should_force_refresh_for_unknown_kid() {
+    if let Some(guard) = rotating.begin_forced_refresh() {
+        if let Ok(doc) = fetch_jwks_over_https().await {
+            let _ = guard.replace_jwks(&doc);
+        }
     }
 }
 ```

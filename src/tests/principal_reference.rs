@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::prelude::*;
 
 fn user_principal(jti: &str, scopes: &[&str]) -> AuthPrincipal {
-    AuthPrincipal::User(AuthUser {
+    AuthPrincipal::from(AuthUser {
         user_id: "user-42".to_owned(),
         session_id: Uuid::from_u128(42),
         roles: vec!["editor".to_owned()],
