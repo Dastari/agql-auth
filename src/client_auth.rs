@@ -231,8 +231,9 @@ impl ClientJwtClaims {
                 "client JWT audience must not be empty when set".to_string(),
             ));
         }
-        let lifetime = self.lifetime.whole_seconds();
-        if !(1..=MAX_CLIENT_JWT_LIFETIME_SECONDS).contains(&lifetime) {
+        if self.lifetime < Duration::seconds(1)
+            || self.lifetime > Duration::seconds(MAX_CLIENT_JWT_LIFETIME_SECONDS)
+        {
             return Err(AuthError::InvalidConfiguration(
                 "client JWT lifetime must be at least one second and at most the supported maximum"
                     .to_string(),
@@ -246,7 +247,7 @@ impl ClientJwtClaims {
                     .to_string(),
             ));
         }
-        if lifetime - skew.whole_seconds() < 1 {
+        if self.lifetime.whole_seconds() - skew.whole_seconds() < 1 {
             return Err(AuthError::InvalidConfiguration(
                 "client JWT lifetime must exceed issued_at_skew by at least one second".to_string(),
             ));
@@ -358,6 +359,12 @@ impl ClientJwtSigner {
         default_audience: &str,
         include_jti: bool,
     ) -> AuthResult<String> {
+        let audience = self.claims.audience.as_deref().unwrap_or(default_audience);
+        if audience.trim().is_empty() {
+            return Err(AuthError::TokenCreation(
+                "client JWT audience must not be empty".to_string(),
+            ));
+        }
         let iat = now
             .unix_timestamp()
             .checked_sub(self.claims.issued_at_skew.whole_seconds())
@@ -373,7 +380,7 @@ impl ClientJwtSigner {
         let payload = ClientJwtPayload {
             iss: &self.claims.issuer,
             sub: &self.claims.subject,
-            aud: self.claims.audience.as_deref().unwrap_or(default_audience),
+            aud: audience,
             iat,
             nbf: self.claims.include_not_before.then_some(iat),
             exp,
@@ -396,6 +403,11 @@ pub(crate) fn validate_client_authentication(
     client_secret: Option<&str>,
     client_jwt: Option<&ClientJwtSigner>,
 ) -> AuthResult<()> {
+    if client_secret.is_some_and(str::is_empty) {
+        return Err(AuthError::InvalidConfiguration(format!(
+            "{prefix} client_secret must not be empty when set"
+        )));
+    }
     if client_secret.is_some() && client_jwt.is_some() {
         return Err(AuthError::InvalidConfiguration(format!(
             "{prefix} must not configure both client_secret and client_jwt"
