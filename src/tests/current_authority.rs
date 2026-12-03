@@ -202,7 +202,7 @@ async fn sensitive_revalidation_uses_current_grants_every_time_and_fails_closed(
         .login(&user.principal, "synthetic-password", metadata())
         .await
         .unwrap();
-    let accepted = AuthPrincipal::User(issued.user);
+    let accepted = AuthPrincipal::User(issued.user.clone());
     let now = OffsetDateTime::now_utc();
     let mut current = accepted.clone();
     if let AuthPrincipal::User(user) = &mut current {
@@ -279,7 +279,7 @@ async fn delegation_revalidation_checks_original_status_and_exact_parent_context
         .login(&user.principal, "synthetic-password", metadata())
         .await
         .unwrap();
-    let mut parent = issued.user;
+    let mut parent = issued.user.clone();
     parent.token_claims.session_version = Some("current-v1".into());
     parent.token_claims.tenant_id = Some("tenant-a".into());
     let mut delegated = parent.clone();
@@ -812,4 +812,314 @@ async fn current_session_proof_never_widens_any_grant_and_fails_closed_on_missin
                 .is_err()
         );
     }
+}
+
+#[tokio::test]
+async fn sensitive_revalidation_clamps_expiry_to_shorter_current_deadline() {
+    let (accepted, mut current, now) = ordinary_session_pair().await;
+    let tighter = now + time::Duration::minutes(2);
+    if let AuthPrincipal::User(user) = &mut current {
+        user.token_claims.expires_at = Some(tighter);
+    }
+    let resolver = CurrentSessionResolver {
+        current,
+        now,
+        wrong_reference: false,
+    };
+    let narrowed = revalidate_sensitive_principal(
+        &accepted,
+        &resolver,
+        &OriginalStatus(accepted.reference()),
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(narrowed.expires_at(), Some(tighter));
+
+    // API token expiry is also clamped to current's shorter deadline.
+    let api_token = ApiTokenPrincipal {
+        token_id: Uuid::new_v4(),
+        subject: "svc-clamp".into(),
+        principal_kind: ApiTokenPrincipalKind::service(),
+        scopes: vec!["records.read".into()],
+        audience: Some("api".into()),
+        resource_type: None,
+        resource_id: None,
+        expires_at: now + time::Duration::hours(2),
+    };
+    let mut tighter_api = api_token.clone();
+    tighter_api.expires_at = now + time::Duration::minutes(5);
+    let api_resolver = Resolver {
+        current: AuthPrincipal::ApiToken(tighter_api.clone()),
+        fail: false,
+    };
+    let narrowed_api = revalidate_sensitive_principal(
+        &AuthPrincipal::ApiToken(api_token),
+        &api_resolver,
+        &Status(Some(TokenStatus::Active)),
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(narrowed_api.expires_at(), Some(tighter_api.expires_at));
+}
+
+struct HierarchicalDelegationResolver {
+    parent: AuthPrincipal,
+    now: OffsetDateTime,
+    matcher: HierarchicalScopeMatch,
+}
+
+#[async_trait]
+impl CurrentPrincipalResolver for HierarchicalDelegationResolver {
+    async fn resolve(
+        &self,
+        reference: &PrincipalReference,
+    ) -> crate::AuthResult<ResolvedPrincipal> {
+        ResolvedPrincipal::new_with_scope_matcher(
+            reference.clone(),
+            self.parent.clone(),
+            self.now,
+            &self.matcher,
+        )
+    }
+}
+
+#[tokio::test]
+async fn sensitive_revalidation_supports_hierarchical_scope_matcher_without_widening() {
+    let (accepted, mut current, now) = ordinary_session_pair().await;
+    if let AuthPrincipal::User(user) = &mut current {
+        user.scopes = vec!["records.*".into()];
+    }
+    let resolver = CurrentSessionResolver {
+        current,
+        now,
+        wrong_reference: false,
+    };
+    // Exact matching wipes records.read when current holds records.*.
+    let exact = revalidate_sensitive_principal(
+        &accepted,
+        &resolver,
+        &OriginalStatus(accepted.reference()),
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(exact.scopes().is_empty());
+
+    // Hierarchical matching retains records.read without widening to records.*.
+    let matcher = HierarchicalScopeMatch::with_defaults();
+    let hierarchical = revalidate_sensitive_principal_with_scope_matcher(
+        &accepted,
+        &resolver,
+        &OriginalStatus(accepted.reference()),
+        now,
+        &matcher,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hierarchical.scopes(), ["records.read"]);
+
+    // Delegation with narrowed scope under wildcard parent also survives.
+    let AuthPrincipal::User(mut parent) = accepted.clone() else {
+        unreachable!()
+    };
+    parent.token_claims.session_version = Some("v1".into());
+    parent.scopes = vec!["records.*".into()];
+    let mut delegated = parent.clone();
+    delegated.scopes = vec!["records.read".into()];
+    delegated.token_claims.grant_kind = Some(AccessTokenGrantKind::SessionBoundDelegation);
+    delegated.token_claims.jti = Some("delegated-token".into());
+    let delegated_principal = AuthPrincipal::User(delegated);
+    let delegation_resolver = HierarchicalDelegationResolver {
+        parent: AuthPrincipal::User(parent),
+        now,
+        matcher: matcher.clone(),
+    };
+    let narrowed_delegation = revalidate_sensitive_principal_with_scope_matcher(
+        &delegated_principal,
+        &delegation_resolver,
+        &DelegationStatus(TokenStatus::Active),
+        now,
+        &matcher,
+    )
+    .await
+    .unwrap();
+    assert_eq!(narrowed_delegation.scopes(), ["records.read"]);
+}
+
+#[tokio::test]
+async fn sensitive_revalidation_returns_api_token_expired_for_expired_api_tokens() {
+    let now = OffsetDateTime::now_utc();
+    let token = ApiTokenPrincipal {
+        token_id: Uuid::new_v4(),
+        subject: "svc-expiry".into(),
+        principal_kind: ApiTokenPrincipalKind::service(),
+        scopes: vec!["read".into()],
+        audience: None,
+        resource_type: None,
+        resource_id: None,
+        expires_at: now + time::Duration::hours(1),
+    };
+    let accepted = AuthPrincipal::ApiToken(token.clone());
+    let resolver = Resolver {
+        current: accepted.clone(),
+        fail: false,
+    };
+
+    // Expired accepted API token.
+    let mut expired_accepted = token.clone();
+    expired_accepted.expires_at = now;
+    assert!(matches!(
+        revalidate_sensitive_principal(
+            &AuthPrincipal::ApiToken(expired_accepted),
+            &resolver,
+            &Status(Some(TokenStatus::Active)),
+            now,
+        )
+        .await,
+        Err(AuthError::ApiTokenExpired)
+    ));
+
+    // Checker reports Expired for API token.
+    assert!(matches!(
+        revalidate_sensitive_principal(
+            &accepted,
+            &resolver,
+            &Status(Some(TokenStatus::Expired)),
+            now,
+        )
+        .await,
+        Err(AuthError::ApiTokenExpired)
+    ));
+
+    // Current API token expired at resolver.
+    let mut expired_current = token;
+    expired_current.expires_at = now - time::Duration::seconds(1);
+    let expired_resolver = Resolver {
+        current: AuthPrincipal::ApiToken(expired_current),
+        fail: false,
+    };
+    assert!(matches!(
+        revalidate_sensitive_principal(
+            &accepted,
+            &expired_resolver,
+            &Status(Some(TokenStatus::Active)),
+            now,
+        )
+        .await,
+        Err(AuthError::ApiTokenExpired)
+    ));
+}
+
+#[tokio::test]
+async fn sensitive_revalidation_reconciles_assurance_mfa_and_organization_id() {
+    let (mut accepted, mut current, now) = ordinary_session_pair().await;
+    let auth_at = OffsetDateTime::from_unix_timestamp(now.unix_timestamp()).unwrap();
+    let assurance = SessionAssurance::new(
+        auth_at,
+        ["pwd", "otp"],
+        Some("urn:example:loa:2".into()),
+        Some("corp".into()),
+        MfaAcceptance::Satisfied,
+    )
+    .unwrap();
+    for principal in [&mut accepted, &mut current] {
+        let AuthPrincipal::User(user) = principal else {
+            unreachable!()
+        };
+        user.token_claims.organization_id = Some("org-1".into());
+        user.token_claims.auth_time = Some(assurance.auth_time());
+        user.token_claims.amr = Some(assurance.methods.clone());
+        user.token_claims.acr = assurance.acr.clone();
+        user.session = user.session.clone().with_assurance(assurance.clone());
+    }
+
+    // Mismatched organization_id fails closed.
+    let mut wrong_org = current.clone();
+    if let AuthPrincipal::User(user) = &mut wrong_org {
+        user.token_claims.organization_id = Some("org-2".into());
+    }
+    assert!(matches!(
+        revalidate_sensitive_principal(
+            &accepted,
+            &CurrentSessionResolver {
+                current: wrong_org,
+                now,
+                wrong_reference: false,
+            },
+            &OriginalStatus(accepted.reference()),
+            now,
+        )
+        .await,
+        Err(AuthError::Forbidden)
+    ));
+
+    // Downgraded MFA + dropped AMR method + dropped ACR on current take effect.
+    let mut downgraded = current.clone();
+    if let AuthPrincipal::User(user) = &mut downgraded {
+        let weaker = SessionAssurance::new(
+            auth_at,
+            ["pwd"],
+            None,
+            Some("corp".into()),
+            MfaAcceptance::Unsatisfied,
+        )
+        .unwrap();
+        user.token_claims.amr = Some(weaker.methods.clone());
+        user.token_claims.acr = None;
+        user.session = user.session.clone().with_assurance(weaker);
+    }
+    let narrowed = revalidate_sensitive_principal(
+        &accepted,
+        &CurrentSessionResolver {
+            current: downgraded,
+            now,
+            wrong_reference: false,
+        },
+        &OriginalStatus(accepted.reference()),
+        now,
+    )
+    .await
+    .unwrap();
+    let AuthPrincipal::User(narrowed_user) = narrowed else {
+        unreachable!()
+    };
+    assert!(!narrowed_user.session.mfa.satisfied);
+    assert_eq!(narrowed_user.token_claims.amr, Some(vec!["pwd".into()]));
+    assert_eq!(narrowed_user.token_claims.acr, None);
+    let narrowed_assurance = narrowed_user.session.assurance.as_ref().unwrap();
+    assert_eq!(narrowed_assurance.mfa, MfaAcceptance::Unsatisfied);
+    assert_eq!(narrowed_assurance.methods, vec!["pwd".to_string()]);
+    assert_eq!(narrowed_assurance.acr, None);
+
+    // Cleared assurance on current clears accepted assurance & MFA completely.
+    let mut cleared = current;
+    if let AuthPrincipal::User(user) = &mut cleared {
+        user.session.assurance = None;
+        user.session.mfa = MfaState::default();
+        user.token_claims.auth_time = None;
+        user.token_claims.amr = None;
+        user.token_claims.acr = None;
+    }
+    let cleared_result = revalidate_sensitive_principal(
+        &accepted,
+        &CurrentSessionResolver {
+            current: cleared,
+            now,
+            wrong_reference: false,
+        },
+        &OriginalStatus(accepted.reference()),
+        now,
+    )
+    .await
+    .unwrap();
+    let AuthPrincipal::User(cleared_user) = cleared_result else {
+        unreachable!()
+    };
+    assert!(cleared_user.session.assurance.is_none());
+    assert!(!cleared_user.session.mfa.satisfied);
+    assert_eq!(cleared_user.token_claims.auth_time, None);
+    assert_eq!(cleared_user.token_claims.amr, None);
+    assert_eq!(cleared_user.token_claims.acr, None);
 }

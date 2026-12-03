@@ -165,11 +165,11 @@ fn legacy_refresh_record_deserializes_without_assurance_and_recent_mfa_fails_clo
     assert!(record.authorization_roles.is_empty());
 
     let user = AuthUser {
-        user_id: record.user_id,
+        user_id: record.user_id.clone(),
         session_id: record.session_id,
         roles: vec![],
         scopes: vec![],
-        session: record.session,
+        session: record.session.clone(),
         token_claims: AccessTokenMetadata::default(),
     };
     let clock = FixedClock::new(OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap());
@@ -509,6 +509,178 @@ fn denial_debug_and_public_surface_do_not_expose_internal_detail() {
     let debug = format!("{denial:?}");
     assert!(!debug.contains(denial.internal_detail()));
     assert!(!debug.contains("secret-user"));
+}
+
+#[tokio::test]
+async fn step_up_with_subsecond_clock_satisfies_recent_mfa_and_policy_set() {
+    let refresh_store = MemoryRefreshTokenStore::default();
+    let user_store = MemoryUserStore::default();
+    let auth = test_auth_service(user_store.clone(), refresh_store)
+        .with_refresh_grant_authority(std::sync::Arc::new(AssuranceGrantAuthority));
+    user_store.insert(stored_user(
+        &auth,
+        "user-1",
+        "user@example.test",
+        "password123",
+    ));
+    let first = auth
+        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .await
+        .unwrap();
+
+    let whole_second = OffsetDateTime::from_unix_timestamp(1_700_000_555).unwrap();
+    let subsecond_now = whole_second.replace_nanosecond(123_456_789).unwrap();
+    let clock = FixedClock::new(subsecond_now);
+
+    let stepped = auth
+        .step_up_session(
+            &first.refresh_token,
+            StepUpAuthentication {
+                methods: vec!["otp".to_string()],
+                acr: Some("urn:example:loa:2".to_string()),
+                context: Some("local-totp".to_string()),
+            },
+            metadata(),
+            &clock,
+        )
+        .await
+        .unwrap();
+
+    let assurance = stepped.user.session.assurance.as_ref().unwrap();
+    assert_eq!(assurance.authenticated_at, whole_second);
+    assert_eq!(assurance.authenticated_at.nanosecond(), 0);
+    assert_eq!(
+        stepped.user.token_claims.auth_time,
+        Some(whole_second.unix_timestamp())
+    );
+
+    let decoded = auth
+        .authenticate_access_token(&stepped.access_token)
+        .unwrap();
+    assert!(SessionAssuranceStatus::from_user(Some(&decoded)).mfa_satisfied);
+
+    let mut strict_policy = policy(Duration::minutes(5));
+    strict_policy.clock_skew = Duration::ZERO;
+    strict_policy
+        .evaluate(&decoded, &clock)
+        .expect("subsecond clock step-up must satisfy RecentMfaPolicy::evaluate");
+
+    let policy_id = AssurancePolicyId::new("interactive.recent-auth").unwrap();
+    let requirement = AssuranceRequirement::new(policy_id.clone());
+    let mut policies = AssurancePolicySet::new();
+    policies.insert(policy_id, strict_policy);
+
+    let evaluation = policies.evaluate(&requirement, Some(&decoded), &clock);
+    assert!(evaluation.is_satisfied());
+    assert_eq!(evaluation.server_evaluation_time.get(), subsecond_now);
+    assert_eq!(evaluation.authenticated_at.unwrap().get(), whole_second);
+    assert_eq!(
+        evaluation.satisfied_until.unwrap().get(),
+        whole_second + Duration::minutes(5)
+    );
+
+    // Also verify SystemClock end-to-end.
+    let system_stepped = auth
+        .step_up_session(
+            &stepped.refresh_token,
+            StepUpAuthentication {
+                methods: vec!["otp".to_string()],
+                acr: Some("urn:example:loa:2".to_string()),
+                context: Some("local-totp".to_string()),
+            },
+            metadata(),
+            &SystemClock,
+        )
+        .await
+        .unwrap();
+    let system_decoded = auth
+        .authenticate_access_token(&system_stepped.access_token)
+        .unwrap();
+    assert!(
+        policy(Duration::minutes(5))
+            .evaluate(&system_decoded, &SystemClock)
+            .is_ok()
+    );
+    assert!(
+        policies
+            .evaluate(&requirement, Some(&system_decoded), &SystemClock)
+            .is_satisfied()
+    );
+}
+
+#[test]
+fn deserialized_subsecond_assurance_with_whole_second_auth_time_evaluates_cleanly() {
+    let whole_second = OffsetDateTime::from_unix_timestamp(1_700_000_555).unwrap();
+    let subsecond_auth = whole_second.replace_nanosecond(987_654_321).unwrap();
+    // Simulate a pre-existing token minted before SessionAssurance::new truncated subseconds.
+    let assurance = SessionAssurance {
+        authenticated_at: subsecond_auth,
+        methods: vec!["otp".to_string()],
+        acr: Some("urn:example:loa:2".to_string()),
+        context: Some("example-idp".to_string()),
+        mfa: MfaAcceptance::Satisfied,
+    };
+    assurance.validate().unwrap();
+
+    let user = user_with_assurance(assurance);
+    assert_eq!(
+        user.token_claims.auth_time,
+        Some(whole_second.unix_timestamp())
+    );
+    assert!(SessionAssuranceStatus::from_user(Some(&user)).mfa_satisfied);
+
+    let mut strict_policy = policy(Duration::minutes(5));
+    strict_policy.clock_skew = Duration::ZERO;
+    let clock = FixedClock::new(subsecond_auth);
+    assert!(strict_policy.evaluate(&user, &clock).is_ok());
+
+    let policy_id = AssurancePolicyId::new("legacy.subsecond").unwrap();
+    let requirement = AssuranceRequirement::new(policy_id.clone());
+    let mut policies = AssurancePolicySet::new();
+    policies.insert(policy_id, strict_policy.clone());
+    let evaluation = policies.evaluate(&requirement, Some(&user), &clock);
+    assert!(evaluation.is_satisfied());
+    assert_eq!(evaluation.authenticated_at.unwrap().get(), whole_second);
+    assert_eq!(
+        evaluation.satisfied_until.unwrap().get(),
+        whole_second + Duration::minutes(5)
+    );
+
+    // A whole-second mismatch between token auth_time and session assurance still fails closed.
+    let mut mismatched = user.clone();
+    mismatched.token_claims.auth_time = Some(whole_second.unix_timestamp() - 1);
+    assert_eq!(
+        strict_policy
+            .evaluate(&mismatched, &clock)
+            .unwrap_err()
+            .code(),
+        AssuranceDenialCode::AssuranceRequired
+    );
+
+    // Exact maximum-age boundary (whole-second auth_time + 5m) passes, 1ns later fails.
+    let exact_expiry = whole_second + Duration::minutes(5);
+    assert!(
+        strict_policy
+            .evaluate(&user, &FixedClock::new(exact_expiry))
+            .is_ok()
+    );
+    assert_eq!(
+        strict_policy
+            .evaluate(
+                &user,
+                &FixedClock::new(exact_expiry.replace_nanosecond(1).unwrap())
+            )
+            .unwrap_err()
+            .code(),
+        AssuranceDenialCode::AuthenticationTooOld
+    );
+
+    // Future auth_time beyond clock_skew still fails with InvalidAuthenticationTime.
+    let earlier = FixedClock::new(whole_second - Duration::seconds(1));
+    assert_eq!(
+        strict_policy.evaluate(&user, &earlier).unwrap_err().code(),
+        AssuranceDenialCode::InvalidAuthenticationTime
+    );
 }
 
 struct AssuranceGrantAuthority;

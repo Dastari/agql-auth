@@ -71,12 +71,13 @@ class ReleaseTests(unittest.TestCase):
             (self.root / "MIGRATION.md").write_text(f"# Migration\n\n## 0.19.0 to {version}: notes\n")
 
     def test_declared_breaking_release_passes_the_gate(self):
-        self.declare_release("0.20.0")
-        with contextlib.redirect_stdout(io.StringIO()):
-            release.check_breaking()
+        for version in ("0.20.0", "1.0.0"):
+            self.declare_release(version)
+            with contextlib.redirect_stdout(io.StringIO()):
+                release.check_breaking()
 
     def test_declared_breaking_release_requires_the_next_breaking_version(self):
-        for version in ("0.19.1", "0.21.0", "0.20.1", "1.0.0"):
+        for version in ("0.19.1", "0.21.0", "0.20.1", "1.0.1", "1.1.0", "2.0.0"):
             self.declare_release(version)
             with self.assertRaisesRegex(ValueError, "next breaking version"):
                 release.check_breaking()
@@ -90,9 +91,35 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "MIGRATION.md"):
             release.check_breaking()
 
+    def test_migration_heading_rejects_substring_collisions_and_prose(self):
+        self.declare_release("0.20.0", migration=False)
+        for bad_migration in (
+            "# Migration\n\n## 0.19.0 to 0.20.01: notes\n",
+            "# Migration\n\n## 0.19.0 to 0.20.0.1: notes\n",
+            "# Migration\n\n## 0.19.0 to 0.20.0-rc1: notes\n",
+            "# Migration\n\nUpgrade to 0.20.0 is documented elsewhere.\n",
+            "# Migration\n\n### 0.19.0 to 0.20.0: wrong heading level\n",
+            "# Migration\n\n## proto 0.20.0: not a version range\n",
+        ):
+            (self.root / "MIGRATION.md").write_text(bad_migration)
+            with self.assertRaisesRegex(ValueError, "MIGRATION.md"):
+                release.check_breaking()
+        for good_migration in (
+            "# Migration\n\n## 0.19.0 to 0.20.0: notes\n",
+            "# Migration\n\n## 0.19.0 to 0.20.0\n",
+            "# Migration\n\n## 0.19.0 to 0.20.0 (breaking)\n",
+        ):
+            (self.root / "MIGRATION.md").write_text(good_migration)
+            with contextlib.redirect_stdout(io.StringIO()):
+                release.check_breaking()
+
     def test_breaking_bump_rule(self):
         self.assertTrue(release.is_breaking_bump((0, 26, 0), (0, 27, 0)))
+        self.assertTrue(release.is_breaking_bump((0, 26, 0), (1, 0, 0)))
         self.assertTrue(release.is_breaking_bump((1, 4, 2), (2, 0, 0)))
+        self.assertFalse(release.is_breaking_bump((0, 26, 0), (1, 0, 1)))
+        self.assertFalse(release.is_breaking_bump((0, 26, 0), (1, 1, 0)))
+        self.assertFalse(release.is_breaking_bump((0, 26, 0), (2, 0, 0)))
         self.assertFalse(release.is_breaking_bump((1, 4, 2), (1, 5, 0)))
         self.assertFalse(release.is_breaking_bump((0, 26, 0), (0, 26, 1)))
 

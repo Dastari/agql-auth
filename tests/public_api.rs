@@ -109,21 +109,6 @@ impl RefreshTokenStore for Sessions {
         Ok(revoked)
     }
 
-    async fn touch_refresh_token(
-        &self,
-        token_id: Uuid,
-        used_at: OffsetDateTime,
-        ip_address: Option<String>,
-        user_agent: Option<String>,
-    ) -> AuthResult<()> {
-        if let Some(token) = self.0.lock().unwrap().get_mut(&token_id) {
-            token.last_used_at = Some(used_at);
-            token.ip_address = ip_address;
-            token.user_agent = user_agent;
-        }
-        Ok(())
-    }
-
     async fn rotate_refresh_token(
         &self,
         current_token_id: Uuid,
@@ -400,4 +385,38 @@ async fn password_reset_replace_and_consume_through_public_api() {
             .await,
         Err(AuthError::PasswordResetTokenReplayed)
     ));
+}
+
+#[test]
+fn auth_config_uses_jwt_signing_as_single_source_of_truth_and_zeroizes_on_drop() {
+    let mut config = AuthConfig::with_hs256_secret(SECRET);
+    let updated_secret = "updated-public-api-secret-at-least-32-bytes";
+    config.set_jwt_signing(JwtSigningConfig::Hs256 {
+        secret: updated_secret.to_string(),
+    });
+    assert!(matches!(
+        &config.jwt_signing,
+        JwtSigningConfig::Hs256 { secret } if secret == updated_secret
+    ));
+    let rendered = format!("{config:?}");
+    assert!(!rendered.contains("jwt_secret"));
+    assert!(!rendered.contains(SECRET));
+    assert!(!rendered.contains(updated_secret));
+
+    assert!(std::mem::needs_drop::<AuthConfig>());
+    assert!(std::mem::needs_drop::<JwtSigningConfig>());
+    assert!(std::mem::needs_drop::<AuthPayload>());
+    assert!(std::mem::needs_drop::<TotpSecret>());
+    assert!(std::mem::needs_drop::<TotpProvisioning>());
+    assert!(std::mem::needs_drop::<OAuthLoginState>());
+    assert!(std::mem::needs_drop::<IssuedApiToken>());
+    assert!(std::mem::needs_drop::<IssuedPurposeToken>());
+    assert!(std::mem::needs_drop::<PasswordResetToken>());
+    assert!(std::mem::needs_drop::<IssuedLoginChallenge>());
+    assert!(std::mem::needs_drop::<OidcAuthorizationRequest>());
+    assert!(std::mem::needs_drop::<OidcCallbackInput>());
+    assert!(std::mem::needs_drop::<StoredUser>());
+    assert!(std::mem::needs_drop::<StoredRefreshToken>());
+    assert!(std::mem::needs_drop::<StoredApiToken>());
+    assert!(std::mem::needs_drop::<StoredLoginChallenge>());
 }

@@ -359,6 +359,89 @@
         "exact_only_scope_patterns": ["payments.1*"]
       },
       "notes": "exact-only patterns follow the same whole-segment rule"
+    },
+    {
+      "id": 47,
+      "granted": ["tenant.*.admin.*"],
+      "required": "tenant.42.admin.delete",
+      "expected": true,
+      "notes": "interior and trailing wildcards combine in one grant"
+    },
+    {
+      "id": 48,
+      "granted": ["tenant.*.admin.*"],
+      "required": "tenant.42.admin.users.delete",
+      "expected": true,
+      "notes": "interior and trailing wildcards match multiple trailing segments in multi-segment mode"
+    },
+    {
+      "id": 49,
+      "granted": ["tenant.*.admin.*"],
+      "required": "tenant.42.admin.users.delete",
+      "expected": false,
+      "options": {
+        "wildcard_matches_multi_segment": false
+      },
+      "notes": "interior and trailing wildcards match only one trailing segment in single-segment mode"
+    },
+    {
+      "id": 50,
+      "granted": ["tenant.*.admin.*"],
+      "required": "tenant..admin.delete",
+      "expected": false,
+      "notes": "an interior wildcard in a trailing-wildcard pattern never matches an empty segment"
+    },
+    {
+      "id": 51,
+      "granted": ["tenant.*.admin.*"],
+      "required": "tenant.42.admin.",
+      "expected": false,
+      "notes": "a trailing wildcard after an interior wildcard never matches an empty segment"
+    },
+    {
+      "id": 52,
+      "granted": ["tenant.42.*"],
+      "required": "tenant.42.admin.delete",
+      "expected": false,
+      "options": {
+        "exact_only_scope_patterns": ["tenant.*.admin.*"]
+      },
+      "notes": "exact-only patterns with interior and trailing wildcards reject wildcard grants"
+    },
+    {
+      "id": 53,
+      "granted": ["platform.admin"],
+      "required": "tenant.42.admin.delete",
+      "expected": false,
+      "options": {
+        "super_scopes": ["platform.admin"],
+        "exact_only_scope_patterns": ["tenant.*.admin.*"]
+      },
+      "notes": "exact-only patterns with interior and trailing wildcards reject super-scopes"
+    },
+    {
+      "id": 54,
+      "granted": ["tenant.42.admin.delete"],
+      "required": "tenant.42.admin.delete",
+      "expected": true,
+      "options": {
+        "exact_only_scope_patterns": ["tenant.*.admin.*"]
+      },
+      "notes": "exact-only patterns with interior and trailing wildcards accept exact grants"
+    },
+    {
+      "id": 55,
+      "granted": ["inventory.item.*.delete"],
+      "required": "inventory.item..delete",
+      "expected": false,
+      "notes": "a middle wildcard never matches an empty segment"
+    },
+    {
+      "id": 56,
+      "granted": ["*.read"],
+      "required": ".read",
+      "expected": false,
+      "notes": "a leading single-segment wildcard never matches an empty segment"
     }
   ]
 }

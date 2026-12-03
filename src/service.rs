@@ -24,7 +24,9 @@ use crate::AuthResult;
 use crate::assurance::{
     MfaAcceptance, RefreshableTokenMetadata, SessionAssurance, StepUpAuthentication,
 };
-use crate::claims::{AccessTokenGrantKind, AccessTokenMetadata, ClaimRequirements};
+use crate::claims::{
+    AccessTokenGrantKind, AccessTokenMetadata, ClaimRequirements, PresentedConfirmation,
+};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{
     AuthConfig, AuthRateLimitPolicy, ClientMetadata, JwtSigningConfig,
@@ -191,7 +193,7 @@ where
     /// contract of [`AuthRateLimitStore`]. The clock controls only rate-limit
     /// windows, backoff, lockout, expiry, and retry-after calculations.
     pub fn new_with_rate_limit_store_and_clock<S>(
-        config: AuthConfig,
+        mut config: AuthConfig,
         user_store: Arc<U>,
         refresh_store: Arc<R>,
         rate_limit_store: Arc<S>,
@@ -202,6 +204,9 @@ where
     {
         config.validate()?;
         let jwt_keys = JwtKeyMaterial::from_config(&config)?;
+        // Parsed encoding/decoding keys are stored separately; scrub the raw
+        // secret/PEM copy from the retained config immediately.
+        config.jwt_signing.zeroize_secrets();
         let argon2 = config.password_hashing.argon2()?;
         let dummy_password_hash = dummy_password_hash(&config.password_hashing, &argon2)?;
         let rate_limit_store: Arc<dyn AuthRateLimitStore> = rate_limit_store;
@@ -637,10 +642,10 @@ where
         let session_id = Uuid::new_v4();
         let session_family_id = Uuid::new_v4();
         let auth_user = AuthUser {
-            user_id: user.id,
+            user_id: user.id.clone(),
             session_id,
-            roles: dedupe_stable(user.roles),
-            scopes: dedupe_stable(user.scopes),
+            roles: dedupe_stable(user.roles.clone()),
+            scopes: dedupe_stable(user.scopes.clone()),
             session: SessionContext::for_auth_method(AuthMethod::Password),
             token_claims: AccessTokenMetadata {
                 session_family_id: Some(session_family_id.to_string()),
@@ -969,7 +974,7 @@ where
             .as_ref()
             .and_then(|value| value.acr.clone());
         let auth_user = AuthUser {
-            user_id: user.id,
+            user_id: user.id.clone(),
             session_id: source.session_id,
             roles: dedupe_stable(roles),
             scopes: dedupe_stable(scopes),
@@ -1104,8 +1109,34 @@ where
     }
 
     /// Validates a local JWT access token and returns the authenticated user.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_access_token_with_confirmation`].
     pub fn authenticate_access_token(&self, token: &str) -> AuthResult<AuthUser> {
-        let claims = decode_access_token_claims(token, &self.access_token_decode_config(token)?)?;
+        self.authenticate_access_token_internal(token, None)
+    }
+
+    /// Validates a local JWT access token and checks its `cnf` binding against
+    /// the key or certificate thumbprint the host verified for this request.
+    ///
+    /// A token carrying `cnf` must match `presented` (constant-time compare).
+    /// A token without `cnf` is accepted.
+    pub fn authenticate_access_token_with_confirmation(
+        &self,
+        token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        self.authenticate_access_token_internal(token, Some(presented))
+    }
+
+    fn authenticate_access_token_internal(
+        &self,
+        token: &str,
+        presented: Option<&PresentedConfirmation>,
+    ) -> AuthResult<AuthUser> {
+        let mut config = self.access_token_decode_config(token)?;
+        config.presented_confirmation = presented.cloned();
+        let claims = decode_access_token_claims(token, &config)?;
         access_token_claims_to_user(claims)
     }
 
@@ -1113,10 +1144,12 @@ where
         &self,
         token: &str,
         audience: &str,
+        presented: Option<&PresentedConfirmation>,
     ) -> AuthResult<AuthUser> {
         let mut config = self.access_token_decode_config(token)?;
         config.validation = self.validation_for_audience(audience);
         config.purpose_policy = PurposePolicy::RequireAccessToken;
+        config.presented_confirmation = presented.cloned();
         config.claim_requirements = ClaimRequirements {
             require_jti: true,
             require_purpose: true,
@@ -1133,13 +1166,27 @@ where
 
     /// Validates an `Authorization` value, which must use the `Bearer` scheme.
     /// Use [`Self::authenticate_access_token`] for a bare token.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_bearer_with_confirmation`].
     pub fn authenticate_bearer(&self, bearer_or_token: &str) -> AuthResult<AuthUser> {
         let token = strip_bearer_prefix(bearer_or_token)?;
         self.authenticate_access_token(token)
     }
 
+    /// Validates an `Authorization` value (`Bearer` scheme) and verifies any
+    /// `cnf` binding against `presented`.
+    pub fn authenticate_bearer_with_confirmation(
+        &self,
+        bearer_or_token: &str,
+        presented: &PresentedConfirmation,
+    ) -> AuthResult<AuthUser> {
+        let token = strip_bearer_prefix(bearer_or_token)?;
+        self.authenticate_access_token_with_confirmation(token, presented)
+    }
+
     /// Validates a bearer for a login/session-management endpoint and rejects
-    /// sessionless or delegated access-token-only credentials.
+    /// sessionless, delegated, or actor-bearing impersonation credentials.
     pub fn authenticate_session_management_bearer(
         &self,
         bearer_or_token: &str,
@@ -1355,7 +1402,11 @@ where
     ///     .ok_or(AuthError::InvalidCredentials)?;
     /// if user.disabled { return Err(AuthError::UserDisabled); }
     /// auth.issue_verified_user_session_with_scopes(
-    ///     user.id, user.roles, user.scopes, AuthMethod::EmailCode, metadata,
+    ///     user.id.clone(),
+    ///     user.roles.clone(),
+    ///     user.scopes.clone(),
+    ///     AuthMethod::EmailCode,
+    ///     metadata,
     /// ).await
     /// # }
     /// ```
@@ -1622,15 +1673,10 @@ where
         };
         let source_reference = resolved.reference();
         if source_reference.kind != PrincipalReferenceKind::UserSession
+            || source_reference.actor_subject.is_some()
+            || source_user.require_session_management_eligible().is_err()
             || matches!(
                 source_reference.grant_kind,
-                Some(
-                    AccessTokenGrantKind::Sessionless
-                        | AccessTokenGrantKind::SessionBoundDelegation
-                )
-            )
-            || matches!(
-                source_user.token_claims.grant_kind,
                 Some(
                     AccessTokenGrantKind::Sessionless
                         | AccessTokenGrantKind::SessionBoundDelegation
@@ -1736,7 +1782,16 @@ where
                 .map_err(|_| AuthError::TokenCreation("invalid access-token expiry".to_string()))?;
 
         let jti = Uuid::new_v4().to_string();
-        let assurance = current.session.assurance.as_ref();
+        let mut session = current.session.clone();
+        if let Some(assurance) = session.assurance.as_ref() {
+            assurance
+                .validate()
+                .map_err(|error| AuthError::InvalidConfiguration(error.to_string()))?;
+            if assurance.mfa != crate::MfaAcceptance::Satisfied {
+                session.mfa = crate::MfaState::default();
+            }
+        }
+        let assurance = session.assurance.as_ref();
         let auth_time = assurance.map(SessionAssurance::auth_time);
         let amr = assurance.map(|value| value.methods.clone());
         let acr = assurance.and_then(|value| value.acr.clone());
@@ -1745,7 +1800,7 @@ where
             session_id: current.session_id,
             roles: request.roles,
             scopes: request.scopes,
-            session: current.session.clone(),
+            session,
             token_claims: AccessTokenMetadata {
                 jti: Some(jti),
                 tenant_id: current.token_claims.tenant_id.clone(),
@@ -1812,19 +1867,15 @@ where
         current: &AuthUser,
         request: &SessionBoundAccessTokenOnlyRequest,
     ) -> AuthResult<()> {
-        if request
-            .roles
-            .iter()
-            .any(|role| !current.roles.contains(role))
+        if current.require_session_management_eligible().is_err()
+            || request
+                .roles
+                .iter()
+                .any(|role| !current.roles.contains(role))
             || request
                 .scopes
                 .iter()
                 .any(|scope| !self.scope_matcher.has_scope(&current.scopes, scope))
-            || current
-                .token_claims
-                .actor
-                .as_ref()
-                .is_some_and(|actor| actor != &request.binding.actor)
             || current
                 .token_claims
                 .cnf
@@ -1840,6 +1891,11 @@ where
                 .resource_id
                 .as_ref()
                 .is_some_and(|resource_id| resource_id != &request.binding.resource_id)
+            || current
+                .token_claims
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation != &request.binding.operation)
         {
             return Err(AuthError::Forbidden);
         }
@@ -1848,14 +1904,32 @@ where
 
     /// Injects an authenticated user into an `async-graphql` request when a token is present.
     ///
-    /// Passing `None` leaves the request unauthenticated.
+    /// Passing `None` leaves the request unauthenticated. Tokens carrying a
+    /// `cnf` binding always fail closed here; use
+    /// [`Self::inject_http_auth_with_confirmation`].
     pub async fn inject_http_auth(
+        &self,
+        request: async_graphql::Request,
+        bearer_or_token: Option<&str>,
+    ) -> AuthResult<async_graphql::Request> {
+        self.inject_http_auth_with_confirmation(request, bearer_or_token, None)
+            .await
+    }
+
+    /// Like [`Self::inject_http_auth`], also checking any `cnf` binding against
+    /// `presented` when the host verified a client certificate or
+    /// proof-of-possession key for this request.
+    ///
+    /// Tokens carrying `cnf` always fail closed when `presented` is `None`.
+    pub async fn inject_http_auth_with_confirmation(
         &self,
         mut request: async_graphql::Request,
         bearer_or_token: Option<&str>,
+        presented: Option<&PresentedConfirmation>,
     ) -> AuthResult<async_graphql::Request> {
         if let Some(raw) = bearer_or_token {
-            let auth_user = self.authenticate_bearer(raw)?;
+            let token = strip_bearer_prefix(raw)?;
+            let auth_user = self.authenticate_access_token_internal(token, presented)?;
             request = request
                 .data(auth_user)
                 .data(AuthRuntime::new(self.scope_matcher()));
@@ -1865,9 +1939,23 @@ where
     }
 
     /// Authenticates an `async-graphql` WebSocket connection-init payload.
+    ///
+    /// Tokens carrying a `cnf` binding always fail closed here; use
+    /// [`Self::authenticate_connection_init_value_with_confirmation`].
     pub async fn authenticate_connection_init_value(&self, value: JsonValue) -> AuthResult<Data> {
+        self.authenticate_connection_init_value_with_confirmation(value, None)
+            .await
+    }
+
+    /// Authenticates an `async-graphql` WebSocket connection-init payload and
+    /// checks any `cnf` binding against `presented`.
+    pub async fn authenticate_connection_init_value_with_confirmation(
+        &self,
+        value: JsonValue,
+        presented: Option<&PresentedConfirmation>,
+    ) -> AuthResult<Data> {
         let token = extract_connection_init_token(&value, crate::BearerParseMode::RequireBearer)?;
-        let auth_user = self.authenticate_access_token(&token)?;
+        let auth_user = self.authenticate_access_token_internal(&token, presented)?;
         let mut data = Data::default();
         data.insert(AuthRuntime::new(self.scope_matcher()));
         data.insert(auth_user);
@@ -2120,12 +2208,9 @@ where
         &self,
         token: &str,
     ) -> AuthResult<AccessTokenDecodeConfig> {
-        // The key was selected by kid above, so the decode core does not pin
-        // one kid again.
         let mut config = AccessTokenDecodeConfig::for_service(
             self.local_jwt_decoding_key(token)?.clone(),
             self.validation.clone(),
-            None,
             self.config.legacy_scope_claims,
         );
         config.clock = self.session_clock.clone();
@@ -2871,7 +2956,17 @@ fn validate_access_token_only_request(
         request.ttl,
         &request.additional_claims,
         config,
-    )
+    )?;
+    if request
+        .cnf
+        .as_ref()
+        .is_some_and(|confirmation| !confirmation.is_valid())
+    {
+        return Err(AuthError::InvalidConfiguration(
+            "access-token-only confirmation must contain a valid non-empty binding".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_session_bound_access_token_only_request(
@@ -2880,6 +2975,7 @@ fn validate_session_bound_access_token_only_request(
 ) -> AuthResult<()> {
     validate_access_token_ttl_and_claims(request.ttl, &request.additional_claims, config)?;
     if request.reference.kind != crate::PrincipalReferenceKind::UserSession
+        || request.reference.actor_subject.is_some()
         || matches!(
             request.reference.grant_kind,
             Some(AccessTokenGrantKind::Sessionless | AccessTokenGrantKind::SessionBoundDelegation)
@@ -2895,10 +2991,11 @@ fn validate_session_bound_access_token_only_request(
     if request
         .cnf
         .as_ref()
-        .is_some_and(|confirmation| confirmation.x5t_s256.is_none() && confirmation.jkt.is_none())
+        .is_some_and(|confirmation| !confirmation.is_valid())
     {
         return Err(AuthError::InvalidConfiguration(
-            "session-bound access-token-only confirmation must contain a binding".to_string(),
+            "session-bound access-token-only confirmation must contain a valid non-empty binding"
+                .to_string(),
         ));
     }
     if !valid_delegation_binding_value(&request.binding.resource_type)
@@ -3076,11 +3173,13 @@ struct JwtKeyMaterial {
 
 impl JwtKeyMaterial {
     fn from_config(config: &AuthConfig) -> AuthResult<Self> {
-        let signing = effective_signing_config(config);
-        let algorithm = signing.algorithm();
+        let algorithm = match &config.jwt_signing {
+            JwtSigningConfig::Hs256 { .. } => Algorithm::HS256,
+            JwtSigningConfig::Rs256 { .. } => Algorithm::RS256,
+        };
         let mut previous_decoding_keys = Vec::new();
-        let (encoding_key, decoding_key, key_id, jwks) = match signing {
-            EffectiveJwtSigningConfig::Hs256 { secret } => {
+        let (encoding_key, decoding_key, key_id, jwks) = match &config.jwt_signing {
+            JwtSigningConfig::Hs256 { secret } => {
                 crate::keys::validate_hs256_secret(secret)?;
                 if !config.previous_verification_keys.is_empty() {
                     return Err(AuthError::InvalidConfiguration(
@@ -3095,7 +3194,7 @@ impl JwtKeyMaterial {
                     None,
                 )
             }
-            EffectiveJwtSigningConfig::Rs256 {
+            JwtSigningConfig::Rs256 {
                 private_key_pem,
                 public_key_pem,
                 key_id,
@@ -3114,13 +3213,14 @@ impl JwtKeyMaterial {
                     DecodingKey::from_rsa_pem(public_key_pem.as_bytes()).map_err(|_| {
                         AuthError::InvalidConfiguration("invalid RS256 public key PEM".to_string())
                     })?;
+                let current_jwk = rs256_jwk(&decoding_key, key_id)?;
                 validate_rs256_key_pair(&encoding_key, &decoding_key)?;
                 if config.previous_verification_keys.len() > MAX_PREVIOUS_VERIFICATION_KEYS {
                     return Err(AuthError::InvalidConfiguration(format!(
                         "at most {MAX_PREVIOUS_VERIFICATION_KEYS} previous verification keys are allowed"
                     )));
                 }
-                let mut jwk_entries = vec![rs256_jwk(&decoding_key, key_id)?];
+                let mut jwk_entries = vec![current_jwk];
                 for previous in &config.previous_verification_keys {
                     let previous_kid = previous.key_id();
                     if previous_kid.trim().is_empty()
@@ -3179,41 +3279,6 @@ impl JwtKeyMaterial {
     }
 }
 
-enum EffectiveJwtSigningConfig<'a> {
-    Hs256 {
-        secret: &'a str,
-    },
-    Rs256 {
-        private_key_pem: &'a str,
-        public_key_pem: &'a str,
-        key_id: &'a str,
-    },
-}
-
-impl EffectiveJwtSigningConfig<'_> {
-    fn algorithm(&self) -> Algorithm {
-        match self {
-            Self::Hs256 { .. } => Algorithm::HS256,
-            Self::Rs256 { .. } => Algorithm::RS256,
-        }
-    }
-}
-
-fn effective_signing_config(config: &AuthConfig) -> EffectiveJwtSigningConfig<'_> {
-    match &config.jwt_signing {
-        JwtSigningConfig::Hs256 { secret } => EffectiveJwtSigningConfig::Hs256 { secret },
-        JwtSigningConfig::Rs256 {
-            private_key_pem,
-            public_key_pem,
-            key_id,
-        } => EffectiveJwtSigningConfig::Rs256 {
-            private_key_pem,
-            public_key_pem,
-            key_id,
-        },
-    }
-}
-
 fn validate_rs256_key_pair(
     encoding_key: &EncodingKey,
     decoding_key: &DecodingKey,
@@ -3244,6 +3309,7 @@ fn rs256_jwk(decoding_key: &DecodingKey, key_id: &str) -> AuthResult<JsonValue> 
     let jsonwebtoken::jwk::AlgorithmParameters::RSA(rsa) = jwk.algorithm else {
         return Err(invalid());
     };
+    crate::keys::validate_rsa_modulus_b64(&rsa.n)?;
     Ok(json!({
         "kty": "RSA",
         "use": "sig",

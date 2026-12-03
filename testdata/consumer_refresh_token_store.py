@@ -201,16 +201,6 @@ elif op == "revoke_user":
             f"SELECT n FROM revoked_count;{psql_hold(pause)}COMMIT;"
         )
         result = int(rows[0])
-elif op == "touch":
-    sql = (f"UPDATE {table} SET last_used_at = {literal(stamp(request['used_at']))}, "
-           f"ip_address = {literal(request.get('ip_address'))}, user_agent = {literal(request.get('user_agent'))} "
-           f"WHERE id = {literal(request['id'])}")
-    if backend == "sqlite":
-        with sqlite_connection() as connection:
-            connection.execute(sql)
-    else:
-        psql(sql + ";")
-    result = True
 elif op == "rotate":
     token = request["replacement"]
     at = literal(stamp(request["rotated_at"]))
