@@ -65,6 +65,7 @@ fn purpose_bound_grant_requires_exact_boundary() {
     let principal = user_principal("jti", &["records:read"]);
     let grant = PurposeBoundGrantReference {
         grant_id: Uuid::from_u128(7),
+        principal_kind: PrincipalReferenceKind::UserSession,
         subject: "user-42".to_owned(),
         audience: "external-model".to_owned(),
         resource_type: "project".to_owned(),
@@ -80,11 +81,13 @@ fn purpose_bound_grant_requires_exact_boundary() {
     assert_eq!(
         grant.evaluate(
             &principal,
-            "external-model",
-            "project",
-            "project-7",
-            "data_egress",
-            "assistant_response",
+            PurposeGrantBoundary {
+                audience: "external-model",
+                resource_type: "project",
+                resource_id: "project-7",
+                action: "data_egress",
+                purpose: "assistant_response",
+            },
             now,
         ),
         PurposeGrantStatus::Active
@@ -92,11 +95,13 @@ fn purpose_bound_grant_requires_exact_boundary() {
     assert_eq!(
         grant.evaluate(
             &principal,
-            "external-model",
-            "project",
-            "project-7",
-            "data_egress",
-            "different-purpose",
+            PurposeGrantBoundary {
+                audience: "external-model",
+                resource_type: "project",
+                resource_id: "project-7",
+                action: "data_egress",
+                purpose: "different-purpose",
+            },
             now,
         ),
         PurposeGrantStatus::PurposeMismatch
@@ -164,6 +169,329 @@ fn authorization_invocation_does_not_replace_actor() {
         Some("correlation-1")
     );
     assert_eq!(decision.invocation.mechanism, "internal_service");
+}
+
+#[test]
+fn principal_reference_binds_organization_id_and_rejects_expired_principals() {
+    let now = OffsetDateTime::UNIX_EPOCH + Duration::minutes(10);
+    let mut user = user_principal("jti-org", &["records:read"]);
+    if let AuthPrincipal::User(u) = &mut user {
+        u.token_claims.organization_id = Some("org-1".to_owned());
+    }
+    let reference = user.reference();
+    assert_eq!(reference.organization_id.as_deref(), Some("org-1"));
+
+    let mut other_org = user.clone();
+    if let AuthPrincipal::User(u) = &mut other_org {
+        u.token_claims.organization_id = Some("org-2".to_owned());
+    }
+    assert!(!reference.matches(&other_org));
+    assert!(matches!(
+        ResolvedPrincipal::new(reference.clone(), other_org, now),
+        Err(AuthError::Forbidden)
+    ));
+
+    // Expired user principal.
+    let mut expired_user = user.clone();
+    if let AuthPrincipal::User(u) = &mut expired_user {
+        u.token_claims.expires_at = Some(now);
+    }
+    assert!(matches!(
+        ResolvedPrincipal::new(reference.clone(), expired_user, now),
+        Err(AuthError::AccessTokenExpired)
+    ));
+
+    // Expiry-less user principal.
+    let mut no_expiry_user = user;
+    if let AuthPrincipal::User(u) = &mut no_expiry_user {
+        u.token_claims.expires_at = None;
+    }
+    assert!(matches!(
+        ResolvedPrincipal::new(reference, no_expiry_user, now),
+        Err(AuthError::AccessTokenExpired)
+    ));
+
+    // Expired API token principal returns ApiTokenExpired.
+    let api_token = AuthPrincipal::ApiToken(ApiTokenPrincipal {
+        token_id: Uuid::from_u128(99),
+        subject: "svc-1".to_owned(),
+        principal_kind: ApiTokenPrincipalKind::service(),
+        scopes: vec!["records:read".to_owned()],
+        audience: Some("api".to_owned()),
+        resource_type: None,
+        resource_id: None,
+        expires_at: now,
+    });
+    assert!(matches!(
+        ResolvedPrincipal::new(api_token.reference(), api_token, now),
+        Err(AuthError::ApiTokenExpired)
+    ));
+}
+
+#[test]
+fn verified_active_user_session_rejects_invalid_ordinary_session_records() {
+    let now = OffsetDateTime::UNIX_EPOCH + Duration::minutes(10);
+    let base_user = || AuthUser {
+        user_id: "user-42".to_owned(),
+        session_id: Uuid::from_u128(42),
+        roles: vec!["editor".to_owned()],
+        scopes: vec!["records:read".to_owned()],
+        session: SessionContext::default(),
+        token_claims: AccessTokenMetadata {
+            tenant_id: Some("tenant-a".to_owned()),
+            organization_id: Some("org-a".to_owned()),
+            session_family_id: Some("family-a".to_owned()),
+            grant_kind: Some(AccessTokenGrantKind::UserSession),
+            expires_at: Some(now + Duration::hours(2)),
+            ..AccessTokenMetadata::default()
+        },
+    };
+    let valid_ref = AuthPrincipal::User(base_user()).reference();
+
+    // Baseline succeeds and clamps user.token_claims.expires_at to idle expiry.
+    let verified = VerifiedActiveUserSession::from_authoritative_record(
+        valid_ref.clone(),
+        base_user(),
+        "v1",
+        now + Duration::hours(1),
+        Some(now + Duration::minutes(15)),
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        verified.user().token_claims.expires_at,
+        Some(now + Duration::minutes(15))
+    );
+
+    // Non-ordinary grant_kind rejected.
+    for kind in [
+        AccessTokenGrantKind::Sessionless,
+        AccessTokenGrantKind::SessionBoundDelegation,
+    ] {
+        let mut bad = base_user();
+        bad.token_claims.grant_kind = Some(kind);
+        assert!(matches!(
+            VerifiedActiveUserSession::from_authoritative_record(
+                valid_ref.clone(),
+                bad,
+                "v1",
+                now + Duration::hours(1),
+                None,
+                now,
+            ),
+            Err(AuthError::Forbidden)
+        ));
+    }
+
+    // Actor-bearing user rejected.
+    let mut actor_user = base_user();
+    actor_user.token_claims.actor = Some(ActorIdentity {
+        sub: "impersonator".to_owned(),
+        amr: vec![],
+    });
+    assert!(matches!(
+        VerifiedActiveUserSession::from_authoritative_record(
+            valid_ref.clone(),
+            actor_user,
+            "v1",
+            now + Duration::hours(1),
+            None,
+            now,
+        ),
+        Err(AuthError::Forbidden)
+    ));
+
+    // Empty subject rejected.
+    let mut empty_sub = base_user();
+    empty_sub.user_id = "  ".to_owned();
+    assert!(matches!(
+        VerifiedActiveUserSession::from_authoritative_record(
+            AuthPrincipal::User(empty_sub.clone()).reference(),
+            empty_sub,
+            "v1",
+            now + Duration::hours(1),
+            None,
+            now,
+        ),
+        Err(AuthError::Forbidden)
+    ));
+
+    // Missing or empty session_family_id rejected.
+    for fam in [None, Some(" ".to_owned())] {
+        let mut no_fam = base_user();
+        no_fam.token_claims.session_family_id = fam;
+        assert!(matches!(
+            VerifiedActiveUserSession::from_authoritative_record(
+                AuthPrincipal::User(no_fam.clone()).reference(),
+                no_fam,
+                "v1",
+                now + Duration::hours(1),
+                None,
+                now,
+            ),
+            Err(AuthError::Forbidden)
+        ));
+    }
+
+    // Conflicting user.token_claims.session_version rejected.
+    let mut conflicting_ver = base_user();
+    conflicting_ver.token_claims.session_version = Some("v-other".to_owned());
+    assert!(matches!(
+        VerifiedActiveUserSession::from_authoritative_record(
+            valid_ref.clone(),
+            conflicting_ver,
+            "v1",
+            now + Duration::hours(1),
+            None,
+            now,
+        ),
+        Err(AuthError::Forbidden)
+    ));
+
+    // Mismatched organization_id rejected.
+    let mut wrong_org = base_user();
+    wrong_org.token_claims.organization_id = Some("org-b".to_owned());
+    assert!(matches!(
+        VerifiedActiveUserSession::from_authoritative_record(
+            valid_ref,
+            wrong_org,
+            "v1",
+            now + Duration::hours(1),
+            None,
+            now,
+        ),
+        Err(AuthError::Forbidden)
+    ));
+}
+
+#[test]
+fn purpose_bound_grant_fails_closed_on_revocation_empty_boundaries_and_principal_kind() {
+    let now = OffsetDateTime::UNIX_EPOCH + Duration::minutes(10);
+    let user = user_principal("jti", &["records:read"]);
+    let api_token_same_subject = AuthPrincipal::ApiToken(ApiTokenPrincipal {
+        token_id: Uuid::from_u128(11),
+        subject: "user-42".to_owned(),
+        principal_kind: ApiTokenPrincipalKind::service(),
+        scopes: vec!["records:read".to_owned()],
+        audience: Some("external-model".to_owned()),
+        resource_type: Some("project".to_owned()),
+        resource_id: Some("project-7".to_owned()),
+        expires_at: now + Duration::hours(1),
+    });
+    let boundary = PurposeGrantBoundary {
+        audience: "external-model",
+        resource_type: "project",
+        resource_id: "project-7",
+        action: "data_egress",
+        purpose: "assistant_response",
+    };
+    let grant = PurposeBoundGrantReference {
+        grant_id: Uuid::from_u128(7),
+        principal_kind: PrincipalReferenceKind::UserSession,
+        subject: "user-42".to_owned(),
+        audience: "external-model".to_owned(),
+        resource_type: "project".to_owned(),
+        resource_id: "project-7".to_owned(),
+        action: "data_egress".to_owned(),
+        purpose: "assistant_response".to_owned(),
+        granted_at: now - Duration::minutes(1),
+        expires_at: now + Duration::minutes(1),
+        revoked_at: None,
+        assurance_ref: None,
+    };
+
+    // Revoked grant with future timestamp (clock skew) still fails closed.
+    let mut revoked = grant.clone();
+    revoked.revoked_at = Some(now + Duration::seconds(5));
+    assert_eq!(
+        revoked.evaluate(&user, boundary, now),
+        PurposeGrantStatus::Revoked
+    );
+
+    // API token with matching subject string cannot satisfy a user's grant.
+    assert_eq!(
+        grant.evaluate(&api_token_same_subject, boundary, now),
+        PurposeGrantStatus::SubjectMismatch
+    );
+
+    // API token grant requires matching ApiToken principal_kind.
+    let mut api_grant = grant.clone();
+    api_grant.principal_kind = PrincipalReferenceKind::ApiToken {
+        principal_kind: "service".to_owned(),
+    };
+    assert_eq!(
+        api_grant.evaluate(&api_token_same_subject, boundary, now),
+        PurposeGrantStatus::Active
+    );
+    assert_eq!(
+        api_grant.evaluate(&user, boundary, now),
+        PurposeGrantStatus::SubjectMismatch
+    );
+    let mut other_kind_grant = api_grant.clone();
+    other_kind_grant.principal_kind = PrincipalReferenceKind::ApiToken {
+        principal_kind: "integration".to_owned(),
+    };
+    assert_eq!(
+        other_kind_grant.evaluate(&api_token_same_subject, boundary, now),
+        PurposeGrantStatus::SubjectMismatch
+    );
+
+    // Empty / whitespace boundary values fail closed even if both sides are blank.
+    let mut blank_audience = grant.clone();
+    blank_audience.audience = "  ".to_owned();
+    assert_eq!(
+        blank_audience.evaluate(
+            &user,
+            PurposeGrantBoundary {
+                audience: "  ",
+                ..boundary
+            },
+            now,
+        ),
+        PurposeGrantStatus::AudienceMismatch
+    );
+
+    let mut blank_resource = grant.clone();
+    blank_resource.resource_id = String::new();
+    assert_eq!(
+        blank_resource.evaluate(
+            &user,
+            PurposeGrantBoundary {
+                resource_id: "",
+                ..boundary
+            },
+            now,
+        ),
+        PurposeGrantStatus::ResourceMismatch
+    );
+
+    let mut blank_action = grant.clone();
+    blank_action.action = "\t".to_owned();
+    assert_eq!(
+        blank_action.evaluate(
+            &user,
+            PurposeGrantBoundary {
+                action: "\t",
+                ..boundary
+            },
+            now,
+        ),
+        PurposeGrantStatus::ActionMismatch
+    );
+
+    let mut blank_purpose = grant.clone();
+    blank_purpose.purpose = String::new();
+    assert_eq!(
+        blank_purpose.evaluate(
+            &user,
+            PurposeGrantBoundary {
+                purpose: "",
+                ..boundary
+            },
+            now,
+        ),
+        PurposeGrantStatus::PurposeMismatch
+    );
 }
 
 #[test]

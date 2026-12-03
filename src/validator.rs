@@ -383,7 +383,7 @@ impl AccessTokenValidator {
     }
 
     /// Validates a bearer for a login/session-management endpoint and rejects
-    /// sessionless or delegated access-token-only credentials.
+    /// sessionless, delegated, or actor-bearing impersonation credentials.
     pub fn authenticate_session_management_bearer(
         &self,
         bearer_or_token: &str,

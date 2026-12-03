@@ -87,7 +87,9 @@ pub use crate::principal_reference::{
     PrincipalReference, PrincipalReferenceKind, ResolvedPrincipal, VerifiedActiveUserSession,
     VerifiedActiveUserSessionResolver,
 };
-pub use crate::purpose_grant::{PurposeBoundGrantReference, PurposeGrantStatus};
+pub use crate::purpose_grant::{
+    PurposeBoundGrantReference, PurposeGrantBoundary, PurposeGrantStatus,
+};
 pub use crate::role_scope::{
     ROLE_SCOPE_CATALOGUE_PURPOSE, RoleScopeCatalogue, RoleScopeCatalogueClaims,
     RoleScopeCatalogueValidationOptions, RoleScopeDefinition, RoleScopeExpansion,
@@ -114,6 +116,7 @@ pub use crate::token_decode::{
 pub use crate::token_status::{
     AlwaysActiveTokenStatus, ReauthorizationPolicy, StatusCheckFailureMode, TokenStatus,
     TokenStatusChecker, TokenStatusRequest, revalidate_sensitive_principal,
+    revalidate_sensitive_principal_with_scope_matcher,
 };
 pub use crate::validator::{AccessTokenValidator, AccessTokenValidatorBuilder};
 
