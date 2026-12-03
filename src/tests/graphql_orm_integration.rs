@@ -11,10 +11,9 @@ use serde_json::json;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::{
-    MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata, stored_user,
-    test_auth_service,
-};
+use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET};
+#[cfg(feature = "password")]
+use super::{metadata, stored_user, test_auth_service};
 use crate::*;
 
 fn make_user(user_id: &str) -> AuthUser {
@@ -54,6 +53,7 @@ fn make_api_token(subject: &str) -> ApiTokenPrincipal {
 // 1. Verified JWT issuer/audience on AccessTokenMetadata & PrincipalReference
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "password")]
 #[tokio::test]
 async fn local_issuance_and_jwt_decode_retain_verified_issuer_and_audience() {
     let users = MemoryUserStore::default();
@@ -737,6 +737,7 @@ async fn strict_context_and_guards_reject_conflicting_and_opposite_class_layers(
     assert_eq!(error_code(&resp).as_deref(), Some("FORBIDDEN"));
 }
 
+#[cfg(feature = "password")]
 #[tokio::test]
 async fn auth_service_helpers_produce_strict_context_compatible_principals() {
     let users = MemoryUserStore::default();

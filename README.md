@@ -48,6 +48,26 @@ Pin the immutable annotated release tag (`tag = "v<version>"`) and record the
 matching commit from the release manifest (`v<version>.json`); see the
 [release process](docs/release-process.md#release-identities).
 
+## Cargo features
+
+All optional features are enabled in `default` (`graphql`, `password`, `totp`, `oidc`, `oauth2`, `api-tokens`), so existing hosts keep the full batteries-included surface unchanged.
+
+Minimal consumers such as stateless JWT resource servers can disable default features to compile only the core JWT validation, keys, claims, scopes, assurance, role-scope, decision, principal-reference, and token-status modules:
+
+```toml
+[dependencies]
+agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.27.1", default-features = false }
+```
+
+| Feature | Enables | Optional dependencies |
+| --- | --- | --- |
+| `graphql` | `async-graphql` guards, context helpers, `ErrorExtensions`, `inject_http_auth`, `authenticate_connection_init_value` | `async-graphql` (`default-features = false`) |
+| `password` | Argon2 password hashing, `PasswordWorkPool`, `PasswordHashingConfig`, password login, login challenges | `argon2`, `futures-channel` |
+| `totp` | RFC 6238 TOTP secret generation, provisioning URIs, replay-checked verification | `sha1`, `hmac`, `data-encoding`, `percent-encoding` |
+| `oidc` | OIDC discovery, JWKS caching, ID-token validation, Microsoft Entra ID helpers, `client_auth` | `percent-encoding` |
+| `oauth2` | OAuth 2.0 authorization-code + PKCE + userinfo providers without OIDC, `client_auth` | `percent-encoding` |
+| `api-tokens` | `ApiTokenService`, `ApiTokenStore`, `CombinedAuth` | none |
+
 ## GraphQL features
 
 Auth 0.24 contributes no async-graphql default or named features. Hosts enable

@@ -139,6 +139,7 @@ fn client() -> ClientMetadata {
         .with_user_agent("public-api-test")
 }
 
+#[cfg(feature = "password")]
 fn setup() -> (AuthService<Users, Sessions>, Users, Sessions) {
     let users = Users::default();
     let sessions = Sessions::default();
@@ -160,6 +161,49 @@ fn setup() -> (AuthService<Users, Sessions>, Users, Sessions) {
     (auth, users, sessions)
 }
 
+#[tokio::test]
+async fn verified_session_tokens_validate_in_the_service_and_a_resource_server() {
+    let auth = AuthService::new(
+        AuthConfig::new(SECRET),
+        Arc::new(Users::default()),
+        Arc::new(Sessions::default()),
+    )
+    .unwrap();
+    let payload = auth
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_roles(["member"])
+                .with_scopes(["orders.read"])
+                .with_client_metadata(client()),
+        )
+        .await
+        .unwrap();
+
+    let user = auth
+        .authenticate_bearer(&format!("Bearer {}", payload.access_token))
+        .unwrap();
+    assert_eq!(user.user_id, "user-1");
+    assert!(user.scopes.iter().any(|s| s == "orders.read"));
+
+    let validator = AccessTokenValidator::builder()
+        .issuer("agql-auth")
+        .audience("agql-auth-clients")
+        .hs256_secret(SECRET)
+        .accept_hs256(true)
+        .build()
+        .unwrap();
+    let validated = validator
+        .authenticate_bearer(&format!("Bearer {}", payload.access_token))
+        .unwrap();
+    assert_eq!(validated.user_id, "user-1");
+    assert!(
+        validator
+            .authenticate_bearer(&payload.access_token)
+            .is_err()
+    );
+}
+
+#[cfg(feature = "password")]
 #[tokio::test]
 async fn login_tokens_validate_in_the_service_and_a_resource_server() {
     let (auth, _users, _sessions) = setup();
@@ -193,6 +237,7 @@ async fn login_tokens_validate_in_the_service_and_a_resource_server() {
     );
 }
 
+#[cfg(feature = "password")]
 #[tokio::test]
 async fn wrong_passwords_and_unknown_users_are_indistinguishable() {
     let (auth, _users, sessions) = setup();
@@ -210,6 +255,7 @@ async fn wrong_passwords_and_unknown_users_are_indistinguishable() {
     assert_eq!(sessions.live_count(), 0);
 }
 
+#[cfg(feature = "password")]
 #[tokio::test]
 async fn refresh_rotation_replay_and_sign_out_everywhere() {
     let (auth, _users, sessions) = setup();
@@ -246,6 +292,7 @@ async fn refresh_rotation_replay_and_sign_out_everywhere() {
     assert!(auth.refresh(&a.refresh_token, client()).await.is_err());
 }
 
+#[cfg(feature = "password")]
 #[tokio::test]
 async fn disabled_users_cannot_refresh() {
     let (auth, users, _sessions) = setup();
@@ -267,8 +314,11 @@ fn errors_display_only_public_messages() {
     let shown = error.to_string();
     assert!(!shown.contains("hunter2"), "Display leaked: {shown}");
     assert_eq!(error.public_code(), "AUTH_SERVICE_UNAVAILABLE");
-    let graphql: async_graphql::Error = error.into();
-    assert!(!graphql.message.contains("hunter2"));
+    #[cfg(feature = "graphql")]
+    {
+        let graphql: async_graphql::Error = error.into();
+        assert!(!graphql.message.contains("hunter2"));
+    }
 }
 
 #[test]
@@ -288,20 +338,24 @@ fn graphql_orm_integration_exports_are_available_through_public_api() {
 
     // Public type/function surface check for strict context helpers, deadline
     // revalidation, verified_assurance, and catalogue verification.
-    let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<AuthPrincipal> =
-        principal_from_ctx_strict;
-    let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<Option<AuthPrincipal>> =
-        principal_from_ctx_strict_opt;
-    let _: for<'a, 'b> fn(
-        &'a async_graphql::Context<'b>,
-    ) -> async_graphql::Result<AuthPrincipalRef<'a>> = principal_ref_from_ctx_strict;
-    let _: for<'a, 'b> fn(
-        &'a async_graphql::Context<'b>,
-    ) -> async_graphql::Result<Option<AuthPrincipalRef<'a>>> = principal_ref_from_ctx_strict_opt;
-    let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<AuthUser> =
-        auth_user_from_ctx_strict;
-    let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<Option<AuthUser>> =
-        auth_user_from_ctx_strict_opt;
+    #[cfg(feature = "graphql")]
+    {
+        let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<AuthPrincipal> =
+            principal_from_ctx_strict;
+        let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<Option<AuthPrincipal>> =
+            principal_from_ctx_strict_opt;
+        let _: for<'a, 'b> fn(
+            &'a async_graphql::Context<'b>,
+        ) -> async_graphql::Result<AuthPrincipalRef<'a>> = principal_ref_from_ctx_strict;
+        let _: for<'a, 'b> fn(
+            &'a async_graphql::Context<'b>,
+        ) -> async_graphql::Result<Option<AuthPrincipalRef<'a>>> =
+            principal_ref_from_ctx_strict_opt;
+        let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<AuthUser> =
+            auth_user_from_ctx_strict;
+        let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<Option<AuthUser>> =
+            auth_user_from_ctx_strict_opt;
+    }
     let _: fn(&AuthUser) -> Option<&SessionAssurance> = AuthUser::verified_assurance;
     let _: fn(&AuthPrincipal) -> Option<&str> = AuthPrincipal::issuer;
     let _: fn(&AuthPrincipal) -> Option<&str> = AuthPrincipal::audience;
@@ -424,7 +478,12 @@ impl agql_auth::stores::PasswordResetTokenStore for PasswordResets {
 
 #[tokio::test]
 async fn password_reset_replace_and_consume_through_public_api() {
-    let (auth, _users, _sessions) = setup();
+    let auth = AuthService::new(
+        AuthConfig::new(SECRET),
+        Arc::new(Users::default()),
+        Arc::new(Sessions::default()),
+    )
+    .unwrap();
     let resets = PasswordResets::default();
 
     let first = auth
@@ -456,11 +515,17 @@ async fn password_reset_replace_and_consume_through_public_api() {
 #[test]
 fn auth_config_uses_jwt_signing_as_single_source_of_truth_and_zeroizes_on_drop() {
     use agql_auth::config::JwtSigningConfig;
+    #[cfg(feature = "oidc")]
+    use agql_auth::models::OidcAuthorizationRequest;
+    #[cfg(feature = "api-tokens")]
+    use agql_auth::models::{IssuedApiToken, StoredApiToken};
     use agql_auth::models::{
-        IssuedApiToken, IssuedLoginChallenge, IssuedPurposeToken, OAuthCallbackInput,
-        OAuthLoginState, OidcAuthorizationRequest, PasswordResetToken, StoredApiToken,
-        StoredLoginChallenge, TotpProvisioning, TotpSecret,
+        IssuedLoginChallenge, IssuedPurposeToken, PasswordResetToken, StoredLoginChallenge,
     };
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
+    use agql_auth::models::{OAuthCallbackInput, OAuthLoginState};
+    #[cfg(feature = "totp")]
+    use agql_auth::models::{TotpProvisioning, TotpSecret};
 
     let mut config = AuthConfig::with_hs256_secret(SECRET);
     let updated_secret = "updated-public-api-secret-at-least-32-bytes";
@@ -479,33 +544,52 @@ fn auth_config_uses_jwt_signing_as_single_source_of_truth_and_zeroizes_on_drop()
     assert!(std::mem::needs_drop::<AuthConfig>());
     assert!(std::mem::needs_drop::<JwtSigningConfig>());
     assert!(std::mem::needs_drop::<AuthPayload>());
-    assert!(std::mem::needs_drop::<TotpSecret>());
-    assert!(std::mem::needs_drop::<TotpProvisioning>());
-    assert!(std::mem::needs_drop::<OAuthLoginState>());
-    assert!(std::mem::needs_drop::<IssuedApiToken>());
+    #[cfg(feature = "totp")]
+    {
+        assert!(std::mem::needs_drop::<TotpSecret>());
+        assert!(std::mem::needs_drop::<TotpProvisioning>());
+    }
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
+    {
+        assert!(std::mem::needs_drop::<OAuthLoginState>());
+        assert!(std::mem::needs_drop::<OAuthCallbackInput>());
+    }
+    #[cfg(feature = "api-tokens")]
+    {
+        assert!(std::mem::needs_drop::<IssuedApiToken>());
+        assert!(std::mem::needs_drop::<StoredApiToken>());
+    }
     assert!(std::mem::needs_drop::<IssuedPurposeToken>());
     assert!(std::mem::needs_drop::<PasswordResetToken>());
     assert!(std::mem::needs_drop::<IssuedLoginChallenge>());
+    #[cfg(feature = "oidc")]
     assert!(std::mem::needs_drop::<OidcAuthorizationRequest>());
-    assert!(std::mem::needs_drop::<OAuthCallbackInput>());
     assert!(std::mem::needs_drop::<StoredUser>());
     assert!(std::mem::needs_drop::<StoredRefreshToken>());
-    assert!(std::mem::needs_drop::<StoredApiToken>());
     assert!(std::mem::needs_drop::<StoredLoginChallenge>());
 }
 
 #[tokio::test]
 async fn synchronous_service_helpers_and_deprecated_aliases_work_via_public_api() {
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
+    use agql_auth::OAuthHttpClient;
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
     #[allow(deprecated)]
     use agql_auth::OidcHttpClient;
     use agql_auth::grant::AccessTokenOnlyRequest;
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
     use agql_auth::models::OAuthCallbackInput;
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
     #[allow(deprecated)]
     use agql_auth::models::OidcCallbackInput;
-    use agql_auth::oidc::OAuthHttpClient;
     use agql_auth::scope_match::{has_all_scopes, has_any_scope, has_scope};
 
-    let (auth, _users, _sessions) = setup();
+    let auth = AuthService::new(
+        AuthConfig::new(SECRET),
+        Arc::new(Users::default()),
+        Arc::new(Sessions::default()),
+    )
+    .unwrap();
     let clock = Arc::new(FixedClock::new(OffsetDateTime::now_utc()));
     #[allow(deprecated)]
     let auth = auth.with_refresh_rotation_clock(clock);
@@ -518,60 +602,68 @@ async fn synchronous_service_helpers_and_deprecated_aliases_work_via_public_api(
             SessionContext::for_auth_method(AuthMethod::ServiceToken),
         ))
         .unwrap();
-    let bearer = format!("Bearer {}", grant.access_token);
+    #[cfg(feature = "graphql")]
+    {
+        let bearer = format!("Bearer {}", grant.access_token);
 
-    let req = auth
-        .inject_http_auth(async_graphql::Request::new("{ ok }"), Some(&bearer))
-        .unwrap();
-    assert!(
-        req.data
-            .get(&std::any::TypeId::of::<AuthPrincipal>())
-            .is_some()
-    );
+        let req = auth
+            .inject_http_auth(async_graphql::Request::new("{ ok }"), Some(&bearer))
+            .unwrap();
+        assert!(
+            req.data
+                .get(&std::any::TypeId::of::<AuthPrincipal>())
+                .is_some()
+        );
 
-    let ws_data = auth
-        .authenticate_connection_init_value(
-            &serde_json::json!({ "Authorization": bearer }),
-            &["Authorization"],
-        )
-        .unwrap();
-    assert!(
-        ws_data
-            .get(&std::any::TypeId::of::<AuthPrincipal>())
-            .is_some()
-    );
+        let ws_data = auth
+            .authenticate_connection_init_value(
+                &serde_json::json!({ "Authorization": bearer }),
+                &["Authorization"],
+            )
+            .unwrap();
+        assert!(
+            ws_data
+                .get(&std::any::TypeId::of::<AuthPrincipal>())
+                .is_some()
+        );
+    }
 
     assert!(has_scope(&grant.user.scopes, "orders.read"));
     assert!(has_any_scope(&grant.user.scopes, &["orders.read"]));
     assert!(has_all_scopes(&grant.user.scopes, &["orders.read"]));
 
-    let callback = OAuthCallbackInput::code_and_state("code", "state");
-    #[allow(deprecated)]
-    let deprecated_callback: OidcCallbackInput = callback;
-    assert_eq!(deprecated_callback.code.as_deref(), Some("code"));
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
+    {
+        let callback = OAuthCallbackInput::code_and_state("code", "state");
+        #[allow(deprecated)]
+        let deprecated_callback: OidcCallbackInput = callback;
+        assert_eq!(deprecated_callback.code.as_deref(), Some("code"));
 
-    struct DummyClient;
-    #[async_trait]
-    #[allow(deprecated)]
-    impl OidcHttpClient for DummyClient {
-        async fn get_json(&self, _url: &str) -> AuthResult<serde_json::Value> {
-            Ok(serde_json::json!({}))
-        }
+        struct DummyClient;
+        #[async_trait]
+        #[allow(deprecated)]
+        impl OidcHttpClient for DummyClient {
+            async fn get_json(&self, _url: &str) -> AuthResult<serde_json::Value> {
+                Ok(serde_json::json!({}))
+            }
 
-        async fn post_form_json(
-            &self,
-            _url: &str,
-            _form: &[(String, String)],
-        ) -> AuthResult<serde_json::Value> {
-            Ok(serde_json::json!({}))
+            async fn post_form_json(
+                &self,
+                _url: &str,
+                _form: &[(String, String)],
+            ) -> AuthResult<serde_json::Value> {
+                Ok(serde_json::json!({}))
+            }
         }
+        let _client: Arc<dyn OAuthHttpClient> = Arc::new(DummyClient);
     }
-    let _client: Arc<dyn OAuthHttpClient> = Arc::new(DummyClient);
 }
 
 #[test]
 fn config_builders_and_entra_parity_work_from_outside_the_crate() {
+    #[cfg(feature = "oidc")]
     use agql_auth::client_auth::TokenEndpointAuthMethod;
+    #[cfg(feature = "oidc")]
     use agql_auth::config::{
         MicrosoftEntraConfig, OAuthBrowserBinding, OAuthResponseMode, OidcProviderConfig,
     };
@@ -584,67 +676,77 @@ fn config_builders_and_entra_parity_work_from_outside_the_crate() {
         .with_max_access_token_ttl(Duration::hours(2))
         .with_refresh_token_ttl(Duration::days(14))
         .with_max_session_lifetime(Some(Duration::days(30)))
-        .with_password_hashing(
-            PasswordHashingConfig::new()
-                .with_max_password_bytes(512)
-                .with_memory_kib(19 * 1024)
-                .with_iterations(2)
-                .with_parallelism(1),
-        )
         .with_rate_limits(AuthRateLimitConfig::disabled());
+    #[cfg(feature = "password")]
+    let auth_config = auth_config.with_password_hashing(
+        PasswordHashingConfig::new()
+            .with_max_password_bytes(512)
+            .with_memory_kib(19 * 1024)
+            .with_iterations(2)
+            .with_parallelism(1),
+    );
     assert_eq!(auth_config.issuer, "https://auth.example.com");
     assert_eq!(auth_config.audience, "api.example.com");
     assert_eq!(auth_config.access_token_ttl, Duration::minutes(10));
+    #[cfg(feature = "password")]
     assert_eq!(auth_config.password_hashing.max_password_bytes, 512);
     assert!(!auth_config.rate_limits.credential.enabled);
 
-    let oidc = OidcProviderConfig::new(
-        "okta",
-        "https://idp.example.com/.well-known/openid-configuration",
-        "client-1",
-        "https://app.example.com/callback",
-    )
-    .with_client_secret("top-secret")
-    .with_requested_scopes(["openid", "email"])
-    .with_response_mode(OAuthResponseMode::FormPost)
-    .with_browser_binding(OAuthBrowserBinding::NotRequiredHostBindsState)
-    .with_token_endpoint_auth_method(TokenEndpointAuthMethod::ClientSecretBasic)
-    .with_allowed_id_token_algs(["RS256", "PS256"]);
-    oidc.validate().unwrap();
+    #[cfg(feature = "oidc")]
+    {
+        let oidc = OidcProviderConfig::new(
+            "okta",
+            "https://idp.example.com/.well-known/openid-configuration",
+            "client-1",
+            "https://app.example.com/callback",
+        )
+        .with_client_secret("top-secret")
+        .with_requested_scopes(["openid", "email"])
+        .with_response_mode(OAuthResponseMode::FormPost)
+        .with_browser_binding(OAuthBrowserBinding::NotRequiredHostBindsState)
+        .with_token_endpoint_auth_method(TokenEndpointAuthMethod::ClientSecretBasic)
+        .with_allowed_id_token_algs(["RS256", "PS256"]);
+        oidc.validate().unwrap();
 
-    let entra = MicrosoftEntraConfig::single_tenant(
-        "tenant-123",
-        "entra-client",
-        "https://app.example.com/entra/callback",
-    )
-    .with_client_secret("entra-secret")
-    .with_allow_consumer_accounts(false)
-    .with_response_mode(OAuthResponseMode::FormPost)
-    .with_browser_binding(OAuthBrowserBinding::NotRequiredHostBindsState)
-    .with_token_endpoint_auth_method(TokenEndpointAuthMethod::ClientSecretBasic)
-    .with_allowed_id_token_algs(["RS256", "RS384"]);
-    let converted = entra.into_oidc_provider_config().unwrap();
-    assert_eq!(converted.response_mode, OAuthResponseMode::FormPost);
-    assert_eq!(
-        converted.browser_binding,
-        OAuthBrowserBinding::NotRequiredHostBindsState
-    );
-    assert_eq!(
-        converted.token_endpoint_auth_method,
-        TokenEndpointAuthMethod::ClientSecretBasic
-    );
-    assert_eq!(converted.allowed_id_token_algs, vec!["RS256", "RS384"]);
+        let entra = MicrosoftEntraConfig::single_tenant(
+            "tenant-123",
+            "entra-client",
+            "https://app.example.com/entra/callback",
+        )
+        .with_client_secret("entra-secret")
+        .with_allow_consumer_accounts(false)
+        .with_response_mode(OAuthResponseMode::FormPost)
+        .with_browser_binding(OAuthBrowserBinding::NotRequiredHostBindsState)
+        .with_token_endpoint_auth_method(TokenEndpointAuthMethod::ClientSecretBasic)
+        .with_allowed_id_token_algs(["RS256", "RS384"]);
+        let converted = entra.into_oidc_provider_config().unwrap();
+        assert_eq!(converted.response_mode, OAuthResponseMode::FormPost);
+        assert_eq!(
+            converted.browser_binding,
+            OAuthBrowserBinding::NotRequiredHostBindsState
+        );
+        assert_eq!(
+            converted.token_endpoint_auth_method,
+            TokenEndpointAuthMethod::ClientSecretBasic
+        );
+        assert_eq!(converted.allowed_id_token_algs, vec!["RS256", "RS384"]);
+    }
 }
 
 #[test]
 fn non_exhaustive_models_construct_without_struct_literals() {
     use agql_auth::channel::ChannelIdentity;
     use agql_auth::claims::{AccessTokenMetadata, ClaimRequirements};
+    #[cfg(feature = "api-tokens")]
+    use agql_auth::models::StoredApiToken;
+    #[cfg(feature = "totp")]
+    use agql_auth::models::TotpOptions;
     use agql_auth::models::{
         ApiTokenPrincipalKind, AuthRateLimitBucket, AuthRateLimitFlow, AuthRateLimitKey,
-        AuthRateLimitSnapshot, AuthRateLimitState, ExternalIdentity, LoginChallengeOptions,
-        OAuthCallbackInput, OAuthLoginState, StoredApiToken, StoredLoginChallenge, TotpOptions,
+        AuthRateLimitSnapshot, AuthRateLimitState, LoginChallengeOptions, StoredLoginChallenge,
     };
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
+    use agql_auth::models::{ExternalIdentity, OAuthCallbackInput, OAuthLoginState};
     use time::Duration;
 
     let now = OffsetDateTime::UNIX_EPOCH;
@@ -680,17 +782,20 @@ fn non_exhaustive_models_construct_without_struct_literals() {
     .with_session_expires_at(Some(now + Duration::days(30)));
     assert_eq!(stored_refresh.user_id, "user-1");
 
-    let stored_api = StoredApiToken::new(
-        Uuid::new_v4(),
-        "hash",
-        "CI token",
-        "svc-ci",
-        ApiTokenPrincipalKind::machine(),
-        now,
-        now + Duration::days(1),
-    )
-    .with_scopes(["deploy.run"]);
-    assert_eq!(stored_api.display_name, "CI token");
+    #[cfg(feature = "api-tokens")]
+    {
+        let stored_api = StoredApiToken::new(
+            Uuid::new_v4(),
+            "hash",
+            "CI token",
+            "svc-ci",
+            ApiTokenPrincipalKind::machine(),
+            now,
+            now + Duration::days(1),
+        )
+        .with_scopes(["deploy.run"]);
+        assert_eq!(stored_api.display_name, "CI token");
+    }
 
     let stored_challenge = StoredLoginChallenge::new(
         Uuid::new_v4(),
@@ -703,28 +808,31 @@ fn non_exhaustive_models_construct_without_struct_literals() {
     .with_channel(Some("email".into()));
     assert_eq!(stored_challenge.max_attempts, 5);
 
-    let oauth_state = OAuthLoginState::new(
-        "microsoft",
-        "state-hash",
-        "nonce",
-        "verifier",
-        "https://app.example.com/cb",
-        now,
-        now + Duration::minutes(5),
-    )
-    .with_scopes(["openid", "email"]);
-    assert_eq!(oauth_state.provider_name, "microsoft");
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
+    {
+        let oauth_state = OAuthLoginState::new(
+            "microsoft",
+            "state-hash",
+            "nonce",
+            "verifier",
+            "https://app.example.com/cb",
+            now,
+            now + Duration::minutes(5),
+        )
+        .with_scopes(["openid", "email"]);
+        assert_eq!(oauth_state.provider_name, "microsoft");
 
-    let ext = ExternalIdentity::new(
-        "microsoft",
-        "ext-sub",
-        "user-1",
-        "https://login.microsoftonline.com/tid/v2.0",
-        now,
-        now,
-    )
-    .with_tenant_id(Some("tid".into()));
-    assert_eq!(ext.user_id, "user-1");
+        let ext = ExternalIdentity::new(
+            "microsoft",
+            "ext-sub",
+            "user-1",
+            "https://login.microsoftonline.com/tid/v2.0",
+            now,
+            now,
+        )
+        .with_tenant_id(Some("tid".into()));
+        assert_eq!(ext.user_id, "user-1");
+    }
 
     let key = AuthRateLimitKey::new(
         AuthRateLimitFlow::PasswordLogin,
@@ -738,7 +846,9 @@ fn non_exhaustive_models_construct_without_struct_literals() {
     let _ = LoginChallengeOptions::new()
         .with_code_length(8)
         .with_max_attempts(3);
+    #[cfg(feature = "totp")]
     let _ = TotpOptions::new().with_digits(6).with_allowed_skew(1);
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
     let _ = OAuthCallbackInput::empty()
         .with_code(Some("abc".into()))
         .with_state(Some("xyz".into()));
@@ -757,7 +867,13 @@ fn non_exhaustive_models_construct_without_struct_literals() {
 
 #[tokio::test]
 async fn issue_session_logout_and_verify_totp_work_via_request_structs() {
-    let (auth, _users, sessions) = setup();
+    let sessions = Sessions::default();
+    let auth = AuthService::new(
+        AuthConfig::new(SECRET),
+        Arc::new(Users::default()),
+        Arc::new(sessions.clone()),
+    )
+    .unwrap();
     let payload = auth
         .issue_session(
             SessionIssueRequest::new("user-1", AuthMethod::EmailCode)
@@ -773,22 +889,26 @@ async fn issue_session_logout_and_verify_totp_work_via_request_structs() {
     auth.logout(&payload.refresh_token).await.unwrap();
     assert_eq!(sessions.live_count(), 0);
 
-    let secret = auth.generate_totp_secret(20).unwrap();
-    let err = auth
-        .verify_totp(
-            TotpVerificationRequest::new(
-                &secret.base32_secret,
-                "not-digits",
-                OffsetDateTime::UNIX_EPOCH,
+    #[cfg(feature = "totp")]
+    {
+        let secret = auth.generate_totp_secret(20).unwrap();
+        let err = auth
+            .verify_totp(
+                TotpVerificationRequest::new(
+                    &secret.base32_secret,
+                    "not-digits",
+                    OffsetDateTime::UNIX_EPOCH,
+                )
+                .with_principal("user-1")
+                .with_client_metadata(client()),
             )
-            .with_principal("user-1")
-            .with_client_metadata(client()),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.public_code(), "INVALID_TOTP_CODE");
+            .await
+            .unwrap_err();
+        assert_eq!(err.public_code(), "INVALID_TOTP_CODE");
+    }
 }
 
+#[cfg(feature = "graphql")]
 #[tokio::test]
 async fn role_and_delegation_binding_guards_enforce_claims() {
     use agql_auth::claims::{AccessTokenGrantKind, AccessTokenMetadata, ExactOperationBinding};

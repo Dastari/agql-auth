@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "graphql")]
 use async_graphql::{Context, EmptyMutation, EmptySubscription, ErrorExtensions, Object, Schema};
 use async_trait::async_trait;
 use serde_json::json;
@@ -807,6 +808,7 @@ async fn delegated_credentials_cannot_manage_or_chain_the_session() {
     ));
 }
 
+#[cfg(feature = "graphql")]
 #[tokio::test]
 async fn signed_delegation_passes_middleware_current_session_and_protected_resolver() {
     let sessions = active_store(OffsetDateTime::now_utc());
@@ -977,8 +979,10 @@ impl VerifiedActiveUserSessionResolver for ActiveSessionStore {
     }
 }
 
+#[cfg(feature = "graphql")]
 struct DelegatedQuery;
 
+#[cfg(feature = "graphql")]
 #[Object]
 impl DelegatedQuery {
     async fn current_user_context(&self, ctx: &Context<'_>) -> async_graphql::Result<String> {

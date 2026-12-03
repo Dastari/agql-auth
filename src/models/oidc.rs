@@ -5,12 +5,14 @@ use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
 use zeroize::Zeroize;
 
+#[cfg(feature = "oidc")]
 use super::AuthPayload;
 use crate::config::zeroize_secret;
 
 /// Authorization redirect information returned by [`crate::OidcProvider`].
 ///
 /// The PKCE verifier stays in the stored [`OAuthLoginState`] only.
+#[cfg(feature = "oidc")]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OidcAuthorizationRequest {
@@ -38,6 +40,7 @@ pub struct OidcAuthorizationRequest {
     pub expires_at: OffsetDateTime,
 }
 
+#[cfg(feature = "oidc")]
 impl fmt::Debug for OidcAuthorizationRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OidcAuthorizationRequest")
@@ -56,6 +59,7 @@ impl fmt::Debug for OidcAuthorizationRequest {
     }
 }
 
+#[cfg(feature = "oidc")]
 impl OidcAuthorizationRequest {
     pub(crate) fn zeroize_secrets(&mut self) {
         self.authorization_url.zeroize();
@@ -65,6 +69,7 @@ impl OidcAuthorizationRequest {
     }
 }
 
+#[cfg(feature = "oidc")]
 impl Drop for OidcAuthorizationRequest {
     fn drop(&mut self) {
         self.zeroize_secrets();
@@ -224,6 +229,7 @@ impl OAuthCallbackInput {
 ///
 /// `Debug` redacts every token and the raw body, and dropping the response
 /// overwrites the tokens and the raw body.
+#[cfg(feature = "oidc")]
 #[derive(Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct OidcTokenResponse {
@@ -244,6 +250,7 @@ pub struct OidcTokenResponse {
     pub raw: JsonValue,
 }
 
+#[cfg(feature = "oidc")]
 impl OidcTokenResponse {
     /// Creates an OIDC token response containing `id_token` and empty optional fields.
     pub fn new(id_token: impl Into<String>) -> Self {
@@ -301,6 +308,7 @@ impl OidcTokenResponse {
     }
 }
 
+#[cfg(feature = "oidc")]
 impl fmt::Debug for OidcTokenResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OidcTokenResponse")
@@ -321,6 +329,7 @@ impl fmt::Debug for OidcTokenResponse {
     }
 }
 
+#[cfg(feature = "oidc")]
 impl Drop for OidcTokenResponse {
     fn drop(&mut self) {
         crate::oauth_flow::zeroize_provider_tokens(
@@ -335,6 +344,7 @@ impl Drop for OidcTokenResponse {
 }
 
 /// Claims accepted after OIDC ID-token validation.
+#[cfg(feature = "oidc")]
 #[derive(Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ValidatedOidcClaims {
@@ -373,8 +383,7 @@ pub struct ValidatedOidcClaims {
     pub tenant_id: Option<String>,
     /// Provider object ID, when present.
     pub object_id: Option<String>,
-    /// Email claim, when present and at most [`crate::MAX_OAUTH2_EMAIL_LENGTH`]
-    /// bytes.
+    /// Email claim, when present and at most 320 bytes (`MAX_OAUTH2_EMAIL_LENGTH`).
     pub email: Option<String>,
     /// `email_verified` claim: a JSON boolean or the exact strings `"true"` /
     /// `"false"` (as Sign in with Apple sends). Any other type or value is
@@ -382,11 +391,9 @@ pub struct ValidatedOidcClaims {
     /// it remains host policy.
     #[serde(default)]
     pub email_verified: Option<bool>,
-    /// Display name, when present and at most [`crate::MAX_OAUTH2_NAME_LENGTH`]
-    /// bytes.
+    /// Display name, when present and at most 512 bytes (`MAX_OAUTH2_NAME_LENGTH`).
     pub name: Option<String>,
-    /// Preferred username, when present and at most
-    /// [`crate::MAX_OAUTH2_NAME_LENGTH`] bytes.
+    /// Preferred username, when present and at most 512 bytes (`MAX_OAUTH2_NAME_LENGTH`).
     pub preferred_username: Option<String>,
     /// Provider roles claim.
     pub roles: Vec<String>,
@@ -397,6 +404,7 @@ pub struct ValidatedOidcClaims {
     pub raw: JsonValue,
 }
 
+#[cfg(feature = "oidc")]
 impl fmt::Debug for ValidatedOidcClaims {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ValidatedOidcClaims")
@@ -521,7 +529,7 @@ pub struct OAuthLoginState {
     /// Hash of the raw state value.
     pub state_hash: String,
     /// OIDC nonce bound to this authorization request. Empty for plain
-    /// OAuth 2.0 requests from [`crate::OAuth2Provider`]; [`crate::OidcProvider`]
+    /// OAuth 2.0 requests from `OAuth2Provider`; `OidcProvider`
     /// refuses a state with an empty nonce.
     pub nonce: String,
     /// PKCE code verifier.
@@ -670,6 +678,7 @@ impl OAuthLoginState {
 }
 
 /// Microsoft-specific view of validated OIDC claims.
+#[cfg(feature = "oidc")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct MicrosoftEntraClaims {
@@ -695,6 +704,7 @@ pub struct MicrosoftEntraClaims {
     pub groups: Vec<String>,
 }
 
+#[cfg(feature = "oidc")]
 impl TryFrom<&ValidatedOidcClaims> for MicrosoftEntraClaims {
     type Error = crate::AuthError;
 
@@ -721,6 +731,7 @@ impl TryFrom<&ValidatedOidcClaims> for MicrosoftEntraClaims {
 }
 
 /// Result of a completed OIDC login and local session issuance.
+#[cfg(feature = "oidc")]
 #[derive(Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct OidcLoginResult {
@@ -737,6 +748,7 @@ pub struct OidcLoginResult {
     pub authorization: crate::OidcAuthorizationOutcome,
 }
 
+#[cfg(feature = "oidc")]
 impl fmt::Debug for OidcLoginResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OidcLoginResult")

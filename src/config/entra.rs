@@ -458,7 +458,7 @@ impl MicrosoftEntraConfig {
 
 fn is_valid_entra_tenant_id(tenant_id: &str) -> bool {
     !tenant_id.is_empty()
-        && tenant_id.len() <= crate::MAX_OAUTH2_SUBJECT_LENGTH
+        && tenant_id.len() <= crate::oauth_flow::MAX_OAUTH2_SUBJECT_LENGTH
         && tenant_id != "."
         && tenant_id != ".."
         && !tenant_id.eq_ignore_ascii_case("common")

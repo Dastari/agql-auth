@@ -12,7 +12,10 @@ use super::entra::{stable_external_subject, validate_microsoft_entra_claims};
 use super::jwks::validate_cached_jwk_for_header;
 use crate::config::OidcProviderKind;
 use crate::models::{ExternalIdentity, ValidatedOidcClaims};
-use crate::oauth_flow::parse_email_verified;
+use crate::oauth_flow::{
+    MAX_OAUTH2_EMAIL_LENGTH, MAX_OAUTH2_NAME_LENGTH, MAX_OAUTH2_SUBJECT_LENGTH,
+    ProvisionedExternalUser, parse_email_verified,
+};
 use crate::{AuthError, AuthResult, OidcAuthorizationOutcome, OidcAuthorizationPolicy};
 
 /// Local roles, scopes, and optional host-accepted assurance derived from provider claims.
@@ -26,30 +29,7 @@ pub struct MappedClaims {
     pub assurance: Option<crate::SessionAssurance>,
 }
 
-/// Local user resolution returned by an [`ExternalUserProvisioner`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProvisionedExternalUser {
-    /// Local user ID.
-    pub user_id: String,
-    /// Local roles for the issued session.
-    pub roles: Vec<String>,
-    /// Local scopes for the issued session.
-    pub scopes: Vec<String>,
-    /// Whether to link this external identity when no link exists yet.
-    pub link_external_identity: bool,
-}
-
 impl ProvisionedExternalUser {
-    /// Creates a provisioned external-user result that links by default.
-    pub fn new(user_id: impl Into<String>, roles: Vec<String>, scopes: Vec<String>) -> Self {
-        Self {
-            user_id: user_id.into(),
-            roles,
-            scopes,
-            link_external_identity: true,
-        }
-    }
-
     /// Creates a provisioned user using mapped local roles and scopes.
     pub fn from_mapped_claims(user_id: impl Into<String>, mapped_claims: &MappedClaims) -> Self {
         Self::new(
@@ -376,13 +356,13 @@ impl OidcProvider {
                 .and_then(parse_email_verified),
             email: claims
                 .email
-                .filter(|email| email.len() <= crate::MAX_OAUTH2_EMAIL_LENGTH),
+                .filter(|email| email.len() <= MAX_OAUTH2_EMAIL_LENGTH),
             name: claims
                 .name
-                .filter(|name| name.len() <= crate::MAX_OAUTH2_NAME_LENGTH),
+                .filter(|name| name.len() <= MAX_OAUTH2_NAME_LENGTH),
             preferred_username: claims
                 .preferred_username
-                .filter(|username| username.len() <= crate::MAX_OAUTH2_NAME_LENGTH),
+                .filter(|username| username.len() <= MAX_OAUTH2_NAME_LENGTH),
             roles: claims.roles,
             groups: claims.groups,
             raw,
@@ -536,13 +516,13 @@ where
 
 fn is_valid_oidc_subject(value: &str) -> bool {
     !value.trim().is_empty()
-        && value.len() <= crate::MAX_OAUTH2_SUBJECT_LENGTH
+        && value.len() <= MAX_OAUTH2_SUBJECT_LENGTH
         && !value.chars().any(char::is_control)
 }
 
 pub(super) fn is_valid_tenant_id_claim(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= crate::MAX_OAUTH2_SUBJECT_LENGTH
+        && value.len() <= MAX_OAUTH2_SUBJECT_LENGTH
         && value != "."
         && value != ".."
         && !value.chars().any(|character| {
@@ -554,7 +534,7 @@ pub(super) fn is_valid_tenant_id_claim(value: &str) -> bool {
 
 fn is_valid_object_id_claim(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= crate::MAX_OAUTH2_SUBJECT_LENGTH
+        && value.len() <= MAX_OAUTH2_SUBJECT_LENGTH
         && !value
             .chars()
             .any(|character| character.is_whitespace() || character.is_control())

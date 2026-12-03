@@ -22,28 +22,21 @@ use crate::clock::{Clock, SystemClock};
 use crate::config::{ClientMetadata, OAuthBrowserBinding, OAuthResponseMode, zeroize_secret};
 use crate::models::{AuthPayload, ExternalIdentity, OAuthCallbackInput, OAuthLoginState};
 use crate::oauth_flow::{
-    ACCEPT_JSON, CallbackFlowKind, ExternalIdentitySpec, OAuthHttpClient, TokenExchangeParams,
-    append_query, complete_external_login, consume_and_validate_callback_state,
-    create_and_store_oauth_state, ensure_no_reserved_authorization_parameters,
-    exchange_authorization_code, is_secure_endpoint_url, is_valid_redirect_uri,
-    parse_email_verified, validate_oauth_scopes, zeroize_json, zeroize_provider_tokens,
+    ACCEPT_JSON, CallbackFlowKind, ExternalIdentitySpec, OAuthHttpClient, ProvisionedExternalUser,
+    TokenExchangeParams, append_query, complete_external_login,
+    consume_and_validate_callback_state, create_and_store_oauth_state,
+    ensure_no_reserved_authorization_parameters, exchange_authorization_code,
+    is_secure_endpoint_url, is_valid_redirect_uri, parse_email_verified, validate_oauth_scopes,
+    zeroize_json, zeroize_provider_tokens,
 };
-use crate::oidc::ProvisionedExternalUser;
 use crate::service::AuthService;
 use crate::session::AuthMethod;
 use crate::stores::{ExternalIdentityStore, OAuthStateStore, RefreshTokenStore, UserStore};
 use crate::{AuthError, AuthResult};
 
-/// Longest accepted provider subject, in bytes.
-pub const MAX_OAUTH2_SUBJECT_LENGTH: usize = 255;
-
-/// Longest kept profile email, in bytes. Longer values are treated as absent
-/// (also for OIDC `email`).
-pub const MAX_OAUTH2_EMAIL_LENGTH: usize = 320;
-
-/// Longest kept profile display name, in bytes. Longer values are treated as
-/// absent (also for OIDC `name` and `preferred_username`).
-pub const MAX_OAUTH2_NAME_LENGTH: usize = 512;
+pub use crate::oauth_flow::{
+    MAX_OAUTH2_EMAIL_LENGTH, MAX_OAUTH2_NAME_LENGTH, MAX_OAUTH2_SUBJECT_LENGTH,
+};
 
 /// Longest kept profile picture URL, in bytes. Longer values are treated as
 /// absent.
@@ -164,7 +157,7 @@ impl OAuth2VerifiedEmailList {
 #[non_exhaustive]
 pub struct OAuth2ProviderConfig {
     /// Stable provider name used in state storage and as the identity namespace.
-    /// It must not be shared with an [`crate::OidcProvider`] or another provider.
+    /// It must not be shared with an `OidcProvider` or another provider.
     pub provider_name: String,
     /// Authorization endpoint.
     pub authorization_endpoint: String,
@@ -665,8 +658,8 @@ impl fmt::Debug for OAuth2LoginResult {
 /// userinfo request.
 ///
 /// State hashing, one-time consumption, expiry and replay semantics are the
-/// same as [`crate::OidcProvider`]. No nonce is generated: stored states carry
-/// an empty nonce, which [`crate::OidcProvider`] refuses, and this provider
+/// same as `OidcProvider`. No nonce is generated: stored states carry
+/// an empty nonce, which `OidcProvider` refuses, and this provider
 /// refuses states that carry a nonce.
 #[derive(Clone)]
 pub struct OAuth2Provider {
@@ -777,7 +770,7 @@ impl OAuth2Provider {
     /// with the stored verifier and resolves the profile.
     ///
     /// An error callback returns [`AuthError::OAuthProviderError`] without
-    /// consuming state, matching [`crate::OidcProvider`]. After consumption
+    /// consuming state, matching `OidcProvider`. After consumption
     /// the browser binding must match ([`AuthError::InvalidOAuthState`]), and
     /// an `iss` parameter must equal [`OAuth2ProviderConfig::issuer`]
     /// ([`AuthError::OAuthCallback`]).

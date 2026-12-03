@@ -1,54 +1,84 @@
+#[cfg(all(feature = "password", feature = "totp"))]
 mod abuse_controls;
+#[cfg(feature = "api-tokens")]
 mod api_token_binding;
+#[cfg(feature = "api-tokens")]
 mod api_tokens;
 mod assurance;
 mod assurance_policy_edges;
+#[cfg(all(feature = "graphql", feature = "password", feature = "totp"))]
 mod auth_lifecycle;
 mod bounded_memory;
+#[cfg(feature = "password")]
 mod challenge_admission;
+#[cfg(feature = "password")]
 mod challenge_binding;
+#[cfg(feature = "password")]
 mod challenges;
+#[cfg(feature = "graphql")]
 mod channel;
 mod claims_and_status;
+#[cfg(all(feature = "password", feature = "api-tokens"))]
 mod clock_unification;
+#[cfg(all(feature = "graphql", feature = "api-tokens"))]
 mod combined;
 mod config_validation;
 mod confirmation;
 mod consumer_refresh_store;
+#[cfg(feature = "password")]
 mod consumer_store;
+#[cfg(feature = "password")]
 mod current_authority;
 mod delegation_reference;
 mod error_display;
 mod grant;
+#[cfg(feature = "graphql")]
 mod graphql_orm_integration;
+#[cfg(feature = "graphql")]
 mod graphql_refresh_cookie;
+#[cfg(feature = "graphql")]
 mod graphql_transport;
+#[cfg(feature = "graphql")]
 mod guard_edges;
 mod hot_path_optimizations;
 mod jwt_signing;
 mod key_rotation;
 mod model_redaction;
+#[cfg(feature = "oauth2")]
 mod oauth2;
+#[cfg(all(feature = "oidc", feature = "oauth2"))]
 mod oauth_callback_binding;
+#[cfg(feature = "oidc")]
 mod oidc;
+#[cfg(feature = "oidc")]
 mod oidc_client_credentials;
+#[cfg(all(feature = "oidc", feature = "oauth2"))]
 mod oidc_hardening;
+#[cfg(feature = "password")]
 mod password_hashing;
+#[cfg(feature = "password")]
 mod password_login;
+#[cfg(feature = "password")]
 mod password_reset_siblings;
 mod principal_reference;
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 mod provider_http;
 mod purpose_token_replay;
+#[cfg(all(feature = "password", feature = "totp"))]
 mod rate_limits;
+#[cfg(feature = "password")]
 mod recovery;
 mod refresh_reuse_grace;
 mod refresh_store_conformance;
 mod scope_match;
 mod scopes;
+#[cfg(all(feature = "password", feature = "totp"))]
 mod service_hardening;
+#[cfg(feature = "password")]
 mod session_lifetime;
 mod time_invariants;
 mod token_config;
+#[cfg(feature = "totp")]
 mod totp;
 mod validation_defaults;
 mod validator;
@@ -61,6 +91,7 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+#[cfg(feature = "api-tokens")]
 use crate::util::hash_api_token;
 use crate::*;
 
@@ -71,6 +102,7 @@ pub(super) struct MemoryUserStore {
 }
 
 impl MemoryUserStore {
+    #[allow(dead_code)]
     pub(super) fn corrupt_returned_id(&self, user_id: &str) {
         self.users_by_id
             .lock()
@@ -80,6 +112,7 @@ impl MemoryUserStore {
             .id = "wrong-id".into();
     }
 
+    #[allow(dead_code)]
     pub(super) fn remove(&self, user_id: &str) {
         if let Some(user) = self.users_by_id.lock().unwrap().remove(user_id) {
             self.principal_to_id.lock().unwrap().remove(&user.principal);
@@ -254,12 +287,14 @@ impl RefreshTokenStore for MemoryRefreshTokenStore {
 
 pub(super) const TEST_HS256_SECRET: &str = "test-secret-must-be-at-least-32-bytes";
 
+#[cfg(feature = "api-tokens")]
 #[derive(Clone, Default)]
 pub(super) struct MemoryApiTokenStore {
     pub(super) tokens_by_id: Arc<Mutex<HashMap<Uuid, StoredApiToken>>>,
     token_hash_to_id: Arc<Mutex<HashMap<String, Uuid>>>,
 }
 
+#[cfg(feature = "api-tokens")]
 impl MemoryApiTokenStore {
     pub(super) fn get_by_hash(&self, token_hash: &str) -> Option<StoredApiToken> {
         let token_id = self
@@ -276,6 +311,7 @@ impl MemoryApiTokenStore {
     }
 }
 
+#[cfg(feature = "api-tokens")]
 #[async_trait]
 impl ApiTokenStore for MemoryApiTokenStore {
     async fn insert_api_token(&self, token: StoredApiToken) -> crate::AuthResult<()> {
@@ -376,6 +412,7 @@ pub(super) struct MemoryPasswordResetStore {
 }
 
 impl MemoryPasswordResetStore {
+    #[allow(dead_code)]
     pub(super) fn insert_raw(&self, token_id: Uuid, user_id: &str, expires_at: OffsetDateTime) {
         self.records.lock().unwrap().insert(
             token_id,
@@ -462,6 +499,7 @@ impl PasswordResetTokenStore for MemoryPasswordResetStore {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Default)]
 pub(super) struct MemoryLoginChallengeStore {
     pub(super) challenges: Arc<Mutex<HashMap<Uuid, StoredLoginChallenge>>>,
@@ -539,6 +577,7 @@ pub(super) fn test_auth_service(
     .unwrap()
 }
 
+#[cfg(feature = "password")]
 pub(super) fn stored_user(
     auth: &AuthService<MemoryUserStore, MemoryRefreshTokenStore>,
     id: &str,
@@ -549,6 +588,26 @@ pub(super) fn stored_user(
         id: id.to_string(),
         principal: principal.to_string(),
         password_hash: auth.hash_password(password).unwrap(),
+        roles: vec!["CatalogEditor".to_string()],
+        scopes: vec![
+            "users.read".to_string(),
+            "collection.collection-1.records.read".to_string(),
+        ],
+        disabled: false,
+    }
+}
+
+#[cfg(not(feature = "password"))]
+pub(super) fn stored_user(
+    _auth: &AuthService<MemoryUserStore, MemoryRefreshTokenStore>,
+    id: &str,
+    principal: &str,
+    _password: &str,
+) -> StoredUser {
+    StoredUser {
+        id: id.to_string(),
+        principal: principal.to_string(),
+        password_hash: "test-placeholder-hash".to_string(),
         roles: vec!["CatalogEditor".to_string()],
         scopes: vec![
             "users.read".to_string(),

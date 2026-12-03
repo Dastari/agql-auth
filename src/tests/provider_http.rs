@@ -4,7 +4,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use serde_json::{Value as JsonValue, json};
+use percent_encoding::percent_decode_str;
+use serde_json::Value as JsonValue;
+#[cfg(feature = "oauth2")]
+use serde_json::json;
+use time::OffsetDateTime;
 
 use crate::*;
 
@@ -76,6 +80,7 @@ impl RecordingHttpClient {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub(super) fn gets_to(&self, url: &str) -> Vec<RecordedRequest> {
         self.requests()
             .into_iter()
@@ -159,10 +164,130 @@ impl OAuthHttpClient for RecordingHttpClient {
     }
 }
 
+#[cfg(feature = "oauth2")]
 pub(super) fn bearer_token_response(access_token: &str) -> JsonValue {
     json!({
         "access_token": access_token,
         "token_type": "bearer",
         "scope": "read:user,user:email"
     })
+}
+
+#[derive(Clone, Default)]
+pub(super) struct MemoryOAuthStateStore {
+    pub(super) states: Arc<Mutex<HashMap<(String, String), OAuthLoginState>>>,
+}
+
+#[async_trait]
+impl OAuthStateStore for MemoryOAuthStateStore {
+    async fn insert_oauth_state(&self, state: OAuthLoginState) -> crate::AuthResult<()> {
+        self.states.lock().unwrap().insert(
+            (state.provider_name.clone(), state.state_hash.clone()),
+            state,
+        );
+        Ok(())
+    }
+
+    async fn consume_oauth_state(
+        &self,
+        provider_name: &str,
+        state_hash: &str,
+        consumed_at: OffsetDateTime,
+    ) -> crate::AuthResult<Option<OAuthLoginState>> {
+        let mut states = self.states.lock().unwrap();
+        let Some(state) = states.get_mut(&(provider_name.to_string(), state_hash.to_string()))
+        else {
+            return Ok(None);
+        };
+
+        if state.consumed_at.is_some() {
+            return Ok(None);
+        }
+
+        let original = state.clone();
+        state.consumed_at = Some(consumed_at);
+        Ok(Some(original))
+    }
+
+    async fn expire_oauth_states(
+        &self,
+        older_than: OffsetDateTime,
+        expired_at: OffsetDateTime,
+    ) -> crate::AuthResult<u64> {
+        let mut expired = 0;
+        for state in self.states.lock().unwrap().values_mut() {
+            if state.expires_at <= older_than && state.consumed_at.is_none() {
+                state.consumed_at = Some(expired_at);
+                expired += 1;
+            }
+        }
+        Ok(expired)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Default)]
+pub(super) struct MemoryExternalIdentityStore {
+    pub(super) identities: Arc<Mutex<HashMap<(String, String), ExternalIdentity>>>,
+}
+
+#[async_trait]
+impl ExternalIdentityStore for MemoryExternalIdentityStore {
+    async fn find_external_identity(
+        &self,
+        provider_name: &str,
+        external_subject: &str,
+    ) -> crate::AuthResult<Option<ExternalIdentity>> {
+        Ok(self
+            .identities
+            .lock()
+            .unwrap()
+            .get(&(provider_name.to_string(), external_subject.to_string()))
+            .cloned())
+    }
+
+    async fn link_external_identity(&self, identity: ExternalIdentity) -> crate::AuthResult<()> {
+        self.identities.lock().unwrap().insert(
+            (
+                identity.provider_name.clone(),
+                identity.external_subject.clone(),
+            ),
+            identity,
+        );
+        Ok(())
+    }
+
+    async fn update_external_identity_claims_snapshot(
+        &self,
+        provider_name: &str,
+        external_subject: &str,
+        claims_snapshot: JsonValue,
+        updated_at: OffsetDateTime,
+    ) -> crate::AuthResult<()> {
+        if let Some(identity) = self
+            .identities
+            .lock()
+            .unwrap()
+            .get_mut(&(provider_name.to_string(), external_subject.to_string()))
+        {
+            identity.claims_snapshot = claims_snapshot;
+            identity.updated_at = updated_at;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn query_pairs(url: &str) -> Vec<(String, String)> {
+    url.split_once('?')
+        .map(|(_, query)| query)
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(key, value)| {
+            (
+                percent_decode_str(key).decode_utf8_lossy().into_owned(),
+                percent_decode_str(value).decode_utf8_lossy().into_owned(),
+            )
+        })
+        .collect()
 }

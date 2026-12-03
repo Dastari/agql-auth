@@ -11,6 +11,15 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+EXPECTED_FEATURES = {
+    "default": ["graphql", "password", "totp", "oidc", "oauth2", "api-tokens"],
+    "graphql": ["dep:async-graphql"],
+    "password": ["dep:argon2", "dep:futures-channel"],
+    "totp": ["dep:sha1", "dep:hmac", "dep:data-encoding", "dep:percent-encoding"],
+    "oidc": ["dep:percent-encoding"],
+    "oauth2": ["dep:percent-encoding"],
+    "api-tokens": [],
+}
 
 
 def git(*args):
@@ -23,7 +32,8 @@ def require(condition, message):
 
 
 def check_state():
-    package = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]
+    manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
+    package = manifest["package"]
     version = package["version"]
     require(VERSION.fullmatch(version), "version must be a three-part SemVer release")
     require(package.get("publish") is False, "publish must remain false")
@@ -33,8 +43,19 @@ def check_state():
     require(headings and headings[0] == version,
             "top changelog entry must equal the package version (no Unreleased entry)")
     require((ROOT / "Cargo.lock").is_file(), "a reviewed Cargo.lock is required")
-    require(not tomllib.loads((ROOT / "Cargo.toml").read_text()).get("features"),
-            "new Cargo features require explicit validation lanes before release")
+    features = manifest.get("features") or {}
+    require(
+        features == EXPECTED_FEATURES,
+        "declared Cargo features must match the explicit CI validation matrix",
+    )
+    graphql_dep = (manifest.get("dependencies") or {}).get("async-graphql")
+    require(
+        isinstance(graphql_dep, dict)
+        and graphql_dep.get("default-features") is False
+        and graphql_dep.get("optional") is True
+        and not graphql_dep.get("features"),
+        "async-graphql must stay optional with default-features = false and no named features",
+    )
     return version
 
 

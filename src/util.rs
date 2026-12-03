@@ -1,31 +1,47 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+#[cfg(feature = "totp")]
 use data_encoding::BASE32_NOPAD;
+#[cfg(feature = "totp")]
 use hmac::{Hmac, Mac};
 use jsonwebtoken::errors::ErrorKind as JwtErrorKind;
+#[cfg(feature = "graphql")]
 use serde_json::Value as JsonValue;
+#[cfg(feature = "totp")]
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 use zeroize::Zeroizing;
 
-use crate::{AuthError, AuthResult, LoginChallengeOptions, TotpOptions};
+#[cfg(feature = "password")]
+use crate::LoginChallengeOptions;
+#[cfg(feature = "totp")]
+use crate::TotpOptions;
+use crate::{AuthError, AuthResult};
 
+#[cfg(feature = "totp")]
 type HmacSha1 = Hmac<Sha1>;
 
 /// Login-code length bounds: at least one million codes, at most twelve digits.
+#[cfg(feature = "password")]
 pub(crate) const LOGIN_CHALLENGE_CODE_LENGTH: std::ops::RangeInclusive<usize> = 6..=12;
 /// Upper bound for admitted guesses against one login challenge.
+#[cfg(feature = "password")]
 pub(crate) const MAX_LOGIN_CHALLENGE_ATTEMPTS: u32 = 10;
 /// TOTP period bounds in seconds.
+#[cfg(feature = "totp")]
 pub(crate) const TOTP_PERIOD_SECONDS: std::ops::RangeInclusive<u64> = 15..=300;
 /// Largest accepted number of TOTP steps before and after the current one.
+#[cfg(feature = "totp")]
 pub(crate) const MAX_TOTP_ALLOWED_SKEW: u64 = 2;
 /// Shortest TOTP secret accepted anywhere: the 128-bit minimum of RFC 4226.
+#[cfg(feature = "totp")]
 pub(crate) const MIN_TOTP_SECRET_BYTES: usize = 16;
 /// Shortest generated TOTP secret: the 160-bit length RFC 4226 recommends.
+#[cfg(feature = "totp")]
 pub(crate) const MIN_GENERATED_TOTP_SECRET_BYTES: usize = 20;
 /// Longest generated TOTP secret: the HMAC-SHA1 block size.
+#[cfg(feature = "totp")]
 pub(crate) const MAX_GENERATED_TOTP_SECRET_BYTES: usize = 64;
 
 /// Validates a trusted duration before constructing an expiry. All callers fail
@@ -92,6 +108,7 @@ pub(crate) fn dedupe_stable(mut values: Vec<String>) -> Vec<String> {
 }
 
 /// Parses an `Authorization` value, which must use the `Bearer` scheme.
+#[cfg(feature = "api-tokens")]
 pub(crate) fn strip_bearer_prefix(input: &str) -> AuthResult<&str> {
     strip_bearer_prefix_with_mode(input, crate::token_decode::BearerParseMode::RequireBearer)
 }
@@ -134,6 +151,7 @@ pub(crate) fn strip_bearer_prefix_with_mode(
 /// value must use `bearer_mode` (the `Bearer` scheme by default); the
 /// `access_token` / `accessToken` fields are token fields and carry the bare
 /// token, optionally with a `Bearer` prefix.
+#[cfg(feature = "graphql")]
 pub(crate) fn extract_connection_init_token(
     value: &JsonValue,
     bearer_mode: crate::token_decode::BearerParseMode,
@@ -180,6 +198,7 @@ pub(crate) fn map_purpose_token_decode_error(err: jsonwebtoken::errors::Error) -
     }
 }
 
+#[cfg(feature = "password")]
 pub(crate) fn validate_login_challenge_options(options: &LoginChallengeOptions) -> AuthResult<()> {
     if !LOGIN_CHALLENGE_CODE_LENGTH.contains(&options.code_length) {
         return Err(AuthError::InvalidConfiguration(format!(
@@ -204,6 +223,7 @@ pub(crate) fn validate_login_challenge_options(options: &LoginChallengeOptions) 
     Ok(())
 }
 
+#[cfg(feature = "totp")]
 pub(crate) fn validate_totp_options(options: &TotpOptions) -> AuthResult<()> {
     if !(6..=8).contains(&options.digits) {
         return Err(AuthError::InvalidConfiguration(
@@ -236,6 +256,7 @@ pub(crate) fn fill_os_random(dest: &mut [u8]) {
     getrandom::fill(dest).expect("OS random number generator failed");
 }
 
+#[cfg(feature = "password")]
 pub(crate) fn generate_numeric_code(length: usize) -> String {
     let mut out = String::with_capacity(length);
     let mut bytes = Zeroizing::new([0u8; 32]);
@@ -262,6 +283,7 @@ pub(crate) fn generate_opaque_token() -> String {
 /// Whether `value` has the shape of [`generate_opaque_token`] output.
 /// Hex-only strings (for example SHA-256 digests) are excluded: a generated
 /// token is all-hex with probability below 1e-29.
+#[cfg(feature = "graphql")]
 pub(crate) fn is_opaque_token_shape(value: &str) -> bool {
     value.len() == 64
         && value
@@ -274,6 +296,7 @@ pub(crate) fn hash_refresh_token(token: &str) -> String {
     hash_opaque_token(token)
 }
 
+#[cfg(feature = "api-tokens")]
 pub(crate) fn hash_api_token(token: &str) -> String {
     hash_opaque_token(token)
 }
@@ -326,6 +349,7 @@ pub(crate) fn encode_hex(bytes: impl AsRef<[u8]>) -> String {
     out
 }
 
+#[cfg(feature = "totp")]
 pub(crate) fn totp_step(now: OffsetDateTime, period_seconds: u64) -> AuthResult<i64> {
     let period = i64::try_from(period_seconds)
         .map_err(|_| AuthError::InvalidConfiguration("totp period is too large".to_string()))?;
@@ -337,6 +361,7 @@ pub(crate) fn totp_step(now: OffsetDateTime, period_seconds: u64) -> AuthResult<
     Ok(now.unix_timestamp().div_euclid(period))
 }
 
+#[cfg(feature = "totp")]
 pub(crate) fn generate_totp_value_for_step(
     secret: &[u8],
     step: u64,
@@ -357,6 +382,7 @@ pub(crate) fn generate_totp_value_for_step(
 }
 
 /// Decodes a stored TOTP secret, rejecting secrets shorter than 128 bits.
+#[cfg(feature = "totp")]
 pub(crate) fn decode_base32_secret(secret_base32: &str) -> AuthResult<Zeroizing<Vec<u8>>> {
     BASE32_NOPAD
         .decode(secret_base32.as_bytes())

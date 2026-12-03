@@ -39,10 +39,27 @@ class ReleaseTests(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", "fixture")
 
-    def write_package(self, version, publish="false", features=""):
+    def write_package(self, version, publish="false", features=None, graphql_dep=None):
+        if features is None:
+            features = (
+                '[features]\n'
+                'default = ["graphql", "password", "totp", "oidc", "oauth2", "api-tokens"]\n'
+                'graphql = ["dep:async-graphql"]\n'
+                'password = ["dep:argon2", "dep:futures-channel"]\n'
+                'totp = ["dep:sha1", "dep:hmac", "dep:data-encoding", "dep:percent-encoding"]\n'
+                'oidc = ["dep:percent-encoding"]\n'
+                'oauth2 = ["dep:percent-encoding"]\n'
+                'api-tokens = []\n'
+            )
+        if graphql_dep is None:
+            graphql_dep = (
+                '[dependencies]\n'
+                'async-graphql = { version = "7", default-features = false, optional = true }\n'
+            )
         (self.root / "Cargo.toml").write_text(
             '[package]\nname = "agql-auth"\nversion = "' + version + '"\n'
-            'repository = "https://github.com/Dastari/agql-auth"\npublish = ' + publish + '\n' + features)
+            'repository = "https://github.com/Dastari/agql-auth"\npublish = '
+            + publish + '\n' + features + graphql_dep)
 
     def test_documentation_only_keeps_version(self):
         (self.root / "README.md").write_text("Release documentation\n")
@@ -130,8 +147,19 @@ class ReleaseTests(unittest.TestCase):
 
     def test_new_features_require_validation_lanes(self):
         self.write_package("0.19.0", features='[features]\nnew = []\n')
-        with self.assertRaisesRegex(ValueError, "explicit validation lanes"):
+        with self.assertRaisesRegex(ValueError, "explicit CI validation matrix"):
             release.check_state()
+
+    def test_graphql_dependency_must_stay_optional_without_default_features(self):
+        for bad_dep in (
+            '[dependencies]\nasync-graphql = "7"\n',
+            '[dependencies]\nasync-graphql = { version = "7", default-features = false }\n',
+            '[dependencies]\nasync-graphql = { version = "7", default-features = true, optional = true }\n',
+            '[dependencies]\nasync-graphql = { version = "7", default-features = false, optional = true, features = ["graphiql"] }\n',
+        ):
+            self.write_package("0.19.0", graphql_dep=bad_dep)
+            with self.assertRaisesRegex(ValueError, "async-graphql must stay optional"):
+                release.check_state()
 
     def test_historical_qualified_tags_are_not_baselines(self):
         self.git("tag", "agql-auth/v9.0.0")

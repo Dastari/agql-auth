@@ -100,7 +100,7 @@ where
     /// Password-login keys. A resolved account is counted by its stable local
     /// user ID, so every spelling or alias the user store accepts shares one
     /// budget; an unknown principal is counted by its normalized input.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "password"))]
     pub(crate) fn password_login_rate_limit_keys(
         &self,
         principal: &str,
@@ -220,6 +220,7 @@ where
     /// checks from one address (shared NAT) never throttle each other. The
     /// principal reservation alone bounds guesses and fails closed when the
     /// store cannot record.
+    #[cfg(feature = "totp")]
     pub(super) async fn reserve_credential_attempt(
         &self,
         policy: &AuthRateLimitPolicy,
@@ -592,6 +593,7 @@ fn normalize_client_bucket(value: &str) -> Option<String> {
 
 /// Account keys hash an `account` segment that the `principal` form never
 /// produces, so no submitted principal collides with a user ID.
+#[cfg(feature = "password")]
 pub(super) fn account_rate_limit_key(flow: AuthRateLimitFlow, user_id: &str) -> AuthRateLimitKey {
     AuthRateLimitKey {
         value_hash: hash_rate_limit_segments(&[flow.as_str(), "account", user_id]),

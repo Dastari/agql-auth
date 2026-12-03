@@ -1,17 +1,19 @@
 use std::sync::Arc;
 
-use serde_json::{Value as JsonValue, json};
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
+use serde_json::Value as JsonValue;
+use serde_json::json;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::jwt_signing::{RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A, RSA_PUBLIC_KEY_B};
 use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET};
 use crate::*;
-use crate::{
-    MAX_OIDC_CACHE_TTL, MAX_OIDC_CLOCK_SKEW, MAX_OIDC_JWKS_FORCED_REFRESH_COOLDOWN,
-    MAX_PREVIOUS_VERIFICATION_KEYS, MAX_RATE_LIMIT_DURATION,
-};
+#[cfg(feature = "oidc")]
+use crate::{MAX_OIDC_CACHE_TTL, MAX_OIDC_CLOCK_SKEW, MAX_OIDC_JWKS_FORCED_REFRESH_COOLDOWN};
+use crate::{MAX_PREVIOUS_VERIFICATION_KEYS, MAX_RATE_LIMIT_DURATION};
 
+#[cfg(feature = "oidc")]
 fn base_oidc_config() -> OidcProviderConfig {
     OidcProviderConfig::new(
         "generic",
@@ -177,6 +179,7 @@ fn auth_config_validate_at_detects_overflow_against_injected_time() {
     assert!(matches!(service, Err(AuthError::InvalidConfiguration(_))));
 }
 
+#[cfg(feature = "oidc")]
 #[test]
 fn oidc_config_enforces_clock_skew_and_cache_ttl_upper_bounds() {
     // clock_skew boundaries
@@ -267,6 +270,7 @@ fn oidc_config_enforces_clock_skew_and_cache_ttl_upper_bounds() {
     ));
 }
 
+#[cfg(feature = "oidc")]
 #[test]
 fn oidc_config_rejects_empty_whitespace_and_control_char_elements() {
     let invalid_values = [
@@ -381,38 +385,44 @@ fn rate_limit_policy_rejects_overflowing_and_excessive_durations_at_startup() {
 #[test]
 fn host_config_and_policy_structs_deny_unknown_fields() {
     // OidcProviderConfig
-    let mut oidc_json = serde_json::to_value(base_oidc_config()).unwrap();
-    oidc_json["browser_bind"] = json!("not_required_host_binds_state");
-    assert!(serde_json::from_value::<OidcProviderConfig>(oidc_json).is_err());
+    #[cfg(feature = "oidc")]
+    {
+        let mut oidc_json = serde_json::to_value(base_oidc_config()).unwrap();
+        oidc_json["browser_bind"] = json!("not_required_host_binds_state");
+        assert!(serde_json::from_value::<OidcProviderConfig>(oidc_json).is_err());
 
-    // MicrosoftEntraConfig (including legacy allow_consumers field name!)
-    let entra = MicrosoftEntraConfig::organizations(
-        "client-123",
-        "https://app.example.invalid/auth/callback",
-    );
-    let mut entra_json = serde_json::to_value(&entra).unwrap();
-    assert_eq!(entra_json["allow_consumer_accounts"], json!(false));
-    assert!(entra_json.get("allow_consumers").is_none());
-    entra_json["allow_consumers"] = json!(true);
-    assert!(serde_json::from_value::<MicrosoftEntraConfig>(entra_json).is_err());
+        // MicrosoftEntraConfig (including legacy allow_consumers field name!)
+        let entra = MicrosoftEntraConfig::organizations(
+            "client-123",
+            "https://app.example.invalid/auth/callback",
+        );
+        let mut entra_json = serde_json::to_value(&entra).unwrap();
+        assert_eq!(entra_json["allow_consumer_accounts"], json!(false));
+        assert!(entra_json.get("allow_consumers").is_none());
+        entra_json["allow_consumers"] = json!(true);
+        assert!(serde_json::from_value::<MicrosoftEntraConfig>(entra_json).is_err());
+    }
 
     // OAuth2ProviderConfig, OAuth2ProfileMapping, OAuth2VerifiedEmailList
-    let mut oauth2_json = serde_json::to_value(OAuth2ProviderConfig::github(
-        "client-123",
-        "client-secret",
-        "https://app.example.invalid/auth/callback",
-    ))
-    .unwrap();
-    let mut bad_oauth2 = oauth2_json.clone();
-    bad_oauth2["unknown_flag"] = json!(true);
-    assert!(serde_json::from_value::<OAuth2ProviderConfig>(bad_oauth2).is_err());
+    #[cfg(feature = "oauth2")]
+    {
+        let mut oauth2_json = serde_json::to_value(OAuth2ProviderConfig::github(
+            "client-123",
+            "client-secret",
+            "https://app.example.invalid/auth/callback",
+        ))
+        .unwrap();
+        let mut bad_oauth2 = oauth2_json.clone();
+        bad_oauth2["unknown_flag"] = json!(true);
+        assert!(serde_json::from_value::<OAuth2ProviderConfig>(bad_oauth2).is_err());
 
-    let mut bad_profile = oauth2_json.clone();
-    bad_profile["profile"]["extra_pointer"] = json!("/extra");
-    assert!(serde_json::from_value::<OAuth2ProviderConfig>(bad_profile).is_err());
+        let mut bad_profile = oauth2_json.clone();
+        bad_profile["profile"]["extra_pointer"] = json!("/extra");
+        assert!(serde_json::from_value::<OAuth2ProviderConfig>(bad_profile).is_err());
 
-    oauth2_json["verified_email_list"]["extra_field"] = json!("nope");
-    assert!(serde_json::from_value::<OAuth2ProviderConfig>(oauth2_json).is_err());
+        oauth2_json["verified_email_list"]["extra_field"] = json!("nope");
+        assert!(serde_json::from_value::<OAuth2ProviderConfig>(oauth2_json).is_err());
+    }
 
     // LoginChallengeOptions
     let mut challenge_json = serde_json::to_value(LoginChallengeOptions::default()).unwrap();
@@ -420,9 +430,12 @@ fn host_config_and_policy_structs_deny_unknown_fields() {
     assert!(serde_json::from_value::<LoginChallengeOptions>(challenge_json).is_err());
 
     // TotpOptions
-    let mut totp_json = serde_json::to_value(TotpOptions::default()).unwrap();
-    totp_json["skew"] = json!(1);
-    assert!(serde_json::from_value::<TotpOptions>(totp_json).is_err());
+    #[cfg(feature = "totp")]
+    {
+        let mut totp_json = serde_json::to_value(TotpOptions::default()).unwrap();
+        totp_json["skew"] = json!(1);
+        assert!(serde_json::from_value::<TotpOptions>(totp_json).is_err());
+    }
 
     // PurposeTokenValidation
     let mut purpose_json =
@@ -431,12 +444,15 @@ fn host_config_and_policy_structs_deny_unknown_fields() {
     assert!(serde_json::from_value::<PurposeTokenValidation>(purpose_json).is_err());
 
     // External protocol inputs and persisted store records keep ignoring unknown fields.
-    let callback_with_extra: JsonValue = json!({
-        "code": "abc",
-        "state": "xyz",
-        "unknown_provider_param": "keep-working"
-    });
-    assert!(serde_json::from_value::<OAuthCallbackInput>(callback_with_extra).is_ok());
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
+    {
+        let callback_with_extra: JsonValue = json!({
+            "code": "abc",
+            "state": "xyz",
+            "unknown_provider_param": "keep-working"
+        });
+        assert!(serde_json::from_value::<OAuthCallbackInput>(callback_with_extra).is_ok());
+    }
 
     let now = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
     let stored_refresh = StoredRefreshToken {
@@ -464,25 +480,29 @@ fn host_config_and_policy_structs_deny_unknown_fields() {
     refresh_json["future_column"] = json!("compatible");
     assert!(serde_json::from_value::<StoredRefreshToken>(refresh_json).is_ok());
 
-    let stored_state = OAuthLoginState {
-        provider_name: "generic".into(),
-        state_hash: "state-hash".into(),
-        code_verifier: "verifier".into(),
-        nonce: "nonce".into(),
-        redirect_uri: "https://app.example.invalid/callback".into(),
-        scopes: vec!["openid".into()],
-        response_mode: OAuthResponseMode::Query,
-        browser_binding_hash: None,
-        authorization_policy: None,
-        created_at: now,
-        expires_at: now + Duration::minutes(10),
-        consumed_at: None,
-    };
-    let mut state_json = serde_json::to_value(stored_state).unwrap();
-    state_json["future_column"] = json!("compatible");
-    assert!(serde_json::from_value::<OAuthLoginState>(state_json).is_ok());
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
+    {
+        let stored_state = OAuthLoginState {
+            provider_name: "generic".into(),
+            state_hash: "state-hash".into(),
+            code_verifier: "verifier".into(),
+            nonce: "nonce".into(),
+            redirect_uri: "https://app.example.invalid/callback".into(),
+            scopes: vec!["openid".into()],
+            response_mode: OAuthResponseMode::Query,
+            browser_binding_hash: None,
+            authorization_policy: None,
+            created_at: now,
+            expires_at: now + Duration::minutes(10),
+            consumed_at: None,
+        };
+        let mut state_json = serde_json::to_value(stored_state).unwrap();
+        state_json["future_column"] = json!("compatible");
+        assert!(serde_json::from_value::<OAuthLoginState>(state_json).is_ok());
+    }
 }
 
+#[cfg(feature = "oidc")]
 #[test]
 fn microsoft_entra_allow_consumer_accounts_alignment() {
     let mut consumers =

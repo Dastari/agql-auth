@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+#[cfg(feature = "graphql")]
 use async_graphql::ErrorExtensions;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::json;
@@ -33,11 +34,15 @@ fn access_token_only_grant_debug_redacts_token() {
 #[test]
 fn public_errors_do_not_leak_internal_details() {
     let err = AuthError::OidcDiscovery("https://idp.example/.well-known leaked".to_string());
-    let gql = err.extend();
-    assert_eq!(gql.message, "authentication service unavailable");
+    #[cfg(feature = "graphql")]
+    {
+        let gql = err.extend();
+        assert_eq!(gql.message, "authentication service unavailable");
+        assert!(!gql.message.contains("idp.example"));
+    }
+    assert_eq!(err.public_message(), "authentication service unavailable");
     assert_eq!(err.public_code(), "AUTH_SERVICE_UNAVAILABLE");
     assert!(err.internal_detail().unwrap().contains("idp.example"));
-    assert!(!gql.message.contains("idp.example"));
 
     let store = AuthError::Store("postgres connection string leaked".to_string());
     assert_eq!(store.public_message(), "authentication service unavailable");

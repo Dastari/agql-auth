@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+#[cfg(all(feature = "graphql", feature = "password"))]
 use async_graphql::{EmptyMutation, EmptySubscription, Object, Schema};
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -9,7 +10,9 @@ use serde_json::{Value as JsonValue, json};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata, stored_user};
+#[cfg(all(feature = "graphql", feature = "password"))]
+use super::stored_user;
+use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata};
 use crate::AuthResult;
 use crate::*;
 
@@ -90,6 +93,7 @@ MwIDAQAB
 
 const OTHER_HS256_SECRET: &str = "different-test-secret-with-32-bytes";
 
+#[cfg(all(feature = "graphql", feature = "password"))]
 struct GuardedQuery;
 
 struct FixedAdditionalRoles;
@@ -106,6 +110,7 @@ impl AdditionalTokenRolesProvider for FixedAdditionalRoles {
     }
 }
 
+#[cfg(all(feature = "graphql", feature = "password"))]
 #[Object]
 impl GuardedQuery {
     #[graphql(guard = "RequireAnyRole::new([\"CatalogEditor\"])")]
@@ -747,6 +752,7 @@ fn rs256_jwks_exports_public_key_only() {
     assert!(!jwks.to_string().contains("PRIVATE KEY"));
 }
 
+#[cfg(all(feature = "graphql", feature = "password"))]
 #[tokio::test]
 async fn inject_http_auth_and_guards_work_with_rs256() {
     let user_store = MemoryUserStore::default();

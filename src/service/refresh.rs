@@ -2,7 +2,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::AuthService;
+#[cfg(feature = "password")]
 use super::password::{DUMMY_PASSWORD_HASH, is_verifiable_password_hash};
+#[cfg(feature = "password")]
 use super::rate_limit::{account_rate_limit_key, principal_rate_limit_key};
 use crate::AuthResult;
 use crate::assurance::{
@@ -12,9 +14,9 @@ use crate::claims::{AccessTokenGrantKind, AccessTokenMetadata};
 use crate::clock::Clock;
 use crate::config::ClientMetadata;
 use crate::errors::AuthError;
-use crate::models::{
-    AuthPayload, AuthRateLimitFlow, AuthUser, RefreshTokenRevocationReason, StoredRefreshToken,
-};
+#[cfg(feature = "password")]
+use crate::models::AuthRateLimitFlow;
+use crate::models::{AuthPayload, AuthUser, RefreshTokenRevocationReason, StoredRefreshToken};
 use crate::refresh_reuse_grace::{RefreshReuseGraceEvent, can_replace_newest, superseded_within};
 use crate::session::{AuthMethod, SessionContext};
 use crate::stores::{RefreshTokenStore, UserStore};
@@ -156,6 +158,7 @@ where
     /// issues a session. Password work awaits the process-wide bounded pool;
     /// saturation returns `AuthServiceUnavailable` and refunds the attempt,
     /// because no password was checked.
+    #[cfg(feature = "password")]
     pub async fn login(
         &self,
         principal: &str,
@@ -702,10 +705,11 @@ where
     /// refreshable sessions because their validity may be per-token.
     ///
     /// ```no_run
+    /// # #[cfg(feature = "password")]
+    /// # async fn email_code_login<U: agql_auth::UserStore + 'static, R: agql_auth::RefreshTokenStore + 'static, C: agql_auth::LoginChallengeStore>(
+    /// # auth: &agql_auth::AuthService<U, R>, users: &U, challenges: &C, challenge_id: uuid::Uuid,
+    /// # submitted_code: &str, metadata: agql_auth::ClientMetadata) -> agql_auth::AuthResult<agql_auth::AuthPayload> {
     /// # use agql_auth::*;
-    /// # async fn email_code_login<U: UserStore + 'static, R: RefreshTokenStore + 'static, C: LoginChallengeStore>(
-    /// # auth: &AuthService<U, R>, users: &U, challenges: &C, challenge_id: uuid::Uuid,
-    /// # submitted_code: &str, metadata: ClientMetadata) -> AuthResult<AuthPayload> {
     /// let verified = auth.verify_login_challenge_with_metadata(
     ///     challenges, challenge_id, submitted_code, metadata.clone(),
     /// ).await?;

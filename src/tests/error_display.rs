@@ -1,3 +1,4 @@
+#[cfg(feature = "graphql")]
 use async_graphql::{EmptyMutation, EmptySubscription, Object, Request, Schema};
 
 use crate::*;
@@ -83,8 +84,10 @@ fn diagnostic_keeps_internal_detail_for_logs() {
     assert_eq!(revoked.diagnostic().to_string(), "api token revoked");
 }
 
+#[cfg(feature = "graphql")]
 struct LeakyQuery;
 
+#[cfg(feature = "graphql")]
 #[Object]
 impl LeakyQuery {
     async fn plain_question_mark(&self) -> async_graphql::Result<bool> {
@@ -95,6 +98,7 @@ impl LeakyQuery {
     }
 }
 
+#[cfg(feature = "graphql")]
 #[tokio::test]
 async fn resolver_plain_question_mark_does_not_send_internal_detail() {
     let schema = Schema::build(LeakyQuery, EmptyMutation, EmptySubscription).finish();

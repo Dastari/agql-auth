@@ -2,12 +2,16 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+#[cfg(feature = "oidc")]
+use crate::OidcTokenResponse;
+#[cfg(feature = "api-tokens")]
+use crate::{ApiTokenPrincipalKind, ApiTokenRevocationReason, StoredApiToken};
 use crate::{
-    ApiTokenPrincipalKind, ApiTokenRevocationReason, AuthRateLimitKey, AuthRateLimitSnapshot,
-    AuthResult, AuthUser, ExternalIdentity, OAuthLoginState, OidcTokenResponse,
-    RefreshTokenRevocationReason, StoredApiToken, StoredLoginChallenge, StoredRefreshToken,
-    StoredUser,
+    AuthRateLimitKey, AuthRateLimitSnapshot, AuthResult, AuthUser, RefreshTokenRevocationReason,
+    StoredLoginChallenge, StoredRefreshToken, StoredUser,
 };
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
+use crate::{ExternalIdentity, OAuthLoginState};
 
 #[async_trait]
 /// Supplies host-owned authorization roles for refreshable access tokens.
@@ -349,8 +353,9 @@ pub trait LoginChallengeStore: Send + Sync {
     ) -> AuthResult<bool>;
 }
 
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 #[async_trait]
-/// Persists OIDC authorization state for one-time callback validation.
+/// Persists OIDC/OAuth 2.0 authorization state for one-time callback validation.
 pub trait OAuthStateStore: Send + Sync {
     /// Inserts an OAuth login state record.
     ///
@@ -395,6 +400,7 @@ pub trait OAuthStateStore: Send + Sync {
     ) -> AuthResult<u64>;
 }
 
+#[cfg(feature = "totp")]
 #[async_trait]
 /// Persists consumed TOTP time steps to prevent code replay.
 ///
@@ -430,8 +436,9 @@ pub trait TotpReplayStore: Send + Sync {
     ) -> AuthResult<bool>;
 }
 
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 #[async_trait]
-/// Stores stable links between external OIDC identities and local users.
+/// Stores stable links between external OIDC/OAuth 2.0 identities and local users.
 pub trait ExternalIdentityStore: Send + Sync {
     /// Finds a linked external identity by provider and stable external subject.
     async fn find_external_identity(
@@ -465,6 +472,7 @@ pub trait ExternalIdentityStore: Send + Sync {
     ) -> AuthResult<()>;
 }
 
+#[cfg(feature = "oidc")]
 #[async_trait]
 /// Optional storage for provider tokens.
 ///
@@ -483,6 +491,7 @@ pub trait OAuthTokenStore: Send + Sync {
     ) -> AuthResult<()>;
 }
 
+#[cfg(feature = "api-tokens")]
 #[async_trait]
 /// Persists long-lived opaque API/service tokens.
 ///

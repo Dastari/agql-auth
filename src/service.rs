@@ -1,23 +1,30 @@
+#[cfg(feature = "password")]
 mod challenge;
 mod delegation;
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 mod external_login;
 mod fixed_audience;
 mod jwt_keys;
+#[cfg(feature = "password")]
 mod password;
 mod password_reset;
 mod purpose_token;
 mod rate_limit;
 mod refresh;
+#[cfg(feature = "totp")]
 mod totp;
 
 pub use fixed_audience::{FixedAudienceDelegation, FixedAudienceDelegations};
 pub(crate) use jwt_keys::JwtKeyMaterial;
 pub use refresh::SessionIssueRequest;
+#[cfg(feature = "totp")]
 pub use totp::TotpVerificationRequest;
 
 use std::sync::Arc;
 
+#[cfg(feature = "password")]
 use argon2::Argon2;
+#[cfg(feature = "graphql")]
 use async_graphql::Data;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Serialize;
@@ -25,6 +32,7 @@ use serde_json::Value as JsonValue;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+#[cfg(feature = "password")]
 use self::password::dummy_password_hash;
 use crate::AuthResult;
 use crate::claims::{AccessTokenGrantKind, ClaimRequirements, PresentedConfirmation};
@@ -58,11 +66,15 @@ pub struct AuthService<U, R> {
     pub(super) refresh_store: Arc<R>,
     pub(super) rate_limit_store: Arc<dyn AuthRateLimitStore>,
     pub(super) rate_limit_clock: Arc<dyn Clock>,
+    #[cfg_attr(not(feature = "password"), allow(dead_code))]
     pub(super) login_challenge_clock: Arc<dyn Clock>,
+    #[cfg(feature = "password")]
     pub(super) argon2: Argon2<'static>,
     /// Hash verified for unknown and disabled users: same parameters as new
     /// hashes, so its cost matches a current user's.
+    #[cfg(feature = "password")]
     pub(super) dummy_password_hash: Arc<str>,
+    #[cfg(feature = "password")]
     pub(super) password_executor: Arc<crate::password_work::PasswordWorkPool>,
     pub(super) jwt_keys: JwtKeyMaterial,
     access_token_validator: AccessTokenValidator,
@@ -74,7 +86,7 @@ pub struct AuthService<U, R> {
     pub(super) refresh_reuse_grace: Option<Duration>,
     pub(super) refresh_reuse_grace_observer: Option<Arc<dyn RefreshReuseGraceObserver>>,
     pub(super) fixed_delegation_audiences: Vec<String>,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "password"))]
     pub(super) password_work: Arc<std::sync::Mutex<Vec<String>>>,
     #[cfg(test)]
     pub(super) token_work: std::sync::atomic::AtomicUsize,
@@ -156,7 +168,9 @@ where
             validator_builder = validator_builder.accept_hs256(true);
         }
         let access_token_validator = validator_builder.build()?;
+        #[cfg(feature = "password")]
         let argon2 = config.password_hashing.argon2()?;
+        #[cfg(feature = "password")]
         let dummy_password_hash = dummy_password_hash(&config.password_hashing, &argon2)?;
         let rate_limit_store: Arc<dyn AuthRateLimitStore> = rate_limit_store;
 
@@ -177,10 +191,13 @@ where
             rate_limit_store,
             rate_limit_clock,
             login_challenge_clock: Arc::new(SystemClock),
+            #[cfg(feature = "password")]
             argon2,
+            #[cfg(feature = "password")]
             dummy_password_hash,
+            #[cfg(feature = "password")]
             password_executor: crate::password_work::PasswordWorkPool::shared(),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "password"))]
             password_work: Arc::default(),
             #[cfg(test)]
             token_work: std::sync::atomic::AtomicUsize::new(0),
@@ -295,6 +312,7 @@ where
     ///
     /// Pass the same pool to several services to share one budget, or a
     /// separate pool to isolate them.
+    #[cfg(feature = "password")]
     pub fn with_password_work_pool(mut self, pool: Arc<crate::PasswordWorkPool>) -> Self {
         self.password_executor = pool;
         self
@@ -430,6 +448,7 @@ where
     /// Passing `None` leaves the request unauthenticated. Tokens carrying a
     /// `cnf` binding always fail closed here; use
     /// [`Self::inject_http_auth_with_confirmation`].
+    #[cfg(feature = "graphql")]
     pub fn inject_http_auth(
         &self,
         request: async_graphql::Request,
@@ -444,6 +463,7 @@ where
     /// proof-of-possession key for this request.
     ///
     /// Tokens carrying `cnf` always fail closed when `presented` is `None`.
+    #[cfg(feature = "graphql")]
     pub fn inject_http_auth_with_confirmation(
         &self,
         request: async_graphql::Request,
@@ -463,6 +483,7 @@ where
     ///
     /// Tokens carrying a `cnf` binding always fail closed here; use
     /// [`Self::authenticate_connection_init_value_with_confirmation`].
+    #[cfg(feature = "graphql")]
     pub fn authenticate_connection_init_value(
         &self,
         value: &JsonValue,
@@ -478,6 +499,7 @@ where
     /// With no `authorization_keys`, an `authorization` / `Authorization` value
     /// requires the `Bearer` scheme and an `access_token` / `accessToken` value
     /// carries the bare token. Custom keys require the `Bearer` scheme.
+    #[cfg(feature = "graphql")]
     pub fn authenticate_connection_init_value_with_confirmation(
         &self,
         value: &JsonValue,

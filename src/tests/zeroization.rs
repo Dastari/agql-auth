@@ -1,18 +1,31 @@
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 use std::future::Future;
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 use std::pin::pin;
 use std::sync::Arc;
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 use std::task::{Context, Poll, Waker};
 
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 use async_trait::async_trait;
-use serde_json::{Value as JsonValue, json};
-use time::{Duration, OffsetDateTime};
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
+use serde_json::Value as JsonValue;
+#[cfg(feature = "oidc")]
+use serde_json::json;
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
+use time::Duration;
+use time::OffsetDateTime;
 use uuid::Uuid;
+#[cfg(feature = "totp")]
 use zeroize::Zeroizing;
 
 use super::jwt_signing::{RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A};
 use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata};
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 use crate::AuthResult;
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 use crate::client_auth::{ZeroizingPairs, zeroize_pairs, zeroizing_pairs_drop_count};
 use crate::*;
 
@@ -33,6 +46,7 @@ fn sample_user() -> AuthUser {
     }
 }
 
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 fn sample_oauth_state() -> OAuthLoginState {
     OAuthLoginState {
         provider_name: "provider".into(),
@@ -139,46 +153,62 @@ async fn auth_service_scrubs_raw_signing_secrets_after_constructing_keys() {
 
 #[test]
 fn secret_holding_models_implement_drop_and_zeroize_secret_fields() {
-    assert!(std::mem::needs_drop::<TotpSecret>());
-    assert!(std::mem::needs_drop::<TotpProvisioning>());
-    assert!(std::mem::needs_drop::<OAuthLoginState>());
+    #[cfg(feature = "totp")]
+    {
+        assert!(std::mem::needs_drop::<TotpSecret>());
+        assert!(std::mem::needs_drop::<TotpProvisioning>());
+    }
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
+    {
+        assert!(std::mem::needs_drop::<OAuthLoginState>());
+        assert!(std::mem::needs_drop::<OAuthCallbackInput>());
+    }
     assert!(std::mem::needs_drop::<AuthPayload>());
-    assert!(std::mem::needs_drop::<IssuedApiToken>());
+    #[cfg(feature = "api-tokens")]
+    {
+        assert!(std::mem::needs_drop::<IssuedApiToken>());
+        assert!(std::mem::needs_drop::<StoredApiToken>());
+    }
     assert!(std::mem::needs_drop::<IssuedPurposeToken>());
     assert!(std::mem::needs_drop::<PasswordResetToken>());
     assert!(std::mem::needs_drop::<IssuedLoginChallenge>());
+    #[cfg(feature = "oidc")]
     assert!(std::mem::needs_drop::<OidcAuthorizationRequest>());
-    assert!(std::mem::needs_drop::<OAuthCallbackInput>());
     assert!(std::mem::needs_drop::<StoredUser>());
     assert!(std::mem::needs_drop::<StoredRefreshToken>());
-    assert!(std::mem::needs_drop::<StoredApiToken>());
     assert!(std::mem::needs_drop::<StoredLoginChallenge>());
 
-    let mut totp_secret = TotpSecret {
-        raw_secret: SENTINEL.as_bytes().to_vec(),
-        base32_secret: SENTINEL.into(),
-    };
-    totp_secret.zeroize_secrets();
-    assert!(totp_secret.raw_secret.is_empty());
-    assert!(totp_secret.base32_secret.is_empty());
+    #[cfg(feature = "totp")]
+    {
+        let mut totp_secret = TotpSecret {
+            raw_secret: SENTINEL.as_bytes().to_vec(),
+            base32_secret: SENTINEL.into(),
+        };
+        totp_secret.zeroize_secrets();
+        assert!(totp_secret.raw_secret.is_empty());
+        assert!(totp_secret.base32_secret.is_empty());
 
-    let mut totp_provisioning = TotpProvisioning {
-        issuer: "agql-auth".into(),
-        account_name: "alice@example.invalid".into(),
-        secret: SENTINEL.into(),
-        uri: format!("otpauth://totp/x?secret={SENTINEL}"),
-    };
-    totp_provisioning.zeroize_secrets();
-    assert!(totp_provisioning.secret.is_empty());
-    assert!(totp_provisioning.uri.is_empty());
-    assert_eq!(totp_provisioning.issuer, "agql-auth");
+        let mut totp_provisioning = TotpProvisioning {
+            issuer: "agql-auth".into(),
+            account_name: "alice@example.invalid".into(),
+            secret: SENTINEL.into(),
+            uri: format!("otpauth://totp/x?secret={SENTINEL}"),
+        };
+        totp_provisioning.zeroize_secrets();
+        assert!(totp_provisioning.secret.is_empty());
+        assert!(totp_provisioning.uri.is_empty());
+        assert_eq!(totp_provisioning.issuer, "agql-auth");
+    }
 
-    let mut oauth_state = sample_oauth_state();
-    oauth_state.zeroize_secrets();
-    assert!(oauth_state.code_verifier.is_empty());
-    assert!(oauth_state.nonce.is_empty());
-    assert!(oauth_state.state_hash.is_empty());
-    assert_eq!(oauth_state.browser_binding_hash.as_deref(), Some(""));
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
+    {
+        let mut oauth_state = sample_oauth_state();
+        oauth_state.zeroize_secrets();
+        assert!(oauth_state.code_verifier.is_empty());
+        assert!(oauth_state.nonce.is_empty());
+        assert!(oauth_state.state_hash.is_empty());
+        assert_eq!(oauth_state.browser_binding_hash.as_deref(), Some(""));
+    }
 
     let mut payload = AuthPayload {
         user: sample_user(),
@@ -191,21 +221,24 @@ fn secret_holding_models_implement_drop_and_zeroize_secret_fields() {
     assert!(payload.access_token.is_empty());
     assert!(payload.refresh_token.is_empty());
 
-    let mut api_token = IssuedApiToken {
-        token_id: Uuid::new_v4(),
-        token: SENTINEL.into(),
-        display_name: "svc-token".into(),
-        subject: "svc".into(),
-        principal_kind: ApiTokenPrincipalKind::service(),
-        scopes: vec![],
-        audience: None,
-        resource_type: None,
-        resource_id: None,
-        created_at: now(),
-        expires_at: now(),
-    };
-    api_token.zeroize_secrets();
-    assert!(api_token.token.is_empty());
+    #[cfg(feature = "api-tokens")]
+    {
+        let mut api_token = IssuedApiToken {
+            token_id: Uuid::new_v4(),
+            token: SENTINEL.into(),
+            display_name: "svc-token".into(),
+            subject: "svc".into(),
+            principal_kind: ApiTokenPrincipalKind::service(),
+            scopes: vec![],
+            audience: None,
+            resource_type: None,
+            resource_id: None,
+            created_at: now(),
+            expires_at: now(),
+        };
+        api_token.zeroize_secrets();
+        assert!(api_token.token.is_empty());
+    }
 
     let mut purpose_token = IssuedPurposeToken {
         token: SENTINEL.into(),
@@ -241,30 +274,36 @@ fn secret_holding_models_implement_drop_and_zeroize_secret_fields() {
     issued_challenge.zeroize_secrets();
     assert!(issued_challenge.code.is_empty());
 
-    let mut auth_req = OidcAuthorizationRequest {
-        authorization_url: format!("https://idp.example.invalid/auth?state={SENTINEL}"),
-        provider_name: "idp".into(),
-        state: SENTINEL.into(),
-        nonce: SENTINEL.into(),
-        code_challenge: "challenge".into(),
-        browser_binding: Some(SENTINEL.into()),
-        authorization_policy: None,
-        expires_at: now(),
-    };
-    auth_req.zeroize_secrets();
-    assert!(auth_req.authorization_url.is_empty());
-    assert!(auth_req.state.is_empty());
-    assert!(auth_req.nonce.is_empty());
-    assert_eq!(auth_req.browser_binding.as_deref(), Some(""));
+    #[cfg(feature = "oidc")]
+    {
+        let mut auth_req = OidcAuthorizationRequest {
+            authorization_url: format!("https://idp.example.invalid/auth?state={SENTINEL}"),
+            provider_name: "idp".into(),
+            state: SENTINEL.into(),
+            nonce: SENTINEL.into(),
+            code_challenge: "challenge".into(),
+            browser_binding: Some(SENTINEL.into()),
+            authorization_policy: None,
+            expires_at: now(),
+        };
+        auth_req.zeroize_secrets();
+        assert!(auth_req.authorization_url.is_empty());
+        assert!(auth_req.state.is_empty());
+        assert!(auth_req.nonce.is_empty());
+        assert_eq!(auth_req.browser_binding.as_deref(), Some(""));
+    }
 
-    let mut callback = OAuthCallbackInput::code_and_state(SENTINEL, SENTINEL)
-        .with_browser_binding(SENTINEL)
-        .with_issuer("https://idp.example.invalid");
-    callback.zeroize_secrets();
-    assert_eq!(callback.code.as_deref(), Some(""));
-    assert_eq!(callback.state.as_deref(), Some(""));
-    assert_eq!(callback.browser_binding.as_deref(), Some(""));
-    assert_eq!(callback.iss.as_deref(), Some("https://idp.example.invalid"));
+    #[cfg(any(feature = "oidc", feature = "oauth2"))]
+    {
+        let mut callback = OAuthCallbackInput::code_and_state(SENTINEL, SENTINEL)
+            .with_browser_binding(SENTINEL)
+            .with_issuer("https://idp.example.invalid");
+        callback.zeroize_secrets();
+        assert_eq!(callback.code.as_deref(), Some(""));
+        assert_eq!(callback.state.as_deref(), Some(""));
+        assert_eq!(callback.browser_binding.as_deref(), Some(""));
+        assert_eq!(callback.iss.as_deref(), Some("https://idp.example.invalid"));
+    }
 
     let mut stored_user = StoredUser {
         id: "user-1".into(),
@@ -301,25 +340,28 @@ fn secret_holding_models_implement_drop_and_zeroize_secret_fields() {
     stored_refresh.zeroize_secrets();
     assert!(stored_refresh.token_hash.is_empty());
 
-    let mut stored_api = StoredApiToken {
-        id: Uuid::new_v4(),
-        token_hash: SENTINEL.into(),
-        display_name: "svc".into(),
-        subject: "svc".into(),
-        principal_kind: ApiTokenPrincipalKind::service(),
-        scopes: vec![],
-        audience: None,
-        resource_type: None,
-        resource_id: None,
-        created_at: now(),
-        expires_at: now(),
-        last_used_at: None,
-        revoked_at: None,
-        user_agent: None,
-        ip_address: None,
-    };
-    stored_api.zeroize_secrets();
-    assert!(stored_api.token_hash.is_empty());
+    #[cfg(feature = "api-tokens")]
+    {
+        let mut stored_api = StoredApiToken {
+            id: Uuid::new_v4(),
+            token_hash: SENTINEL.into(),
+            display_name: "svc".into(),
+            subject: "svc".into(),
+            principal_kind: ApiTokenPrincipalKind::service(),
+            scopes: vec![],
+            audience: None,
+            resource_type: None,
+            resource_id: None,
+            created_at: now(),
+            expires_at: now(),
+            last_used_at: None,
+            revoked_at: None,
+            user_agent: None,
+            ip_address: None,
+        };
+        stored_api.zeroize_secrets();
+        assert!(stored_api.token_hash.is_empty());
+    }
 
     let mut stored_challenge = StoredLoginChallenge {
         id: Uuid::new_v4(),
@@ -336,6 +378,7 @@ fn secret_holding_models_implement_drop_and_zeroize_secret_fields() {
     assert!(stored_challenge.code_hash.is_empty());
 }
 
+#[cfg(feature = "totp")]
 #[test]
 fn decode_base32_secret_returns_zeroizing_buffer() {
     let encoded = data_encoding::BASE32_NOPAD.encode(b"0123456789abcdef0123");
@@ -344,6 +387,7 @@ fn decode_base32_secret_returns_zeroizing_buffer() {
     assert!(std::mem::needs_drop::<Zeroizing<Vec<u8>>>());
 }
 
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 #[test]
 fn zeroizing_pairs_clears_entries_and_runs_drop_guard() {
     let mut raw = vec![("Authorization".to_string(), format!("Bearer {SENTINEL}"))];
@@ -362,11 +406,13 @@ fn zeroizing_pairs_clears_entries_and_runs_drop_guard() {
     assert_eq!(zeroizing_pairs_drop_count(), before + 1);
 }
 
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 struct PendingHttpClient {
     entered: Arc<AtomicBool>,
     discovery_doc: JsonValue,
 }
 
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 #[async_trait]
 impl OAuthHttpClient for PendingHttpClient {
     async fn get_json(&self, _url: &str) -> AuthResult<JsonValue> {
@@ -406,89 +452,96 @@ impl OAuthHttpClient for PendingHttpClient {
     }
 }
 
+#[cfg(any(feature = "oidc", feature = "oauth2"))]
 #[test]
 fn cancelled_oidc_and_oauth2_requests_still_drop_zeroizing_pairs() {
     let mut cx = Context::from_waker(Waker::noop());
+    let state = sample_oauth_state();
 
     // 1. OIDC exchange_code with ClientSecretBasic holds both `headers` and `form`
     //    across the `.await`. Cancelling the future must drop both guards.
-    let oidc_entered = Arc::new(AtomicBool::new(false));
-    let oidc_http = Arc::new(PendingHttpClient {
-        entered: oidc_entered.clone(),
-        discovery_doc: json!({
-            "issuer": "https://idp.example.invalid",
-            "authorization_endpoint": "https://idp.example.invalid/authorize",
-            "token_endpoint": "https://idp.example.invalid/token",
-            "jwks_uri": "https://idp.example.invalid/jwks"
-        }),
-    });
-    let mut oidc_config = OidcProviderConfig::new(
-        "oidc-cancel",
-        "https://idp.example.invalid/.well-known/openid-configuration",
-        "client-id",
-        "https://app.example.invalid/callback",
-    );
-    oidc_config.client_secret = Some(SENTINEL.into());
-    oidc_config.token_endpoint_auth_method = TokenEndpointAuthMethod::ClientSecretBasic;
-    let oidc = OidcProvider::new(oidc_config, oidc_http).unwrap();
-    let state = sample_oauth_state();
-
-    let before = zeroizing_pairs_drop_count();
+    #[cfg(feature = "oidc")]
     {
-        let mut fut = pin!(oidc.exchange_code("auth-code", &state));
-        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
-        assert!(oidc_entered.load(Ordering::SeqCst));
-        assert_eq!(zeroizing_pairs_drop_count(), before);
+        let oidc_entered = Arc::new(AtomicBool::new(false));
+        let oidc_http = Arc::new(PendingHttpClient {
+            entered: oidc_entered.clone(),
+            discovery_doc: json!({
+                "issuer": "https://idp.example.invalid",
+                "authorization_endpoint": "https://idp.example.invalid/authorize",
+                "token_endpoint": "https://idp.example.invalid/token",
+                "jwks_uri": "https://idp.example.invalid/jwks"
+            }),
+        });
+        let mut oidc_config = OidcProviderConfig::new(
+            "oidc-cancel",
+            "https://idp.example.invalid/.well-known/openid-configuration",
+            "client-id",
+            "https://app.example.invalid/callback",
+        );
+        oidc_config.client_secret = Some(SENTINEL.into());
+        oidc_config.token_endpoint_auth_method = TokenEndpointAuthMethod::ClientSecretBasic;
+        let oidc = OidcProvider::new(oidc_config, oidc_http).unwrap();
+
+        let before = zeroizing_pairs_drop_count();
+        {
+            let mut fut = pin!(oidc.exchange_code("auth-code", &state));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(oidc_entered.load(Ordering::SeqCst));
+            assert_eq!(zeroizing_pairs_drop_count(), before);
+        }
+        assert_eq!(
+            zeroizing_pairs_drop_count(),
+            before + 2,
+            "cancelling OidcProvider::exchange_code must drop both headers and form ZeroizingPairs"
+        );
     }
-    assert_eq!(
-        zeroizing_pairs_drop_count(),
-        before + 2,
-        "cancelling OidcProvider::exchange_code must drop both headers and form ZeroizingPairs"
-    );
 
     // 2. OAuth2 exchange_code holds both `headers` and `form` across `.await`.
-    let oauth2_entered = Arc::new(AtomicBool::new(false));
-    let oauth2_http = Arc::new(PendingHttpClient {
-        entered: oauth2_entered.clone(),
-        discovery_doc: JsonValue::Null,
-    });
-    let mut oauth2_config = OAuth2ProviderConfig::new(
-        "oauth2-cancel",
-        "https://idp.example.invalid/authorize",
-        "https://idp.example.invalid/token",
-        "https://idp.example.invalid/userinfo",
-        "client-id",
-        "https://app.example.invalid/callback",
-    );
-    oauth2_config.client_secret = Some(SENTINEL.into());
-    oauth2_config.token_endpoint_auth_method = TokenEndpointAuthMethod::ClientSecretBasic;
-    let oauth2 = OAuth2Provider::new(oauth2_config, oauth2_http).unwrap();
-
-    let before = zeroizing_pairs_drop_count();
+    #[cfg(feature = "oauth2")]
     {
-        let mut fut = pin!(oauth2.exchange_code("auth-code", &state));
-        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
-        assert!(oauth2_entered.load(Ordering::SeqCst));
-        assert_eq!(zeroizing_pairs_drop_count(), before);
-    }
-    assert_eq!(
-        zeroizing_pairs_drop_count(),
-        before + 2,
-        "cancelling OAuth2Provider::exchange_code must drop both headers and form ZeroizingPairs"
-    );
+        let oauth2_entered = Arc::new(AtomicBool::new(false));
+        let oauth2_http = Arc::new(PendingHttpClient {
+            entered: oauth2_entered.clone(),
+            discovery_doc: JsonValue::Null,
+        });
+        let mut oauth2_config = OAuth2ProviderConfig::new(
+            "oauth2-cancel",
+            "https://idp.example.invalid/authorize",
+            "https://idp.example.invalid/token",
+            "https://idp.example.invalid/userinfo",
+            "client-id",
+            "https://app.example.invalid/callback",
+        );
+        oauth2_config.client_secret = Some(SENTINEL.into());
+        oauth2_config.token_endpoint_auth_method = TokenEndpointAuthMethod::ClientSecretBasic;
+        let oauth2 = OAuth2Provider::new(oauth2_config, oauth2_http).unwrap();
 
-    // 3. OAuth2 fetch_profile / bearer_get holds Authorization Bearer header across `.await`.
-    oauth2_entered.store(false, Ordering::SeqCst);
-    let before = zeroizing_pairs_drop_count();
-    {
-        let mut fut = pin!(oauth2.fetch_profile(SENTINEL));
-        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
-        assert!(oauth2_entered.load(Ordering::SeqCst));
-        assert_eq!(zeroizing_pairs_drop_count(), before);
+        let before = zeroizing_pairs_drop_count();
+        {
+            let mut fut = pin!(oauth2.exchange_code("auth-code", &state));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(oauth2_entered.load(Ordering::SeqCst));
+            assert_eq!(zeroizing_pairs_drop_count(), before);
+        }
+        assert_eq!(
+            zeroizing_pairs_drop_count(),
+            before + 2,
+            "cancelling OAuth2Provider::exchange_code must drop both headers and form ZeroizingPairs"
+        );
+
+        // 3. OAuth2 fetch_profile / bearer_get holds Authorization Bearer header across `.await`.
+        oauth2_entered.store(false, Ordering::SeqCst);
+        let before = zeroizing_pairs_drop_count();
+        {
+            let mut fut = pin!(oauth2.fetch_profile(SENTINEL));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(oauth2_entered.load(Ordering::SeqCst));
+            assert_eq!(zeroizing_pairs_drop_count(), before);
+        }
+        assert_eq!(
+            zeroizing_pairs_drop_count(),
+            before + 1,
+            "cancelling OAuth2Provider::bearer_get must drop the Authorization header ZeroizingPairs"
+        );
     }
-    assert_eq!(
-        zeroizing_pairs_drop_count(),
-        before + 1,
-        "cancelling OAuth2Provider::bearer_get must drop the Authorization header ZeroizingPairs"
-    );
 }

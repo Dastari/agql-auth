@@ -78,12 +78,14 @@ pub struct AuthConfig {
     /// Abuse-protection settings for credential and request flows.
     pub rate_limits: AuthRateLimitConfig,
     /// Argon2id parameters and the password length cap.
+    #[cfg(feature = "password")]
     pub password_hashing: PasswordHashingConfig,
 }
 
 impl fmt::Debug for AuthConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuthConfig")
+        let mut debug = f.debug_struct("AuthConfig");
+        debug
             .field("issuer", &self.issuer)
             .field("audience", &self.audience)
             .field("jwt_signing", &self.jwt_signing)
@@ -104,9 +106,10 @@ impl fmt::Debug for AuthConfig {
                 &self.access_token_scope_claim_format,
             )
             .field("legacy_scope_claims", &self.legacy_scope_claims)
-            .field("rate_limits", &self.rate_limits)
-            .field("password_hashing", &self.password_hashing)
-            .finish()
+            .field("rate_limits", &self.rate_limits);
+        #[cfg(feature = "password")]
+        debug.field("password_hashing", &self.password_hashing);
+        debug.finish()
     }
 }
 
@@ -139,6 +142,7 @@ impl AuthConfig {
             access_token_scope_claim_format: AccessTokenScopeClaimFormat::Standard,
             legacy_scope_claims: LegacyScopeClaims::Reject,
             rate_limits: AuthRateLimitConfig::default(),
+            #[cfg(feature = "password")]
             password_hashing: PasswordHashingConfig::default(),
         }
     }
@@ -169,6 +173,7 @@ impl AuthConfig {
             access_token_scope_claim_format: AccessTokenScopeClaimFormat::Standard,
             legacy_scope_claims: LegacyScopeClaims::Reject,
             rate_limits: AuthRateLimitConfig::default(),
+            #[cfg(feature = "password")]
             password_hashing: PasswordHashingConfig::default(),
         }
     }
@@ -286,6 +291,7 @@ impl AuthConfig {
     }
 
     /// Sets Argon2id password-hashing configuration and password length cap.
+    #[cfg(feature = "password")]
     #[must_use]
     pub fn with_password_hashing(mut self, password_hashing: PasswordHashingConfig) -> Self {
         self.password_hashing = password_hashing;
@@ -310,6 +316,7 @@ impl AuthConfig {
 
     pub(crate) fn validate_settings_at(&self, now: time::OffsetDateTime) -> crate::AuthResult<()> {
         self.rate_limits.validate_at(now)?;
+        #[cfg(feature = "password")]
         self.password_hashing.argon2()?;
         if self.issuer.trim().is_empty() || self.audience.trim().is_empty() {
             return Err(AuthError::InvalidConfiguration(
@@ -364,8 +371,10 @@ impl AuthConfig {
 }
 
 /// Default for [`PasswordHashingConfig::max_password_bytes`].
+#[cfg(feature = "password")]
 pub const DEFAULT_MAX_PASSWORD_BYTES: usize = 1024;
 /// Upper bound for [`PasswordHashingConfig::max_password_bytes`].
+#[cfg(feature = "password")]
 pub const MAX_PASSWORD_BYTES_LIMIT: usize = 4096;
 
 /// Argon2id parameters for new password hashes, and the password length cap.
@@ -375,6 +384,7 @@ pub const MAX_PASSWORD_BYTES_LIMIT: usize = 4096;
 /// [`crate::AuthService::password_hash_needs_rehash`] to find hashes made with
 /// other parameters and replace them. The defaults match the `argon2` crate's
 /// defaults (19 MiB, 2 iterations, 1 lane), the OWASP minimum for Argon2id.
+#[cfg(feature = "password")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PasswordHashingConfig {
@@ -394,6 +404,7 @@ pub struct PasswordHashingConfig {
     pub parallelism: u32,
 }
 
+#[cfg(feature = "password")]
 impl Default for PasswordHashingConfig {
     fn default() -> Self {
         Self {
@@ -405,6 +416,7 @@ impl Default for PasswordHashingConfig {
     }
 }
 
+#[cfg(feature = "password")]
 impl PasswordHashingConfig {
     /// Creates the default Argon2id password-hashing configuration.
     pub fn new() -> Self {

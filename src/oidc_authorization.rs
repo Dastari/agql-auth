@@ -34,6 +34,7 @@ pub enum OidcPrompt {
 }
 
 impl OidcPrompt {
+    #[cfg_attr(not(feature = "oidc"), allow(dead_code))]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -191,6 +192,7 @@ impl OidcAuthorizationPolicy {
         self.essential_acrs_value.as_deref()
     }
 
+    #[cfg_attr(not(feature = "oidc"), allow(dead_code))]
     pub(crate) fn prompt_parameter(&self) -> Option<String> {
         (!self.prompt.is_empty()).then(|| {
             self.prompt
@@ -201,6 +203,7 @@ impl OidcAuthorizationPolicy {
         })
     }
 
+    #[cfg_attr(not(feature = "oidc"), allow(dead_code))]
     pub(crate) fn acr_values_parameter(&self) -> Option<String> {
         (!self.acr_values.is_empty()).then(|| self.acr_values.join(" "))
     }
@@ -243,6 +246,7 @@ impl OidcAuthorizationPolicy {
         Ok(Some(serialized))
     }
 
+    #[cfg_attr(not(feature = "oidc"), allow(dead_code))]
     pub(crate) fn validate_stored(&self) -> AuthResult<()> {
         match self.version {
             1 if self.essential_acrs_value.is_some() => {
@@ -439,6 +443,7 @@ impl OidcAuthorizationOutcome {
     }
 }
 
+#[cfg_attr(not(feature = "oidc"), allow(dead_code))]
 pub(crate) fn validate_acrs(values: &[String]) -> AuthResult<()> {
     validate_values("acrs", values, false).map_err(|error| {
         AuthError::OidcTokenValidation(
