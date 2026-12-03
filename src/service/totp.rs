@@ -1,5 +1,5 @@
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
@@ -10,7 +10,7 @@ use crate::models::{TotpOptions, TotpProvisioning, TotpSecret};
 use crate::stores::{RefreshTokenStore, TotpReplayStore, UserStore};
 use crate::util::{
     MAX_GENERATED_TOTP_SECRET_BYTES, MIN_GENERATED_TOTP_SECRET_BYTES, decode_base32_secret,
-    fill_os_random, generate_totp_code_for_step, totp_step, validate_totp_options,
+    fill_os_random, generate_totp_value_for_step, totp_step, validate_totp_options,
 };
 use crate::{AuthError, AuthResult};
 
@@ -114,6 +114,11 @@ where
         now: OffsetDateTime,
         metadata: ClientMetadata,
     ) -> AuthResult<()> {
+        if principal_id.trim().is_empty() {
+            return Err(AuthError::InvalidConfiguration(
+                "totp principal_id must not be empty".to_string(),
+            ));
+        }
         let policy = &self.config.rate_limits.credential;
         let secret = prepare_totp_secret(secret_base32, &options)?;
         let rate_limit_keys = self.rate_limit_keys(
@@ -201,6 +206,11 @@ where
     where
         S: TotpReplayStore,
     {
+        if principal_id.trim().is_empty() {
+            return Err(AuthError::InvalidConfiguration(
+                "totp principal_id must not be empty".to_string(),
+            ));
+        }
         let policy = &self.config.rate_limits.credential;
         let secret = prepare_totp_secret(secret_base32, &options)?;
         let rate_limit_keys = self.rate_limit_keys(
@@ -264,29 +274,46 @@ fn match_totp_code(
     options: &TotpOptions,
     now: OffsetDateTime,
 ) -> AuthResult<i64> {
-    if !code.chars().all(|ch| ch.is_ascii_digit()) {
+    let expected_len = usize::try_from(options.digits)
+        .map_err(|_| AuthError::InvalidConfiguration("invalid totp digits".to_string()))?;
+    if code.len() != expected_len || !code.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(AuthError::InvalidTotpCode);
     }
+    let submitted_value = code
+        .bytes()
+        .fold(0u32, |acc, byte| acc * 10 + u32::from(byte - b'0'));
 
     let current_step = totp_step(now, options.period_seconds)?;
     let skew = i64::try_from(options.allowed_skew)
         .map_err(|_| AuthError::InvalidConfiguration("invalid totp skew".to_string()))?;
 
+    let mut matched = Choice::from(0u8);
+    let mut matched_step = 0i64;
+
     for offset in -skew..=skew {
-        let step = current_step + offset;
+        let step = current_step.checked_add(offset).ok_or_else(|| {
+            AuthError::InvalidConfiguration("totp step arithmetic overflowed".to_string())
+        })?;
         if step < 0 {
             continue;
         }
-        let expected = generate_totp_code_for_step(
+        let expected = generate_totp_value_for_step(
             secret,
             u64::try_from(step)
                 .map_err(|_| AuthError::InvalidConfiguration("invalid totp step".to_string()))?,
             options.digits,
         )?;
-        if expected.as_bytes().ct_eq(code.as_bytes()).into() {
-            return Ok(step);
-        }
+        let step_matches = expected.ct_eq(&submitted_value);
+        // Evaluate every step in the skew window without early return while
+        // preserving earliest-step precedence if two steps share a code.
+        let take_step = step_matches & !matched;
+        matched_step = i64::conditional_select(&matched_step, &step, take_step);
+        matched |= step_matches;
     }
 
-    Err(AuthError::InvalidTotpCode)
+    if bool::from(matched) {
+        Ok(matched_step)
+    } else {
+        Err(AuthError::InvalidTotpCode)
+    }
 }
