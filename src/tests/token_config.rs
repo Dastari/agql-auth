@@ -42,10 +42,10 @@ async fn user_principal_exposes_its_access_token_expiry() {
         OffsetDateTime::from_unix_timestamp(payload.access_token_expires_at.unix_timestamp())
             .unwrap();
     assert_eq!(user.token_claims.expires_at, Some(expected));
-    assert_eq!(AuthPrincipal::User(user).expires_at(), Some(expected));
+    assert_eq!(AuthPrincipal::from(user).expires_at(), Some(expected));
 
     assert_eq!(
-        AuthPrincipal::User(AuthUser {
+        AuthPrincipal::from(AuthUser {
             user_id: "u".into(),
             session_id: uuid::Uuid::new_v4(),
             roles: vec![],

@@ -288,13 +288,16 @@ fn rotating_jwks_supports_unknown_kid_cooldown_and_replace() {
     )
     .unwrap();
 
-    assert!(set.begin_forced_refresh());
-    assert!(!set.begin_forced_refresh());
-    set.end_forced_refresh();
+    let guard = set
+        .begin_forced_refresh()
+        .expect("first refresh acquires guard");
+    assert!(!set.should_force_refresh_for_unknown_kid());
+    assert!(set.begin_forced_refresh().is_none());
+    drop(guard);
     clock.advance_seconds(31);
     assert!(set.should_force_refresh_for_unknown_kid());
-    assert!(set.begin_forced_refresh());
-    set.replace_jwks(&jwks_a).unwrap();
+    let guard = set.begin_forced_refresh().expect("refresh after cooldown");
+    guard.replace_jwks(&jwks_a).unwrap();
     assert!(set.resolve(Some("auth-key-1")).is_ok());
 }
 

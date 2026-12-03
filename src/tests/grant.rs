@@ -242,7 +242,7 @@ async fn session_bound_grant_preserves_active_session_and_current_assurance_with
         .unwrap();
     assert_eq!(decoded.session_id, original.user.session_id);
     assert_eq!(
-        AuthPrincipal::User(decoded.clone())
+        AuthPrincipal::from(decoded.clone())
             .reference()
             .session_id
             .as_deref(),
@@ -466,7 +466,7 @@ async fn session_bound_request_validates_ttl_reserved_and_security_bindings() {
 
     let mut unversioned_user = verified_user();
     unversioned_user.token_claims.expires_at = Some(OffsetDateTime::now_utc() + Duration::hours(1));
-    let unversioned = AuthPrincipal::User(unversioned_user);
+    let unversioned = AuthPrincipal::from(unversioned_user);
     let unversioned = ResolvedPrincipal::new(
         unversioned.reference(),
         unversioned,
@@ -713,9 +713,9 @@ async fn delegated_credentials_cannot_manage_or_chain_the_session() {
         auth.authenticate_session_management_bearer(&format!("Bearer {}", grant.access_token)),
         Err(AuthError::Forbidden)
     ));
-    let delegated_principal = AuthPrincipal::User(delegated);
+    let delegated_principal = AuthPrincipal::from(delegated);
     let delegated_reference = delegated_principal.reference();
-    let current_principal = AuthPrincipal::User(
+    let current_principal = AuthPrincipal::from(
         sessions
             .resolve_active_user_session(&delegated_reference)
             .await
@@ -803,7 +803,7 @@ async fn delegated_credentials_cannot_manage_or_chain_the_session() {
         )),
         Err(AuthError::Forbidden)
     ));
-    let impersonated_principal = AuthPrincipal::User(impersonated.user.clone());
+    let impersonated_principal = AuthPrincipal::from(impersonated.user.clone());
     let resolved_impersonated = ResolvedPrincipal::new(
         impersonated_principal.reference(),
         impersonated_principal,
@@ -961,7 +961,7 @@ impl ActiveSessionStore {
                 .expires_at
                 .map_or(effective_expiry, |existing| existing.min(effective_expiry)),
         );
-        let principal = AuthPrincipal::User(user);
+        let principal = AuthPrincipal::from(user);
         ResolvedPrincipal::new(principal.reference(), principal, record.verified_at)
     }
 
@@ -1003,12 +1003,12 @@ impl DelegatedQuery {
         let token_user = auth_user_from_ctx(ctx)?;
         let sessions = ctx.data::<ActiveSessionStore>()?;
         let current = sessions
-            .resolve_active_user_session(&AuthPrincipal::User(token_user.clone()).reference())
+            .resolve_active_user_session(&AuthPrincipal::from(token_user.clone()).reference())
             .await
             .map_err(|error| error.extend())?;
         let resolved = ResolvedPrincipal::new(
-            AuthPrincipal::User(token_user.clone()).reference(),
-            AuthPrincipal::User(current.user().clone()),
+            AuthPrincipal::from(token_user.clone()).reference(),
+            AuthPrincipal::from(current.user().clone()),
             current.verified_at(),
         )
         .map_err(|error| error.extend())?;

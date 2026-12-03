@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::prelude::*;
 
 fn user_principal(jti: &str, scopes: &[&str]) -> AuthPrincipal {
-    AuthPrincipal::User(AuthUser {
+    AuthPrincipal::from(AuthUser {
         user_id: "user-42".to_owned(),
         session_id: Uuid::from_u128(42),
         roles: vec!["editor".to_owned()],
@@ -246,7 +246,7 @@ fn verified_active_user_session_rejects_invalid_ordinary_session_records() {
             ..AccessTokenMetadata::default()
         },
     };
-    let valid_ref = AuthPrincipal::User(base_user()).reference();
+    let valid_ref = AuthPrincipal::from(base_user()).reference();
 
     // Baseline succeeds and clamps user.token_claims.expires_at to idle expiry.
     let verified = VerifiedActiveUserSession::from_authoritative_record(
@@ -306,7 +306,7 @@ fn verified_active_user_session_rejects_invalid_ordinary_session_records() {
     empty_sub.user_id = "  ".to_owned();
     assert!(matches!(
         VerifiedActiveUserSession::from_authoritative_record(
-            AuthPrincipal::User(empty_sub.clone()).reference(),
+            AuthPrincipal::from(empty_sub.clone()).reference(),
             empty_sub,
             "v1",
             now + Duration::hours(1),
@@ -322,7 +322,7 @@ fn verified_active_user_session_rejects_invalid_ordinary_session_records() {
         no_fam.token_claims.session_family_id = fam;
         assert!(matches!(
             VerifiedActiveUserSession::from_authoritative_record(
-                AuthPrincipal::User(no_fam.clone()).reference(),
+                AuthPrincipal::from(no_fam.clone()).reference(),
                 no_fam,
                 "v1",
                 now + Duration::hours(1),

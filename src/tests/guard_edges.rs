@@ -17,7 +17,7 @@ fn user(roles: &[&str], scopes: &[&str], token_claims: AccessTokenMetadata) -> A
 
 fn request(query: &str, user: AuthUser) -> Request {
     Request::new(query)
-        .data(AuthPrincipal::User(user.clone()))
+        .data(AuthPrincipal::User(Box::new(user.clone())))
         .data(user)
 }
 
@@ -96,7 +96,7 @@ fn all_scope_helpers_deny_an_empty_requirement_list() {
     let user = user(&[], &["orders.read"], AccessTokenMetadata::default());
     assert!(!user.has_all_scopes(&none));
     assert!(!user.has_all_scopes_with(&ExactScopeMatch, &none));
-    let principal = AuthPrincipal::User(user);
+    let principal = AuthPrincipal::from(user);
     assert!(!principal.has_all_scopes(&none));
     assert!(!principal.has_all_scopes_with(&ExactScopeMatch, &none));
 }

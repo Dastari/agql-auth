@@ -24,6 +24,7 @@ mod graphql_orm_integration;
 mod graphql_refresh_cookie;
 mod graphql_transport;
 mod guard_edges;
+mod hot_path_optimizations;
 mod jwt_signing;
 mod key_rotation;
 mod model_redaction;

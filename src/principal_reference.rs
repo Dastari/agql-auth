@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::{
     AccessTokenGrantKind, ActorIdentity, AuthError, AuthPrincipal, AuthResult, AuthUser,
@@ -141,40 +142,40 @@ impl PrincipalReference {
     /// Roles and scopes are deliberately excluded: callers must use the fresh
     /// values on the resolved principal.
     pub fn matches(&self, principal: &AuthPrincipal) -> bool {
-        let current = principal.reference();
-        match (&self.kind, &current.kind) {
-            (PrincipalReferenceKind::UserSession, PrincipalReferenceKind::UserSession) => {
+        match (&self.kind, principal) {
+            (PrincipalReferenceKind::UserSession, AuthPrincipal::User(user)) => {
+                let metadata = &user.token_claims;
                 if self.grant_kind == Some(AccessTokenGrantKind::SessionBoundDelegation) {
-                    return self.subject == current.subject
-                        && self.session_id == current.session_id
-                        && self.session_family_id == current.session_family_id
-                        && self.session_version == current.session_version
-                        && self.tenant_id == current.tenant_id
-                        && self.organization_id == current.organization_id
-                        && current.actor_subject.is_none()
-                        && current
+                    return self.subject == user.user_id
+                        && option_matches_uuid(self.session_id.as_deref(), user.session_id)
+                        && self.session_family_id == metadata.session_family_id
+                        && self.session_version == metadata.session_version
+                        && self.tenant_id == metadata.tenant_id
+                        && self.organization_id == metadata.organization_id
+                        && metadata.actor.is_none()
+                        && metadata
                             .resource_type
                             .as_ref()
                             .is_none_or(|rt| self.resource_type.as_ref() == Some(rt))
-                        && current
+                        && metadata
                             .resource_id
                             .as_ref()
                             .is_none_or(|rid| self.resource_id.as_ref() == Some(rid))
-                        && current
+                        && metadata
                             .operation
                             .as_ref()
                             .is_none_or(|op| self.operation.as_ref() == Some(op))
                         && !matches!(
-                            current.grant_kind,
+                            metadata.grant_kind,
                             Some(
                                 AccessTokenGrantKind::Sessionless
                                     | AccessTokenGrantKind::SessionBoundDelegation
                             )
                         );
                 }
-                self.subject == current.subject
-                    && self.session_id == current.session_id
-                    && self.session_family_id == current.session_family_id
+                self.subject == user.user_id
+                    && option_matches_uuid(self.session_id.as_deref(), user.session_id)
+                    && self.session_family_id == metadata.session_family_id
                     && !matches!(
                         self.grant_kind,
                         Some(
@@ -183,7 +184,7 @@ impl PrincipalReference {
                         )
                     )
                     && !matches!(
-                        current.grant_kind,
+                        metadata.grant_kind,
                         Some(
                             AccessTokenGrantKind::Sessionless
                                 | AccessTokenGrantKind::SessionBoundDelegation
@@ -192,33 +193,143 @@ impl PrincipalReference {
                     && self
                         .session_version
                         .as_ref()
-                        .is_none_or(|version| current.session_version.as_ref() == Some(version))
-                    && self.tenant_id == current.tenant_id
-                    && self.audience == current.audience
-                    && self.organization_id == current.organization_id
-                    && self.resource_type == current.resource_type
-                    && self.resource_id == current.resource_id
-                    && self.actor_subject == current.actor_subject
-                    && self.operation == current.operation
+                        .is_none_or(|version| metadata.session_version.as_ref() == Some(version))
+                    && self.tenant_id == metadata.tenant_id
+                    && self.audience == metadata.audience
+                    && self.organization_id == metadata.organization_id
+                    && self.resource_type == metadata.resource_type
+                    && self.resource_id == metadata.resource_id
+                    && self.actor_subject.as_deref()
+                        == metadata.actor.as_ref().map(|actor| actor.sub.as_str())
+                    && self.operation == metadata.operation
             }
             (
                 PrincipalReferenceKind::ApiToken {
                     principal_kind: expected_kind,
                 },
-                PrincipalReferenceKind::ApiToken {
-                    principal_kind: current_kind,
-                },
+                AuthPrincipal::ApiToken(token),
             ) => {
-                expected_kind == current_kind
-                    && self.subject == current.subject
-                    && self.token_id == current.token_id
-                    && self.audience == current.audience
-                    && self.resource_type == current.resource_type
-                    && self.resource_id == current.resource_id
+                expected_kind == token.principal_kind.as_str()
+                    && self.subject == token.subject
+                    && option_matches_uuid(self.token_id.as_deref(), token.token_id)
+                    && self.audience == token.audience
+                    && self.resource_type == token.resource_type
+                    && self.resource_id == token.resource_id
             }
             _ => false,
         }
     }
+
+    fn exact_matches_ignoring_expiry(&self, principal: &AuthPrincipal) -> bool {
+        match (&self.kind, principal) {
+            (PrincipalReferenceKind::UserSession, AuthPrincipal::User(user)) => {
+                let metadata = &user.token_claims;
+                let ceiling_matches = if user.is_session_bound_delegation() {
+                    self.grant_ceiling.as_ref() == Some(&delegation_grant_ceiling(user))
+                } else {
+                    self.grant_ceiling.is_none()
+                };
+                self.subject == user.user_id
+                    && option_matches_uuid(self.session_id.as_deref(), user.session_id)
+                    && self.token_id == metadata.jti
+                    && self.session_family_id == metadata.session_family_id
+                    && self.grant_kind == metadata.grant_kind
+                    && self.session_version == metadata.session_version
+                    && self.tenant_id == metadata.tenant_id
+                    && self.organization_id == metadata.organization_id
+                    && self.audience == metadata.audience
+                    && self.resource_type == metadata.resource_type
+                    && self.resource_id == metadata.resource_id
+                    && self.actor_subject.as_deref()
+                        == metadata.actor.as_ref().map(|actor| actor.sub.as_str())
+                    && self.correlation_id == metadata.correlation_id
+                    && self.operation == metadata.operation
+                    && ceiling_matches
+            }
+            (
+                PrincipalReferenceKind::ApiToken {
+                    principal_kind: expected_kind,
+                },
+                AuthPrincipal::ApiToken(token),
+            ) => {
+                expected_kind == token.principal_kind.as_str()
+                    && self.subject == token.subject
+                    && self.session_id.is_none()
+                    && option_matches_uuid(self.token_id.as_deref(), token.token_id)
+                    && self.session_family_id.is_none()
+                    && self.grant_kind.is_none()
+                    && self.session_version.is_none()
+                    && self.tenant_id.is_none()
+                    && self.organization_id.is_none()
+                    && self.audience == token.audience
+                    && self.resource_type == token.resource_type
+                    && self.resource_id == token.resource_id
+                    && self.actor_subject.is_none()
+                    && self.correlation_id.is_none()
+                    && self.operation.is_none()
+                    && self.grant_ceiling.is_none()
+            }
+            _ => false,
+        }
+    }
+}
+
+fn delegation_grant_ceiling(user: &AuthUser) -> DelegationGrantCeiling {
+    let metadata = &user.token_claims;
+    let assurance = user.session.assurance.as_ref();
+    let auth_time = match (
+        metadata.auth_time,
+        assurance.map(SessionAssurance::auth_time),
+    ) {
+        (Some(claim_at), Some(assurance_at)) => (claim_at == assurance_at).then_some(claim_at),
+        (Some(claim_at), None) => Some(claim_at),
+        (None, _) => None,
+    };
+    let mfa_satisfied = match assurance {
+        Some(a) => user.session.mfa.satisfied && a.mfa == MfaAcceptance::Satisfied,
+        None => user.session.mfa.satisfied,
+    };
+    let amr = match (&metadata.amr, assurance) {
+        (Some(claim_amr), Some(a)) => Some(
+            claim_amr
+                .iter()
+                .filter(|method| a.methods.contains(method))
+                .cloned()
+                .collect(),
+        ),
+        (Some(claim_amr), None) => Some(claim_amr.clone()),
+        (None, Some(a)) => Some(a.methods.clone()),
+        (None, None) => None,
+    };
+    let acr = match (&metadata.acr, assurance.and_then(|a| a.acr.as_ref())) {
+        (Some(claim_acr), Some(assurance_acr)) => {
+            (claim_acr == assurance_acr).then(|| claim_acr.clone())
+        }
+        (Some(claim_acr), None) => Some(claim_acr.clone()),
+        (None, Some(assurance_acr)) => Some(assurance_acr.clone()),
+        (None, None) => None,
+    };
+    let assurance_context = assurance.and_then(|a| a.context.clone());
+    DelegationGrantCeiling {
+        roles: user.roles.clone(),
+        scopes: user.scopes.clone(),
+        authorization_roles: metadata.authorization_roles.clone(),
+        auth_time,
+        mfa_satisfied,
+        amr,
+        acr,
+        assurance_context,
+        actor_amr: metadata
+            .actor
+            .as_ref()
+            .map(|actor| actor.amr.clone())
+            .unwrap_or_default(),
+    }
+}
+
+fn option_matches_uuid(expected: Option<&str>, actual: Uuid) -> bool {
+    let mut buf = Uuid::encode_buffer();
+    expected == Some(actual.hyphenated().encode_lower(&mut buf))
 }
 
 impl AuthPrincipal {
@@ -244,61 +355,9 @@ impl AuthPrincipal {
                     expires_at: metadata.expires_at,
                     correlation_id: metadata.correlation_id.clone(),
                     operation: metadata.operation.clone(),
-                    grant_ceiling: user.is_session_bound_delegation().then(|| {
-                        let assurance = user.session.assurance.as_ref();
-                        let auth_time = match (
-                            metadata.auth_time,
-                            assurance.map(SessionAssurance::auth_time),
-                        ) {
-                            (Some(claim_at), Some(assurance_at)) => {
-                                (claim_at == assurance_at).then_some(claim_at)
-                            }
-                            (Some(claim_at), None) => Some(claim_at),
-                            (None, _) => None,
-                        };
-                        let mfa_satisfied = match assurance {
-                            Some(a) => {
-                                user.session.mfa.satisfied && a.mfa == MfaAcceptance::Satisfied
-                            }
-                            None => user.session.mfa.satisfied,
-                        };
-                        let amr = match (&metadata.amr, assurance) {
-                            (Some(claim_amr), Some(a)) => Some(
-                                claim_amr
-                                    .iter()
-                                    .filter(|method| a.methods.contains(method))
-                                    .cloned()
-                                    .collect(),
-                            ),
-                            (Some(claim_amr), None) => Some(claim_amr.clone()),
-                            (None, Some(a)) => Some(a.methods.clone()),
-                            (None, None) => None,
-                        };
-                        let acr = match (&metadata.acr, assurance.and_then(|a| a.acr.as_ref())) {
-                            (Some(claim_acr), Some(assurance_acr)) => {
-                                (claim_acr == assurance_acr).then(|| claim_acr.clone())
-                            }
-                            (Some(claim_acr), None) => Some(claim_acr.clone()),
-                            (None, Some(assurance_acr)) => Some(assurance_acr.clone()),
-                            (None, None) => None,
-                        };
-                        let assurance_context = assurance.and_then(|a| a.context.clone());
-                        DelegationGrantCeiling {
-                            roles: user.roles.clone(),
-                            scopes: user.scopes.clone(),
-                            authorization_roles: metadata.authorization_roles.clone(),
-                            auth_time,
-                            mfa_satisfied,
-                            amr,
-                            acr,
-                            assurance_context,
-                            actor_amr: metadata
-                                .actor
-                                .as_ref()
-                                .map(|actor| actor.amr.clone())
-                                .unwrap_or_default(),
-                        }
-                    }),
+                    grant_ceiling: user
+                        .is_session_bound_delegation()
+                        .then(|| delegation_grant_ceiling(user)),
                 }
             }
             AuthPrincipal::ApiToken(token) => PrincipalReference {
@@ -432,8 +491,12 @@ impl ResolvedPrincipal {
             {
                 return Err(AuthError::AccessTokenExpired);
             }
-            let delegated =
-                AuthPrincipal::User(delegated_view(&reference, ceiling, parent, scope_matcher));
+            let delegated = AuthPrincipal::User(Box::new(delegated_view(
+                &reference,
+                ceiling,
+                parent,
+                scope_matcher,
+            )));
             return Ok(Self {
                 reference,
                 principal: delegated,
@@ -486,10 +549,13 @@ impl ResolvedPrincipal {
         principal: AuthPrincipal,
         resolved_at: OffsetDateTime,
     ) -> AuthResult<Self> {
-        let current = principal.reference();
+        let AuthPrincipal::User(user) = &principal else {
+            return Err(AuthError::Forbidden);
+        };
+        let metadata = &user.token_claims;
         if reference.kind != PrincipalReferenceKind::UserSession
             || reference.grant_kind != Some(AccessTokenGrantKind::UserSession)
-            || current.grant_kind != Some(AccessTokenGrantKind::UserSession)
+            || metadata.grant_kind != Some(AccessTokenGrantKind::UserSession)
             || reference.subject.trim().is_empty()
             || reference
                 .token_id
@@ -500,7 +566,7 @@ impl ResolvedPrincipal {
                 .session_family_id
                 .as_ref()
                 .is_none_or(|id| id.trim().is_empty())
-            || current.session_version.as_ref().is_none_or(|version| {
+            || metadata.session_version.as_ref().is_none_or(|version| {
                 version.trim().is_empty() || version.len() > MAX_SESSION_VERSION_LENGTH
             })
         {
@@ -509,7 +575,7 @@ impl ResolvedPrincipal {
         if reference
             .expires_at
             .is_none_or(|expiry| expiry <= resolved_at)
-            || current
+            || metadata
                 .expires_at
                 .is_none_or(|expiry| expiry <= resolved_at)
         {
@@ -529,12 +595,10 @@ impl ResolvedPrincipal {
                 // Both paths still require independent original-token status.
                 reference.matches(self.delegation_parent.as_ref().unwrap_or(self.principal()))
             } else {
-                let mut current = self.principal().reference();
                 // Current authoritative expiry may have been tightened (or differ)
                 // relative to the accepted credential; sensitive revalidation
                 // clamps the returned expiry to `min(accepted, current)`.
-                current.expires_at = reference.expires_at;
-                current == *reference
+                reference.exact_matches_ignoring_expiry(self.principal())
             }
     }
 
@@ -779,12 +843,11 @@ impl VerifiedActiveUserSession {
         {
             return Err(AuthError::Forbidden);
         }
-        let current = AuthPrincipal::User(user.clone()).reference();
-        if reference.subject != current.subject
-            || reference.session_id != current.session_id
-            || reference.session_family_id != current.session_family_id
-            || reference.tenant_id != current.tenant_id
-            || reference.organization_id != current.organization_id
+        if reference.subject != user.user_id
+            || !option_matches_uuid(reference.session_id.as_deref(), user.session_id)
+            || reference.session_family_id != user.token_claims.session_family_id
+            || reference.tenant_id != user.token_claims.tenant_id
+            || reference.organization_id != user.token_claims.organization_id
         {
             return Err(AuthError::Forbidden);
         }

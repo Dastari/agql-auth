@@ -202,7 +202,7 @@ async fn sensitive_revalidation_uses_current_grants_every_time_and_fails_closed(
         .login(&user.principal, "synthetic-password", metadata())
         .await
         .unwrap();
-    let accepted = AuthPrincipal::User(issued.user.clone());
+    let accepted = AuthPrincipal::from(issued.user.clone());
     let now = OffsetDateTime::now_utc();
     let mut current = accepted.clone();
     if let AuthPrincipal::User(user) = &mut current {
@@ -287,10 +287,10 @@ async fn delegation_revalidation_checks_original_status_and_exact_parent_context
     delegated.token_claims.jti = Some("delegated-token".into());
     delegated.token_claims.resource_type = Some("project".into());
     delegated.token_claims.resource_id = Some("project-1".into());
-    let accepted = AuthPrincipal::User(delegated);
+    let accepted = AuthPrincipal::from(delegated);
     let now = OffsetDateTime::now_utc();
     let resolver = Resolver {
-        current: AuthPrincipal::User(parent.clone()),
+        current: AuthPrincipal::from(parent.clone()),
         fail: false,
     };
     let result = revalidate_sensitive_principal(
@@ -328,7 +328,7 @@ async fn delegation_revalidation_checks_original_status_and_exact_parent_context
             _ => wrong.token_claims.expires_at = Some(now - time::Duration::seconds(1)),
         }
         let resolver = Resolver {
-            current: AuthPrincipal::User(wrong),
+            current: AuthPrincipal::from(wrong),
             fail: false,
         };
         assert!(
@@ -596,7 +596,7 @@ async fn ordinary_session_pair() -> (AuthPrincipal, AuthPrincipal, OffsetDateTim
         )
         .await
         .unwrap();
-    let accepted = AuthPrincipal::User(
+    let accepted = AuthPrincipal::from(
         auth.authenticate_access_token(&issued.access_token)
             .unwrap(),
     );

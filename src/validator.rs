@@ -27,10 +27,8 @@ const DEFAULT_MAX_LEEWAY_SECONDS: u64 = 300;
 /// material without implementing [`crate::UserStore`] or
 /// [`crate::RefreshTokenStore`].
 pub struct AccessTokenValidator {
-    issuer: String,
-    audiences: Vec<String>,
     leeway_seconds: u64,
-    allowed_algorithms: Vec<Algorithm>,
+    validations: Vec<(Algorithm, Validation)>,
     purpose_policy: PurposePolicy,
     legacy_scope_claims: LegacyScopeClaims,
     claim_requirements: ClaimRequirements,
@@ -301,11 +299,32 @@ impl AccessTokenValidatorBuilder {
             ));
         }
 
+        let mut validations = Vec::with_capacity(allowed_algorithms.len());
+        for algorithm in allowed_algorithms {
+            if validations
+                .iter()
+                .any(|(existing, _): &(Algorithm, Validation)| *existing == algorithm)
+            {
+                continue;
+            }
+            let mut validation = Validation::new(algorithm);
+            validation.algorithms = vec![algorithm];
+            validation.set_issuer(std::slice::from_ref(&issuer));
+            validation.set_audience(&self.audiences);
+            validation.leeway = leeway;
+            validation.validate_exp = false;
+            validation.validate_nbf = false;
+            validation.required_spec_claims.extend(
+                ["exp", "iat", "iss", "aud", "sub"]
+                    .into_iter()
+                    .map(str::to_string),
+            );
+            validations.push((algorithm, validation));
+        }
+
         Ok(AccessTokenValidator {
-            issuer,
-            audiences: self.audiences,
             leeway_seconds: leeway,
-            allowed_algorithms,
+            validations,
             purpose_policy: self.purpose_policy,
             legacy_scope_claims: self.legacy_scope_claims,
             claim_requirements: self.claim_requirements,
@@ -395,9 +414,40 @@ impl AccessTokenValidator {
         token: &str,
         presented: Option<&PresentedConfirmation>,
     ) -> AuthResult<AuthUser> {
-        let mut decode_config = self.decode_config_for_token(token)?;
-        decode_config.presented_confirmation = presented.cloned();
-        let claims = decode_access_token_claims(token, &decode_config)?;
+        let header = decode_header(token).map_err(|_| AuthError::InvalidAccessToken)?;
+        if !self.algorithm_permitted(header.alg) {
+            return Err(AuthError::InvalidAccessToken);
+        }
+        if !self.expected_kids.is_empty()
+            && !header
+                .kid
+                .as_deref()
+                .is_some_and(|actual| self.expected_kids.iter().any(|kid| kid == actual))
+        {
+            return Err(AuthError::InvalidAccessToken);
+        }
+
+        let resolved = self.key_resolver.resolve(header.kid.as_deref())?;
+        // A key verifies only its own algorithm, and a resolver cannot hand out
+        // an HMAC key unless HMAC was explicitly enabled.
+        if resolved.algorithm != header.alg || !self.algorithm_permitted(resolved.algorithm) {
+            return Err(AuthError::InvalidAccessToken);
+        }
+        let validation = self
+            .validation_for_algorithm(resolved.algorithm)
+            .ok_or(AuthError::InvalidAccessToken)?;
+
+        let decode_config = AccessTokenDecodeConfig {
+            decoding_key: &resolved.decoding_key,
+            validation,
+            leeway_seconds: self.leeway_seconds,
+            purpose_policy: self.purpose_policy,
+            legacy_scope_claims: self.legacy_scope_claims,
+            claim_requirements: &self.claim_requirements,
+            presented_confirmation: presented,
+            clock: self.clock.as_ref(),
+        };
+        let claims = decode_access_token_claims(token, &header, &decode_config)?;
         access_token_claims_to_user(claims)
     }
 
@@ -425,7 +475,7 @@ impl AccessTokenValidator {
     /// Validates a bearer value and wraps the result as an [`AuthPrincipal`].
     pub fn authenticate_principal(&self, bearer_or_token: &str) -> AuthResult<AuthPrincipal> {
         self.authenticate_bearer(bearer_or_token)
-            .map(AuthPrincipal::User)
+            .map(AuthPrincipal::from)
     }
 
     /// Injects `AuthUser`, `AuthPrincipal`, and `AuthRuntime` when a token is present.
@@ -496,7 +546,7 @@ impl AccessTokenValidator {
             .ok_or(AuthError::MissingConnectionInitAuth)?;
         if authorization_keys.is_empty() {
             let token = crate::util::extract_connection_init_token(value, self.bearer_parse_mode)?;
-            return self.authenticate(&token, presented);
+            return self.authenticate(token, presented);
         }
 
         let raw = authorization_keys
@@ -507,54 +557,16 @@ impl AccessTokenValidator {
         self.authenticate(token, presented)
     }
 
-    fn decode_config_for_token(&self, token: &str) -> AuthResult<AccessTokenDecodeConfig> {
-        let header = decode_header(token).map_err(|_| AuthError::InvalidAccessToken)?;
-        if !self.algorithm_permitted(header.alg) {
-            return Err(AuthError::InvalidAccessToken);
-        }
-        if !self.expected_kids.is_empty()
-            && !header
-                .kid
-                .as_deref()
-                .is_some_and(|actual| self.expected_kids.iter().any(|kid| kid == actual))
-        {
-            return Err(AuthError::InvalidAccessToken);
-        }
-
-        let resolved = self.key_resolver.resolve(header.kid.as_deref())?;
-        // A key verifies only its own algorithm, and a resolver cannot hand out
-        // an HMAC key unless HMAC was explicitly enabled.
-        if resolved.algorithm != header.alg || !self.algorithm_permitted(resolved.algorithm) {
-            return Err(AuthError::InvalidAccessToken);
-        }
-
-        let mut validation = Validation::new(resolved.algorithm);
-        validation.algorithms = vec![resolved.algorithm];
-        validation.set_issuer(std::slice::from_ref(&self.issuer));
-        validation.set_audience(&self.audiences);
-        validation.leeway = self.leeway_seconds;
-        validation.validate_exp = false;
-        validation.validate_nbf = false;
-        validation.required_spec_claims.extend(
-            ["exp", "iat", "iss", "aud", "sub"]
-                .into_iter()
-                .map(str::to_string),
-        );
-
-        Ok(AccessTokenDecodeConfig {
-            decoding_key: resolved.decoding_key,
-            validation,
-            leeway_seconds: self.leeway_seconds,
-            purpose_policy: self.purpose_policy,
-            legacy_scope_claims: self.legacy_scope_claims,
-            claim_requirements: self.claim_requirements.clone(),
-            presented_confirmation: None,
-            clock: self.clock.clone(),
-        })
+    fn validation_for_algorithm(&self, algorithm: Algorithm) -> Option<&Validation> {
+        self.validations
+            .iter()
+            .find(|(alg, _)| *alg == algorithm)
+            .map(|(_, validation)| validation)
     }
 
     fn algorithm_permitted(&self, algorithm: Algorithm) -> bool {
-        self.allowed_algorithms.contains(&algorithm) && (self.accept_hs256 || !is_hmac(algorithm))
+        self.validation_for_algorithm(algorithm).is_some()
+            && (self.accept_hs256 || !is_hmac(algorithm))
     }
 }
 
@@ -565,7 +577,7 @@ fn inject_user(
 ) -> Request {
     request
         .data(AuthRuntime::new(scope_matcher))
-        .data(AuthPrincipal::User(auth_user.clone()))
+        .data(AuthPrincipal::User(Box::new(auth_user.clone())))
         .data(auth_user)
 }
 

@@ -83,7 +83,7 @@ async fn local_issuance_and_jwt_decode_retain_verified_issuer_and_audience() {
         .authenticate_access_token(&payload.access_token)
         .unwrap();
     assert_eq!(decoded, payload.user);
-    let principal = AuthPrincipal::User(decoded.clone());
+    let principal = AuthPrincipal::from(decoded.clone());
     assert_eq!(principal.issuer(), Some("https://auth.example.test"));
     assert_eq!(principal.audience(), Some("graphql-orm-api"));
     assert_eq!(
@@ -164,7 +164,7 @@ fn validator_resolves_matched_audience_from_multi_audience_jwt_array() {
         user.token_claims.audience.as_deref(),
         Some("target-service")
     );
-    let principal = AuthPrincipal::User(user);
+    let principal = AuthPrincipal::from(user);
     assert_eq!(principal.audience(), Some("target-service"));
     assert_eq!(
         principal.reference().audience.as_deref(),
@@ -176,15 +176,15 @@ fn validator_resolves_matched_audience_from_multi_audience_jwt_array() {
 fn principal_reference_verifies_user_audience_and_preserves_delegation_audience() {
     let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
     let user = make_user("user-1");
-    let reference = AuthPrincipal::User(user.clone()).reference();
+    let reference = AuthPrincipal::from(user.clone()).reference();
     assert_eq!(reference.audience.as_deref(), Some("api-a"));
 
     // Ordinary UserSession must match audience.
     let mut wrong_aud = user.clone();
     wrong_aud.token_claims.audience = Some("api-b".to_owned());
-    assert!(!reference.matches(&AuthPrincipal::User(wrong_aud.clone())));
+    assert!(!reference.matches(&AuthPrincipal::from(wrong_aud.clone())));
     assert!(matches!(
-        ResolvedPrincipal::new(reference.clone(), AuthPrincipal::User(wrong_aud), now),
+        ResolvedPrincipal::new(reference.clone(), AuthPrincipal::from(wrong_aud), now),
         Err(AuthError::Forbidden)
     ));
 
@@ -205,12 +205,12 @@ fn principal_reference_verifies_user_audience_and_preserves_delegation_audience(
     delegated.token_claims.correlation_id = Some("corr-1".to_owned());
     delegated.token_claims.operation = Some(ExactOperationBinding::new("RunTool", "sha256:abc"));
 
-    let delegated_ref = AuthPrincipal::User(delegated).reference();
+    let delegated_ref = AuthPrincipal::from(delegated).reference();
     assert_eq!(
         delegated_ref.audience.as_deref(),
         Some("private-ai-receiver")
     );
-    let resolved = ResolvedPrincipal::new(delegated_ref, AuthPrincipal::User(parent), now).unwrap();
+    let resolved = ResolvedPrincipal::new(delegated_ref, AuthPrincipal::from(parent), now).unwrap();
     assert_eq!(resolved.principal().audience(), Some("private-ai-receiver"));
     assert_eq!(
         resolved.principal().reference().audience.as_deref(),
@@ -272,9 +272,9 @@ async fn revalidate_sensitive_principal_clamps_effective_expiry_to_min_of_accept
     current_user.token_claims.session_version = Some("v1".to_owned());
     current_user.token_claims.expires_at = Some(now + Duration::minutes(2));
 
-    let accepted = AuthPrincipal::User(accepted_user);
+    let accepted = AuthPrincipal::from(accepted_user);
     let resolver = CurrentSessionExpiryResolver {
-        current: AuthPrincipal::User(current_user.clone()),
+        current: AuthPrincipal::from(current_user.clone()),
         now,
     };
 
@@ -302,7 +302,7 @@ async fn revalidate_sensitive_principal_clamps_effective_expiry_to_min_of_accept
     let mut longer_current = current_user;
     longer_current.token_claims.expires_at = Some(now + Duration::hours(2));
     let longer_resolver = CurrentSessionExpiryResolver {
-        current: AuthPrincipal::User(longer_current),
+        current: AuthPrincipal::from(longer_current),
         now,
     };
     let revalidated = revalidate_sensitive_principal_with_deadline(
@@ -331,9 +331,9 @@ async fn revalidate_sensitive_principal_clamps_effective_expiry_to_min_of_accept
     delegated.token_claims.grant_kind = Some(AccessTokenGrantKind::SessionBoundDelegation);
     delegated.token_claims.expires_at = Some(now + Duration::minutes(5));
 
-    let delegated_principal = AuthPrincipal::User(delegated);
+    let delegated_principal = AuthPrincipal::from(delegated);
     let parent_resolver = DelegationParentExpiryResolver {
-        parent: AuthPrincipal::User(parent.clone()),
+        parent: AuthPrincipal::from(parent.clone()),
         now,
     };
     let revalidated = revalidate_sensitive_principal_with_deadline(
@@ -357,7 +357,7 @@ async fn revalidate_sensitive_principal_clamps_effective_expiry_to_min_of_accept
     let mut expired_parent = parent;
     expired_parent.token_claims.expires_at = Some(now - Duration::seconds(1));
     let expired_resolver = DelegationParentExpiryResolver {
-        parent: AuthPrincipal::User(expired_parent),
+        parent: AuthPrincipal::from(expired_parent),
         now,
     };
     assert!(matches!(
@@ -550,7 +550,7 @@ async fn strict_context_accepts_coherent_request_session_and_execute_layers() {
         .execute(
             Request::new("{ strictPrincipal strictUser guardedUser guardedPrincipal }")
                 .data(alice.clone())
-                .data(AuthPrincipal::User(alice.clone())),
+                .data(AuthPrincipal::from(alice.clone())),
         )
         .await;
     assert!(resp.errors.is_empty(), "{:?}", resp.errors);
@@ -629,7 +629,7 @@ async fn strict_context_and_guards_reject_schema_only_identity() {
         .data(svc)
         .finish();
     let schema_principal = Schema::build(StrictContextQuery, EmptyMutation, EmptySubscription)
-        .data(AuthPrincipal::User(alice))
+        .data(AuthPrincipal::from(alice))
         .finish();
 
     for (label, schema) in [
@@ -667,7 +667,7 @@ async fn strict_context_and_guards_reject_conflicting_and_opposite_class_layers(
         .execute(
             Request::new("{ strictPrincipal }")
                 .data(alice.clone())
-                .data(AuthPrincipal::User(bob.clone())),
+                .data(AuthPrincipal::from(bob.clone())),
         )
         .await;
     assert_eq!(error_code(&resp).as_deref(), Some("FORBIDDEN"));

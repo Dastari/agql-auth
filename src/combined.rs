@@ -232,6 +232,6 @@ where
 fn inject_user(request: Request, runtime: AuthRuntime, user: AuthUser) -> Request {
     request
         .data(runtime)
-        .data(AuthPrincipal::User(user.clone()))
+        .data(AuthPrincipal::User(Box::new(user.clone())))
         .data(user)
 }

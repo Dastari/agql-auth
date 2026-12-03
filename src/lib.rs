@@ -191,7 +191,8 @@ pub use graphql::{
     auth_user_from_ctx_strict, auth_user_from_ctx_strict_opt, channel_identity_from_ctx,
     channel_identity_from_ctx_opt, graphql_refresh_cookie_directive, principal_from_ctx,
     principal_from_ctx_opt, principal_from_ctx_strict, principal_from_ctx_strict_opt,
-    scope_matcher_from_ctx,
+    principal_ref_from_ctx, principal_ref_from_ctx_opt, principal_ref_from_ctx_strict,
+    principal_ref_from_ctx_strict_opt, scope_matcher_from_ctx,
 };
 pub use guards::{
     RequireAllPrincipalScopes, RequireAllRoles, RequireAllScopes, RequireAnyPrincipalScope,
@@ -199,19 +200,20 @@ pub use guards::{
     RequirePrincipalScope, RequireScope,
 };
 pub use keys::{
-    AccessTokenKeyResolver, KeyRefreshPolicy, ResolvedKey, RotatingJwksKeySet, StaleKeyPolicy,
-    StaticHs256Key, StaticJwksKeySet, StaticRs256Key,
+    AccessTokenKeyResolver, ForcedRefreshGuard, KeyRefreshPolicy, ResolvedKey, RotatingJwksKeySet,
+    StaleKeyPolicy, StaticHs256Key, StaticJwksKeySet, StaticRs256Key,
 };
 pub use models::{
     ApiTokenIssueRequest, ApiTokenPrincipal, ApiTokenPrincipalKind, ApiTokenRevocationReason,
-    AuthPayload, AuthPrincipal, AuthRateLimitBucket, AuthRateLimitFlow, AuthRateLimitKey,
-    AuthRateLimitSnapshot, AuthRateLimitState, AuthUser, ExternalIdentity, IssuedApiToken,
-    IssuedLoginChallenge, IssuedPurposeToken, LoginChallengeExpectation, LoginChallengeOptions,
-    MicrosoftEntraClaims, OAuthLoginState, OidcAuthorizationRequest, OidcCallbackInput,
-    OidcLoginResult, OidcTokenResponse, PasswordResetToken, PurposeTokenIssueRequest,
-    PurposeTokenValidation, RefreshTokenRevocationReason, StoredApiToken, StoredLoginChallenge,
-    StoredRefreshToken, StoredUser, TotpOptions, TotpProvisioning, TotpSecret, ValidatedOidcClaims,
-    VerifiedLoginChallenge, VerifiedPasswordResetToken, VerifiedPurposeToken,
+    AuthPayload, AuthPrincipal, AuthPrincipalRef, AuthRateLimitBucket, AuthRateLimitFlow,
+    AuthRateLimitKey, AuthRateLimitSnapshot, AuthRateLimitState, AuthUser, ExternalIdentity,
+    IssuedApiToken, IssuedLoginChallenge, IssuedPurposeToken, LoginChallengeExpectation,
+    LoginChallengeOptions, MicrosoftEntraClaims, OAuthLoginState, OidcAuthorizationRequest,
+    OidcCallbackInput, OidcLoginResult, OidcTokenResponse, PasswordResetToken,
+    PurposeTokenIssueRequest, PurposeTokenValidation, RefreshTokenRevocationReason, StoredApiToken,
+    StoredLoginChallenge, StoredRefreshToken, StoredUser, TotpOptions, TotpProvisioning,
+    TotpSecret, ValidatedOidcClaims, VerifiedLoginChallenge, VerifiedPasswordResetToken,
+    VerifiedPurposeToken,
 };
 pub use oauth2::{
     MAX_OAUTH2_EMAIL_LENGTH, MAX_OAUTH2_NAME_LENGTH, MAX_OAUTH2_PICTURE_LENGTH,

@@ -1,7 +1,7 @@
 //! Access-token key resolution for resource servers.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration as StdDuration;
 
 use base64::Engine as _;
@@ -91,8 +91,8 @@ pub(crate) fn is_hmac(algorithm: Algorithm) -> bool {
 /// The key verifies only tokens whose header `alg` equals [`Self::algorithm`].
 #[derive(Clone)]
 pub struct ResolvedKey {
-    /// Decoding key material.
-    pub decoding_key: DecodingKey,
+    /// Shared decoding key material.
+    pub decoding_key: Arc<DecodingKey>,
     /// Algorithm this key may be used with.
     pub algorithm: Algorithm,
     /// Key id when known.
@@ -129,7 +129,7 @@ pub trait AccessTokenKeyResolver: Send + Sync + std::fmt::Debug {
 /// Single static RS256 public PEM key.
 #[derive(Clone)]
 pub struct StaticRs256Key {
-    decoding_key: DecodingKey,
+    decoding_key: Arc<DecodingKey>,
     kid: Option<String>,
 }
 
@@ -141,7 +141,10 @@ impl StaticRs256Key {
             AuthError::InvalidConfiguration("invalid RS256 public key PEM".to_string())
         })?;
         validate_rsa_decoding_key(&decoding_key)?;
-        Ok(Self { decoding_key, kid })
+        Ok(Self {
+            decoding_key: Arc::new(decoding_key),
+            kid,
+        })
     }
 }
 
@@ -165,7 +168,7 @@ impl AccessTokenKeyResolver for StaticRs256Key {
             return Err(AuthError::InvalidAccessToken);
         }
         Ok(ResolvedKey {
-            decoding_key: self.decoding_key.clone(),
+            decoding_key: Arc::clone(&self.decoding_key),
             algorithm: Algorithm::RS256,
             kid: self.kid.clone(),
         })
@@ -193,8 +196,8 @@ impl AccessTokenKeyResolver for StaticRs256Key {
 /// only tokens without one.
 #[derive(Clone)]
 pub struct StaticJwksKeySet {
-    keys_by_kid: HashMap<String, (Algorithm, DecodingKey)>,
-    unnamed_key: Option<(Algorithm, DecodingKey)>,
+    keys_by_kid: HashMap<String, (Algorithm, Arc<DecodingKey>)>,
+    unnamed_key: Option<(Algorithm, Arc<DecodingKey>)>,
 }
 
 impl StaticJwksKeySet {
@@ -232,7 +235,8 @@ impl StaticJwksKeySet {
             if let AlgorithmParameters::RSA(rsa) = &jwk.algorithm {
                 validate_rsa_modulus_b64(&rsa.n)?;
             }
-            let key = DecodingKey::from_jwk(jwk).map_err(|_| invalid("unsupported JWKS key"))?;
+            let key =
+                Arc::new(DecodingKey::from_jwk(jwk).map_err(|_| invalid("unsupported JWKS key"))?);
             match jwk.common.key_id.as_deref() {
                 Some(kid) if kid.trim().is_empty() => {
                     return Err(invalid("JWKS key id must not be empty"));
@@ -353,7 +357,7 @@ impl AccessTokenKeyResolver for StaticJwksKeySet {
             },
         };
         Ok(ResolvedKey {
-            decoding_key: key.clone(),
+            decoding_key: Arc::clone(key),
             algorithm: *algorithm,
             kid,
         })
@@ -368,7 +372,7 @@ impl AccessTokenKeyResolver for StaticJwksKeySet {
 /// Static HS256 secret resolver. Requires explicit enablement by the host.
 #[derive(Clone)]
 pub struct StaticHs256Key {
-    decoding_key: DecodingKey,
+    decoding_key: Arc<DecodingKey>,
     kid: Option<String>,
 }
 
@@ -380,7 +384,7 @@ impl StaticHs256Key {
         validate_optional_kid(kid.as_deref())?;
         validate_hs256_secret(secret)?;
         Ok(Self {
-            decoding_key: DecodingKey::from_secret(secret.as_bytes()),
+            decoding_key: Arc::new(DecodingKey::from_secret(secret.as_bytes())),
             kid,
         })
     }
@@ -406,7 +410,7 @@ impl AccessTokenKeyResolver for StaticHs256Key {
             return Err(AuthError::InvalidAccessToken);
         }
         Ok(ResolvedKey {
-            decoding_key: self.decoding_key.clone(),
+            decoding_key: Arc::clone(&self.decoding_key),
             algorithm: Algorithm::HS256,
             kid: self.kid.clone(),
         })
@@ -475,16 +479,62 @@ fn time_duration(duration: StdDuration) -> time::Duration {
 /// from their own HTTPS client and swap the inner document.
 #[derive(Clone)]
 pub struct RotatingJwksKeySet {
-    inner: Arc<Mutex<RotatingJwksState>>,
+    snapshot: Arc<RwLock<Arc<RotatingJwksSnapshot>>>,
+    refresh_state: Arc<Mutex<RotatingJwksRefreshState>>,
     policy: KeyRefreshPolicy,
     clock: Arc<dyn Clock>,
 }
 
-struct RotatingJwksState {
+struct RotatingJwksSnapshot {
     key_set: StaticJwksKeySet,
     loaded_at: OffsetDateTime,
+}
+
+struct RotatingJwksRefreshState {
     last_forced_refresh_at: Option<OffsetDateTime>,
-    refresh_in_flight: bool,
+    in_flight_generation: Option<u64>,
+    next_generation: u64,
+}
+
+/// RAII guard for an in-flight forced refresh on [`RotatingJwksKeySet`].
+///
+/// Returned by [`RotatingJwksKeySet::begin_forced_refresh`]. Dropping the guard
+/// clears the in-flight flag automatically so a failed fetch, invalid JWKS
+/// payload, early return, panic, or cancelled future can never permanently
+/// block later refreshes.
+#[must_use = "dropping the guard immediately clears the in-flight refresh flag"]
+pub struct ForcedRefreshGuard {
+    key_set: RotatingJwksKeySet,
+    generation: u64,
+}
+
+impl ForcedRefreshGuard {
+    /// Installs the newly fetched JWKS document and finishes this forced
+    /// refresh.
+    ///
+    /// If parsing fails, the in-flight flag is still cleared when the guard
+    /// drops so a future refresh can proceed after the cooldown.
+    pub fn replace_jwks(self, jwks_json: &str) -> AuthResult<()> {
+        self.key_set.replace_jwks(jwks_json)
+    }
+}
+
+impl Drop for ForcedRefreshGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.key_set.refresh_state.lock()
+            && state.in_flight_generation == Some(self.generation)
+        {
+            state.in_flight_generation = None;
+        }
+    }
+}
+
+impl std::fmt::Debug for ForcedRefreshGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForcedRefreshGuard")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RotatingJwksKeySet {
@@ -502,11 +552,14 @@ impl RotatingJwksKeySet {
         let key_set = StaticJwksKeySet::from_jwks_json(jwks_json)?;
         let loaded_at = clock.now();
         Ok(Self {
-            inner: Arc::new(Mutex::new(RotatingJwksState {
+            snapshot: Arc::new(RwLock::new(Arc::new(RotatingJwksSnapshot {
                 key_set,
                 loaded_at,
+            }))),
+            refresh_state: Arc::new(Mutex::new(RotatingJwksRefreshState {
                 last_forced_refresh_at: None,
-                refresh_in_flight: false,
+                in_flight_generation: None,
+                next_generation: 0,
             })),
             policy,
             clock,
@@ -516,13 +569,20 @@ impl RotatingJwksKeySet {
     /// Replaces the JWKS document after a successful host-side refresh.
     pub fn replace_jwks(&self, jwks_json: &str) -> AuthResult<()> {
         let key_set = StaticJwksKeySet::from_jwks_json(jwks_json)?;
+        let loaded_at = self.clock.now();
+        let next_snapshot = Arc::new(RotatingJwksSnapshot { key_set, loaded_at });
+        {
+            let mut guard = self
+                .snapshot
+                .write()
+                .map_err(|_| AuthError::AuthServiceUnavailable)?;
+            *guard = next_snapshot;
+        }
         let mut state = self
-            .inner
+            .refresh_state
             .lock()
-            .map_err(|_| AuthError::InvalidConfiguration("key set lock poisoned".to_string()))?;
-        state.key_set = key_set;
-        state.loaded_at = self.clock.now();
-        state.refresh_in_flight = false;
+            .map_err(|_| AuthError::AuthServiceUnavailable)?;
+        state.in_flight_generation = None;
         Ok(())
     }
 
@@ -530,18 +590,25 @@ impl RotatingJwksKeySet {
     /// [`KeyRefreshPolicy::cache_ttl`], so the host should fetch the JWKS and
     /// call [`Self::replace_jwks`].
     pub fn needs_refresh(&self) -> bool {
-        let Ok(state) = self.inner.lock() else {
-            return true;
+        let loaded_at = {
+            let Ok(guard) = self.snapshot.read() else {
+                return true;
+            };
+            guard.loaded_at
         };
-        self.clock.now() - state.loaded_at >= time_duration(self.policy.cache_ttl)
+        self.clock.now() - loaded_at >= time_duration(self.policy.cache_ttl)
     }
 
-    /// Returns whether a forced refresh is currently allowed by cooldown.
+    /// Returns whether a forced refresh is currently allowed by cooldown and
+    /// no forced refresh is already in flight.
     pub fn should_force_refresh_for_unknown_kid(&self) -> bool {
-        let Ok(state) = self.inner.lock() else {
+        let now = self.clock.now();
+        let Ok(state) = self.refresh_state.lock() else {
             return false;
         };
-        let now = self.clock.now();
+        if state.in_flight_generation.is_some() {
+            return false;
+        }
         match state.last_forced_refresh_at {
             None => true,
             Some(last) => {
@@ -551,40 +618,39 @@ impl RotatingJwksKeySet {
         }
     }
 
-    /// Marks that a forced refresh was attempted (stampede-aware).
+    /// Marks that a forced refresh is starting (stampede-aware) and returns an
+    /// RAII [`ForcedRefreshGuard`] when this caller should perform the refresh.
     ///
-    /// Returns `true` when this caller should perform the refresh.
-    pub fn begin_forced_refresh(&self) -> bool {
-        let Ok(mut state) = self.inner.lock() else {
-            return false;
-        };
-        if state.refresh_in_flight {
-            return false;
+    /// Keep the guard alive while fetching and replacing the JWKS document.
+    /// Dropping the guard clears the in-flight flag automatically.
+    pub fn begin_forced_refresh(&self) -> Option<ForcedRefreshGuard> {
+        let now = self.clock.now();
+        let mut state = self.refresh_state.lock().ok()?;
+        if state.in_flight_generation.is_some() {
+            return None;
         }
         if let Some(last) = state.last_forced_refresh_at {
-            let elapsed = self.clock.now() - last;
+            let elapsed = now - last;
             if elapsed < time_duration(self.policy.unknown_kid_cooldown) {
-                return false;
+                return None;
             }
         }
-        state.refresh_in_flight = true;
-        state.last_forced_refresh_at = Some(self.clock.now());
-        true
-    }
-
-    /// Clears the in-flight refresh flag after a failed host refresh.
-    pub fn end_forced_refresh(&self) {
-        if let Ok(mut state) = self.inner.lock() {
-            state.refresh_in_flight = false;
-        }
+        let generation = state.next_generation;
+        state.next_generation = state.next_generation.wrapping_add(1);
+        state.in_flight_generation = Some(generation);
+        state.last_forced_refresh_at = Some(now);
+        Some(ForcedRefreshGuard {
+            key_set: self.clone(),
+            generation,
+        })
     }
 
     fn is_usable(
-        state: &RotatingJwksState,
+        loaded_at: OffsetDateTime,
         now: OffsetDateTime,
         policy: &KeyRefreshPolicy,
     ) -> bool {
-        let age = now - state.loaded_at;
+        let age = now - loaded_at;
         let limit = match policy.stale_policy {
             StaleKeyPolicy::Reject => time_duration(policy.cache_ttl),
             StaleKeyPolicy::UseStale => {
@@ -605,22 +671,25 @@ impl std::fmt::Debug for RotatingJwksKeySet {
 
 impl AccessTokenKeyResolver for RotatingJwksKeySet {
     fn resolve(&self, kid: Option<&str>) -> AuthResult<ResolvedKey> {
-        let state = self
-            .inner
-            .lock()
-            .map_err(|_| AuthError::InvalidConfiguration("key set lock poisoned".to_string()))?;
-        if !Self::is_usable(&state, self.clock.now(), &self.policy) {
+        let snapshot = {
+            let guard = self
+                .snapshot
+                .read()
+                .map_err(|_| AuthError::AuthServiceUnavailable)?;
+            Arc::clone(&guard)
+        };
+        if !Self::is_usable(snapshot.loaded_at, self.clock.now(), &self.policy) {
             // Keys past the policy's freshness bound are not trusted: a key the
             // issuer withdrew must stop verifying.
             return Err(AuthError::AuthServiceUnavailable);
         }
-        state.key_set.resolve(kid)
+        snapshot.key_set.resolve(kid)
     }
 
     fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
-        self.inner
-            .lock()
+        self.snapshot
+            .read()
             .ok()
-            .and_then(|state| state.key_set.known_algorithms())
+            .and_then(|guard| guard.key_set.known_algorithms())
     }
 }
