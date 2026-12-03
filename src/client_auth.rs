@@ -8,11 +8,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::util::fill_os_random;
 use crate::{AuthError, AuthResult};
 
 /// Largest accepted client JWT lifetime (15,777,000 seconds, about six months).
@@ -367,7 +367,7 @@ impl ClientJwtSigner {
             .ok_or_else(|| AuthError::TokenCreation("client JWT expiry overflowed".to_string()))?;
         let jti = include_jti.then(|| {
             let mut bytes = [0u8; 32];
-            rand::rngs::OsRng.fill_bytes(&mut bytes);
+            fill_os_random(&mut bytes);
             URL_SAFE_NO_PAD.encode(bytes)
         });
         let payload = ClientJwtPayload {
