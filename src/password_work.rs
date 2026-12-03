@@ -390,7 +390,7 @@ mod tests {
                 spawn_counter.fetch_add(1, Ordering::SeqCst);
                 std::thread::Builder::new().spawn(worker).map(|_| ())
             }),
-            Duration::from_millis(30),
+            Duration::from_secs(5),
         )
         .unwrap();
 
@@ -406,7 +406,23 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
         // Once the cooldown elapses, the next call spawns the remaining workers.
-        std::thread::sleep(Duration::from_millis(40));
+        // Backdate the recorded failure timestamp deterministically instead of
+        // sleeping on wall-clock time so heavy parallel test contention cannot
+        // race the cooldown window.
+        {
+            let mut started = pool.started.lock().unwrap();
+            let failure = started
+                .last_partial_spawn_failure
+                .expect("partial spawn failure must record a timestamp");
+            started.last_partial_spawn_failure = Some(
+                failure
+                    .checked_sub(Duration::from_secs(6))
+                    .unwrap_or_else(|| {
+                        std::thread::sleep(Duration::from_secs(5));
+                        failure
+                    }),
+            );
+        }
         assert_eq!(pool.execute(|| Ok(3)).await.unwrap(), 3);
         assert_eq!(spawned.load(Ordering::SeqCst), 3);
         assert_eq!(attempts.load(Ordering::SeqCst), 4);
