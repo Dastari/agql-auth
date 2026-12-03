@@ -108,10 +108,9 @@ let payload = auth
     .login(
         "alice@example.com",
         "correct horse battery staple",
-        ClientMetadata {
-            ip_address: Some("203.0.113.10".to_string()),
-            user_agent: Some("example-client".to_string()),
-        },
+        ClientMetadata::new()
+            .with_ip_address("203.0.113.10")
+            .with_user_agent("example-client"),
     )
     .await?;
 
@@ -298,10 +297,12 @@ session state during issuance, narrows current authority, requires exact
 actor/resource/correlation/operation bindings, and creates no durable delegated
 session. See [Access-token-only grants](docs/access-token-only.md).
 
-When those tokens must be accepted only by one private receiver, create a
-`FixedAudienceDelegation` at startup with
-`into_shared_with_fixed_audience_delegation`. It uses the same owner, keys, and
-checks; only the startup-selected audience differs. See
+When those tokens must be accepted only by one or more private receivers,
+create `FixedAudienceDelegation` facades at startup with
+`into_shared_with_fixed_audience_delegation` (single audience) or
+`into_shared_with_fixed_audience_delegations` (multiple audiences). They use
+the same owner, keys, and checks; only the startup-selected audience differs.
+See
 [Restricted fixed-audience delegation](docs/access-token-only.md#restricted-fixed-audience-delegation).
 
 ## API And Service Tokens
@@ -362,12 +363,12 @@ See [API and service tokens](docs/api-service-tokens.md).
 use std::sync::Arc;
 use agql_auth::{MicrosoftEntraConfig, OidcProvider};
 
-let mut entra = MicrosoftEntraConfig::single_tenant(
+let entra = MicrosoftEntraConfig::single_tenant(
     "00000000-0000-0000-0000-000000000000",
     std::env::var("MICROSOFT_CLIENT_ID")?,
     "https://app.example.com/auth/microsoft/callback",
-);
-entra.client_secret = Some(std::env::var("MICROSOFT_CLIENT_SECRET")?);
+)
+.with_client_secret(std::env::var("MICROSOFT_CLIENT_SECRET")?);
 
 let microsoft = OidcProvider::new(
     entra.into_oidc_provider_config()?,

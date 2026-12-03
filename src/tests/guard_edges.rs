@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_graphql::{EmptyMutation, EmptySubscription, Object, Request, Schema};
 
-use crate::prelude::*;
+use crate::*;
 
 fn user(roles: &[&str], scopes: &[&str], token_claims: AccessTokenMetadata) -> AuthUser {
     AuthUser {
@@ -359,4 +359,167 @@ async fn user_only_guards_return_forbidden_for_authenticated_api_tokens() {
             "unauthenticated {field} should return UNAUTHENTICATED"
         );
     }
+}
+
+struct RoleAndBindingQuery;
+
+#[Object]
+impl RoleAndBindingQuery {
+    #[graphql(guard = "RequireRole::new(\"Editor\")")]
+    async fn editor_role(&self) -> bool {
+        true
+    }
+
+    #[graphql(guard = "RequireRole::new(\"Editor\").allow_delegated()")]
+    async fn delegated_editor_role(&self) -> bool {
+        true
+    }
+
+    #[graphql(guard = "RequireRole::new(\"\")")]
+    async fn empty_role(&self) -> bool {
+        true
+    }
+
+    #[graphql(guard = "RequireOperation::new(\"ExportOrders\", \"sha256-deadbeef\")")]
+    async fn bound_operation(&self) -> bool {
+        true
+    }
+
+    #[graphql(guard = "RequireOperation::new(\"\", \"sha256-deadbeef\")")]
+    async fn empty_operation(&self) -> bool {
+        true
+    }
+
+    #[graphql(guard = "RequireResource::new(\"order\", \"ord-1\")")]
+    async fn bound_resource(&self) -> bool {
+        true
+    }
+
+    #[graphql(guard = "RequireResource::resource_type(\"order\")")]
+    async fn bound_resource_type(&self) -> bool {
+        true
+    }
+
+    #[graphql(guard = "RequireResource::new(\"order\", \"\")")]
+    async fn empty_resource_id(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn require_role_operation_and_resource_guards_enforce_bindings_and_fail_closed() {
+    let schema = Schema::build(RoleAndBindingQuery, EmptyMutation, EmptySubscription).finish();
+
+    let ordinary = user(&["Editor"], &[], AccessTokenMetadata::default());
+    assert!(
+        schema
+            .execute(request("{ editorRole }", ordinary.clone()))
+            .await
+            .errors
+            .is_empty()
+    );
+    assert!(
+        !schema
+            .execute(request("{ emptyRole }", ordinary.clone()))
+            .await
+            .errors
+            .is_empty()
+    );
+    assert!(
+        !schema
+            .execute(request("{ boundOperation }", ordinary.clone()))
+            .await
+            .errors
+            .is_empty()
+    );
+    assert!(
+        !schema
+            .execute(request("{ boundResource }", ordinary))
+            .await
+            .errors
+            .is_empty()
+    );
+
+    let delegated = user(
+        &["Editor"],
+        &["orders.read"],
+        AccessTokenMetadata {
+            grant_kind: Some(AccessTokenGrantKind::SessionBoundDelegation),
+            operation: Some(ExactOperationBinding::new(
+                "ExportOrders",
+                "sha256-deadbeef",
+            )),
+            resource_type: Some("order".into()),
+            resource_id: Some("ord-1".into()),
+            ..AccessTokenMetadata::default()
+        },
+    );
+    // RequireRole refuses delegated tokens unless opted in.
+    assert!(
+        !schema
+            .execute(request("{ editorRole }", delegated.clone()))
+            .await
+            .errors
+            .is_empty()
+    );
+    assert!(
+        schema
+            .execute(request(
+                "{ delegatedEditorRole boundOperation boundResource boundResourceType }",
+                delegated.clone(),
+            ))
+            .await
+            .errors
+            .is_empty()
+    );
+    // Empty guard configuration always fails closed.
+    assert!(
+        !schema
+            .execute(request("{ emptyOperation }", delegated.clone()))
+            .await
+            .errors
+            .is_empty()
+    );
+    assert!(
+        !schema
+            .execute(request("{ emptyResourceId }", delegated))
+            .await
+            .errors
+            .is_empty()
+    );
+
+    // RequireResource also works on API-token principals, while RequireRole
+    // and RequireOperation return FORBIDDEN for API-token principals.
+    let api_token = ApiTokenPrincipal::new(
+        uuid::Uuid::new_v4(),
+        "svc-orders",
+        ApiTokenPrincipalKind::service(),
+        time::OffsetDateTime::UNIX_EPOCH,
+    )
+    .with_resource(Some("order".into()), Some("ord-1".into()));
+    assert!(
+        schema
+            .execute(Request::new("{ boundResource boundResourceType }").data(api_token.clone()))
+            .await
+            .errors
+            .is_empty()
+    );
+    let api_role_res = schema
+        .execute(Request::new("{ editorRole }").data(api_token.clone()))
+        .await;
+    assert_eq!(
+        api_role_res.errors[0]
+            .extensions
+            .as_ref()
+            .unwrap()
+            .get("code"),
+        Some(&async_graphql::Value::from("FORBIDDEN"))
+    );
+    assert!(
+        !schema
+            .execute(Request::new("{ boundOperation }").data(api_token))
+            .await
+            .errors
+            .is_empty()
+    );
 }

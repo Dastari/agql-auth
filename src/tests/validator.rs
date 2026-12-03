@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::jwt_signing::{RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A};
 use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata};
-use crate::prelude::*;
+use crate::*;
 
 #[test]
 fn validator_current_time_tracks_its_injected_validation_clock() {
@@ -76,12 +76,11 @@ impl ValidatorQuery {
 async fn rs256_valid_token_from_auth_service_validates_one_to_one() {
     let auth = auth_service(rs256_config());
     let payload = auth
-        .issue_verified_user_session_with_scopes(
-            "user-1",
-            vec!["Operator".to_string()],
-            vec!["orders.read".to_string()],
-            AuthMethod::Password,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_roles(["Operator"])
+                .with_scopes(["orders.read"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -103,7 +102,10 @@ async fn rs256_valid_token_from_auth_service_validates_one_to_one() {
 async fn rs256_validator_rejects_wrong_audience_and_issuer() {
     let auth = auth_service(rs256_config());
     let payload = auth
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
 
@@ -184,7 +186,10 @@ async fn hs256_validator_requires_explicit_acceptance() {
 
     let auth = auth_service(AuthConfig::new(TEST_HS256_SECRET));
     let payload = auth
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
     let validator = AccessTokenValidator::builder()
@@ -205,12 +210,10 @@ async fn hs256_validator_requires_explicit_acceptance() {
 async fn validator_injects_auth_runtime_and_rejects_bad_tokens() {
     let auth = auth_service(rs256_config());
     let payload = auth
-        .issue_verified_user_session_with_scopes(
-            "user-1",
-            vec![],
-            vec!["orders.*".to_string()],
-            AuthMethod::Password,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_scopes(["orders.*"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -258,7 +261,10 @@ async fn validator_injects_auth_runtime_and_rejects_bad_tokens() {
 async fn validator_supports_static_jwks_json() {
     let auth = auth_service(rs256_config());
     let payload = auth
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
     let jwks = auth.jwks().unwrap().to_string();
@@ -280,7 +286,10 @@ async fn validator_supports_static_jwks_json() {
 async fn validator_authenticates_connection_init_authorization_keys() {
     let auth = auth_service(rs256_config());
     let payload = auth
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
     let validator = rs256_validator().build().unwrap();

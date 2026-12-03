@@ -1,7 +1,7 @@
 use uuid::Uuid;
 
 use super::{MemoryLoginChallengeStore, metadata, test_auth_service};
-use crate::prelude::*;
+use crate::*;
 
 fn email_options() -> LoginChallengeOptions {
     LoginChallengeOptions {

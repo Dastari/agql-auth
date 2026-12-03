@@ -8,7 +8,7 @@ use serde_json::{Value as JsonValue, json};
 use time::{Duration, OffsetDateTime};
 
 use super::{MemoryRefreshTokenStore, MemoryUserStore, metadata, stored_user, test_auth_service};
-use crate::prelude::*;
+use crate::*;
 
 type RecordedPost = (String, Vec<(String, String)>);
 
@@ -506,17 +506,20 @@ async fn mocked_callback_validates_id_token_and_issues_local_session() {
     let mapper = MicrosoftClaimsMapper::new()
         .map_role_to_role("App.Admin", "Admin")
         .map_group_to_scope("group-1", "group.read");
+    let provisioner = StaticProvisioner {
+        user_id: "local-user".to_string(),
+    };
     let result = provider
         .login_with_callback(
-            &auth,
-            &state_store,
-            &identity_store,
-            &StaticProvisioner {
-                user_id: "local-user".to_string(),
-            },
-            &mapper,
+            OidcLoginCallbackContext::new(
+                &auth,
+                &state_store,
+                &identity_store,
+                &provisioner,
+                &mapper,
+            )
+            .with_client_metadata(metadata()),
             callback_with_code(&request, "auth-code"),
-            metadata(),
         )
         .await
         .unwrap();
@@ -569,17 +572,21 @@ async fn oidc_assurance_requires_explicit_host_mapping_before_mfa_is_satisfied()
     client.set_token_response(signed_id_token(claims, "rsa01"));
 
     let auth = test_auth_service_with_user("local-user");
+    let identity_store = MemoryExternalIdentityStore::default();
+    let provisioner = StaticProvisioner {
+        user_id: "local-user".to_string(),
+    };
     let result = provider
         .login_with_callback(
-            &auth,
-            &state_store,
-            &MemoryExternalIdentityStore::default(),
-            &StaticProvisioner {
-                user_id: "local-user".to_string(),
-            },
-            &AcceptingAssuranceMapper,
+            OidcLoginCallbackContext::new(
+                &auth,
+                &state_store,
+                &identity_store,
+                &provisioner,
+                &AcceptingAssuranceMapper,
+            )
+            .with_client_metadata(metadata()),
             callback_with_code(&request, "auth-code"),
-            metadata(),
         )
         .await
         .unwrap();
@@ -1936,17 +1943,20 @@ async fn successful_recent_reauthentication_does_not_imply_local_mfa() {
     claims["auth_time"] = json!(OffsetDateTime::now_utc().unix_timestamp());
     client.set_token_response(signed_id_token(claims, "rsa01"));
 
+    let provisioner = StaticProvisioner {
+        user_id: "recent-user".to_string(),
+    };
     let result = provider
         .login_with_callback(
-            &auth,
-            &state_store,
-            &identity_store,
-            &StaticProvisioner {
-                user_id: "recent-user".to_string(),
-            },
-            &NoopClaimsMapper,
+            OidcLoginCallbackContext::new(
+                &auth,
+                &state_store,
+                &identity_store,
+                &provisioner,
+                &NoopClaimsMapper,
+            )
+            .with_client_metadata(metadata()),
             callback_with_code(&request, "auth-code"),
-            metadata(),
         )
         .await
         .unwrap();
@@ -2075,13 +2085,15 @@ async fn oidc_login_without_link_external_identity_returns_none_and_does_not_per
 
     let result = provider
         .login_with_callback(
-            &auth,
-            &state_store,
-            &identity_store,
-            &UnlinkedProvisioner,
-            &NoopClaimsMapper,
+            OidcLoginCallbackContext::new(
+                &auth,
+                &state_store,
+                &identity_store,
+                &UnlinkedProvisioner,
+                &NoopClaimsMapper,
+            )
+            .with_client_metadata(metadata()),
             callback_with_code(&request, "auth-code"),
-            metadata(),
         )
         .await
         .unwrap();

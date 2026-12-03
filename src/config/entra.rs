@@ -3,8 +3,12 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use time::Duration;
 
-use super::oidc::{OidcProviderConfig, OidcProviderKind};
+use super::oidc::{
+    OAuthBrowserBinding, OAuthResponseMode, OidcProviderConfig, OidcProviderKind,
+    default_rs256_algs,
+};
 use super::zeroize_secret;
+use crate::client_auth::{ClientJwtSigner, TokenEndpointAuthMethod};
 use crate::errors::AuthError;
 
 #[cfg(doc)]
@@ -44,9 +48,10 @@ impl MicrosoftEntraTenant {
 
 /// Microsoft Entra ID OIDC configuration helper.
 ///
-/// `Debug` redacts `client_secret`.
+/// `Debug` redacts `client_secret` and `client_jwt`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct MicrosoftEntraConfig {
     /// Stable provider name used in state and external-identity storage.
     pub provider_name: String,
@@ -86,6 +91,25 @@ pub struct MicrosoftEntraConfig {
     pub state_ttl: Duration,
     /// Whether Microsoft consumer accounts are allowed.
     pub allow_consumer_accounts: bool,
+    /// Allowed ID-token signature algorithms. Defaults to `["RS256"]`.
+    #[serde(default = "default_rs256_algs")]
+    pub allowed_id_token_algs: Vec<String>,
+    /// Authorization response mode. Defaults to [`OAuthResponseMode::Query`].
+    #[serde(default)]
+    pub response_mode: OAuthResponseMode,
+    /// Browser binding of the one-time state. Defaults to
+    /// [`OAuthBrowserBinding::Required`].
+    #[serde(default)]
+    pub browser_binding: OAuthBrowserBinding,
+    /// Token-endpoint client authentication. Defaults to
+    /// [`TokenEndpointAuthMethod::ClientSecretPost`].
+    #[serde(default)]
+    pub token_endpoint_auth_method: TokenEndpointAuthMethod,
+    /// Host-supplied signer for `private_key_jwt` assertions or a signed
+    /// `client_secret`. Mutually exclusive with `client_secret`. Never
+    /// serialized; a deserialized configuration must be given its signer again.
+    #[serde(skip)]
+    pub client_jwt: Option<ClientJwtSigner>,
 }
 
 impl fmt::Debug for MicrosoftEntraConfig {
@@ -116,6 +140,14 @@ impl fmt::Debug for MicrosoftEntraConfig {
             .field("clock_skew", &self.clock_skew)
             .field("state_ttl", &self.state_ttl)
             .field("allow_consumer_accounts", &self.allow_consumer_accounts)
+            .field("allowed_id_token_algs", &self.allowed_id_token_algs)
+            .field("response_mode", &self.response_mode)
+            .field("browser_binding", &self.browser_binding)
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
+            )
+            .field("client_jwt", &self.client_jwt)
             .finish()
     }
 }
@@ -155,6 +187,11 @@ impl MicrosoftEntraConfig {
             clock_skew: Duration::seconds(60),
             state_ttl: Duration::minutes(10),
             allow_consumer_accounts: false,
+            allowed_id_token_algs: default_rs256_algs(),
+            response_mode: OAuthResponseMode::Query,
+            browser_binding: OAuthBrowserBinding::Required,
+            token_endpoint_auth_method: TokenEndpointAuthMethod::ClientSecretPost,
+            client_jwt: None,
         }
     }
 
@@ -202,7 +239,158 @@ impl MicrosoftEntraConfig {
             clock_skew: Duration::seconds(60),
             state_ttl: Duration::minutes(10),
             allow_consumer_accounts: false,
+            allowed_id_token_algs: default_rs256_algs(),
+            response_mode: OAuthResponseMode::Query,
+            browser_binding: OAuthBrowserBinding::Required,
+            token_endpoint_auth_method: TokenEndpointAuthMethod::ClientSecretPost,
+            client_jwt: None,
         }
+    }
+
+    /// Sets the stable provider name used in state and external-identity storage.
+    #[must_use]
+    pub fn with_provider_name(mut self, provider_name: impl Into<String>) -> Self {
+        self.provider_name = provider_name.into();
+        self
+    }
+
+    /// Sets the confidential client secret.
+    #[must_use]
+    pub fn with_client_secret(mut self, client_secret: impl Into<String>) -> Self {
+        self.client_secret = Some(client_secret.into());
+        self
+    }
+
+    /// Sets allowed tenant IDs.
+    #[must_use]
+    pub fn with_allowed_tenants<I, S>(mut self, tenants: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_tenants = tenants.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets allowed issuer strings (templates may include `{tenantid}`).
+    #[must_use]
+    pub fn with_allowed_issuers<I, S>(mut self, issuers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_issuers = issuers.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Replaces the requested OAuth/OIDC scopes.
+    #[must_use]
+    pub fn with_requested_scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.requested_scopes = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets whether to request the `offline_access` scope.
+    #[must_use]
+    pub fn with_request_offline_access(mut self, request_offline_access: bool) -> Self {
+        self.request_offline_access = request_offline_access;
+        self
+    }
+
+    /// Sets the in-memory JWKS cache TTL.
+    #[must_use]
+    pub fn with_jwks_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.jwks_cache_ttl = ttl;
+        self
+    }
+
+    /// Sets the in-memory discovery document cache TTL.
+    #[must_use]
+    pub fn with_discovery_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.discovery_cache_ttl = ttl;
+        self
+    }
+
+    /// Sets the minimum delay between forced JWKS refreshes for unknown key IDs.
+    #[must_use]
+    pub fn with_jwks_forced_refresh_cooldown(mut self, cooldown: Duration) -> Self {
+        self.jwks_forced_refresh_cooldown = cooldown;
+        self
+    }
+
+    /// Sets extra trusted audiences accepted in multi-audience ID tokens.
+    #[must_use]
+    pub fn with_allowed_additional_audiences<I, S>(mut self, audiences: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_additional_audiences = audiences.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets permitted clock skew for ID-token validation.
+    #[must_use]
+    pub fn with_clock_skew(mut self, clock_skew: Duration) -> Self {
+        self.clock_skew = clock_skew;
+        self
+    }
+
+    /// Sets the lifetime for one-time OAuth state records.
+    #[must_use]
+    pub fn with_state_ttl(mut self, state_ttl: Duration) -> Self {
+        self.state_ttl = state_ttl;
+        self
+    }
+
+    /// Sets whether Microsoft consumer accounts are allowed.
+    #[must_use]
+    pub fn with_allow_consumer_accounts(mut self, allow_consumer_accounts: bool) -> Self {
+        self.allow_consumer_accounts = allow_consumer_accounts;
+        self
+    }
+
+    /// Sets the allowed asymmetric ID-token signature algorithms.
+    #[must_use]
+    pub fn with_allowed_id_token_algs<I, S>(mut self, algs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_id_token_algs = algs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the OAuth 2.0 authorization response mode.
+    #[must_use]
+    pub fn with_response_mode(mut self, response_mode: OAuthResponseMode) -> Self {
+        self.response_mode = response_mode;
+        self
+    }
+
+    /// Sets the browser-binding mode for one-time OAuth state.
+    #[must_use]
+    pub fn with_browser_binding(mut self, browser_binding: OAuthBrowserBinding) -> Self {
+        self.browser_binding = browser_binding;
+        self
+    }
+
+    /// Sets the token-endpoint client authentication method.
+    #[must_use]
+    pub fn with_token_endpoint_auth_method(mut self, method: TokenEndpointAuthMethod) -> Self {
+        self.token_endpoint_auth_method = method;
+        self
+    }
+
+    /// Sets the host-supplied JWT signer for `private_key_jwt` or signed client secrets.
+    #[must_use]
+    pub fn with_client_jwt(mut self, client_jwt: ClientJwtSigner) -> Self {
+        self.client_jwt = Some(client_jwt);
+        self
     }
 
     /// Converts the Microsoft helper into provider-agnostic OIDC configuration.
@@ -258,6 +446,11 @@ impl MicrosoftEntraConfig {
             std::mem::take(&mut self.allowed_additional_audiences);
         config.clock_skew = self.clock_skew;
         config.state_ttl = self.state_ttl;
+        config.allowed_id_token_algs = std::mem::take(&mut self.allowed_id_token_algs);
+        config.response_mode = self.response_mode;
+        config.browser_binding = self.browser_binding;
+        config.token_endpoint_auth_method = self.token_endpoint_auth_method;
+        config.client_jwt = self.client_jwt.take();
         config.validate()?;
         Ok(config)
     }

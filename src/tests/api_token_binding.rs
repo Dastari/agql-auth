@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::{MemoryApiTokenStore, metadata};
 use crate::AuthResult;
-use crate::prelude::*;
+use crate::*;
 
 fn request() -> ApiTokenIssueRequest {
     ApiTokenIssueRequest::new(

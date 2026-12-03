@@ -20,7 +20,7 @@ use super::refresh_reuse_grace::{
 use super::refresh_store_conformance::{
     racing_rotations_contract, rotation_racing_family_revocation_contract, user_revocation_contract,
 };
-use crate::prelude::*;
+use crate::*;
 
 struct ConsumerRefreshStore {
     backend: &'static str,

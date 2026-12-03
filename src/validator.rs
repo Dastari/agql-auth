@@ -568,7 +568,7 @@ impl AccessTokenValidator {
     /// Authenticates a GraphQL WebSocket `connection_init` payload.
     ///
     /// With no `authorization_keys`, an `authorization` / `Authorization` value
-    /// follows the configured [`BearerParseMode`](crate::BearerParseMode) and an
+    /// follows the configured [`BearerParseMode`] and an
     /// `access_token` / `accessToken` value carries the bare token. Custom keys
     /// follow the configured parse mode.
     ///

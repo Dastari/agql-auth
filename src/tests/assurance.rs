@@ -1,8 +1,8 @@
 use time::{Duration, OffsetDateTime};
 
 use super::{MemoryRefreshTokenStore, MemoryUserStore, metadata, stored_user, test_auth_service};
-use crate::prelude::*;
 use crate::util::hash_refresh_token;
+use crate::*;
 
 fn accepted(at: OffsetDateTime) -> SessionAssurance {
     SessionAssurance::new(
@@ -71,13 +71,12 @@ async fn refreshable_issuance_and_multiple_rotations_preserve_exact_assurance() 
     };
 
     let first = auth
-        .issue_session_for_user_with_metadata(
-            "user-1",
-            vec!["member".to_string()],
-            vec!["records.read".to_string()],
-            session,
-            refreshable.clone(),
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::for_session_context("user-1", session)
+                .with_roles(["member"])
+                .with_scopes(["records.read"])
+                .with_refreshable_metadata(refreshable.clone())
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -440,11 +439,17 @@ async fn genuine_step_up_changes_only_the_target_session_at_injected_time() {
         "password123",
     ));
     let first = auth
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
     let unrelated = auth
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
     let step_time = OffsetDateTime::from_unix_timestamp(1_700_000_555).unwrap();
@@ -524,7 +529,10 @@ async fn step_up_with_subsecond_clock_satisfies_recent_mfa_and_policy_set() {
         "password123",
     ));
     let first = auth
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
 

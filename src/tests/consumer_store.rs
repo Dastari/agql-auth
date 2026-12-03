@@ -13,7 +13,7 @@ use super::password_login::{
     clear_order_contract, concurrent_contract, independent_buckets_contract, rejection_contract,
     store_contract, success_contract,
 };
-use crate::prelude::*;
+use crate::*;
 
 struct ConsumerStore {
     backend: &'static str,

@@ -9,7 +9,7 @@ use tokio::sync::{Barrier, Notify};
 use uuid::Uuid;
 
 use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, stored_user};
-use crate::prelude::*;
+use crate::*;
 
 type Service = AuthService<MemoryUserStore, MemoryRefreshTokenStore>;
 

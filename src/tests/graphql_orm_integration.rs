@@ -15,7 +15,7 @@ use super::{
     MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata, stored_user,
     test_auth_service,
 };
-use crate::prelude::*;
+use crate::*;
 
 fn make_user(user_id: &str) -> AuthUser {
     AuthUser {

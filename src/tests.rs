@@ -61,8 +61,8 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::prelude::*;
 use crate::util::hash_api_token;
+use crate::*;
 
 #[derive(Clone, Default)]
 pub(super) struct MemoryUserStore {
@@ -182,7 +182,7 @@ impl RefreshTokenStore for MemoryRefreshTokenStore {
             reason.clone(),
         ));
         for token in self.tokens_by_id.lock().unwrap().values_mut() {
-            if token.session_family_id == session_family_id {
+            if token.session_family_id == session_family_id && token.revoked_at.is_none() {
                 token.revoked_at = Some(revoked_at);
             }
         }

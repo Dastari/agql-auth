@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::prelude::*;
+use crate::*;
 
 fn user_principal(jti: &str, scopes: &[&str]) -> AuthPrincipal {
     AuthPrincipal::from(AuthUser {

@@ -12,6 +12,7 @@ use crate::config::zeroize_secret;
 ///
 /// The PKCE verifier stays in the stored [`OAuthLoginState`] only.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OidcAuthorizationRequest {
     /// Fully built provider authorization URL.
     pub authorization_url: String,
@@ -76,7 +77,8 @@ impl Drop for OidcAuthorizationRequest {
 /// provider callback (the query string, or the `POST` body for `form_post`).
 /// `browser_binding` comes from the host's own cookie, never from the callback
 /// parameters.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OAuthCallbackInput {
     /// Authorization code from the provider callback.
     pub code: Option<String>,
@@ -132,6 +134,11 @@ impl OAuthCallbackInput {
         zeroize_secret(&mut self.browser_binding);
     }
 
+    /// Creates an empty callback input for populating fields from query or form parameters.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
     /// Creates callback input for a successful authorization-code callback.
     pub fn code_and_state(code: impl Into<String>, state: impl Into<String>) -> Self {
         Self {
@@ -144,15 +151,71 @@ impl OAuthCallbackInput {
         }
     }
 
+    /// Creates callback input representing an authorization error returned by the provider.
+    pub fn provider_error(error: impl Into<String>, error_description: Option<String>) -> Self {
+        Self {
+            code: None,
+            state: None,
+            iss: None,
+            browser_binding: None,
+            error: Some(error.into()),
+            error_description,
+        }
+    }
+
+    /// Sets the authorization code from the callback.
+    #[must_use]
+    pub fn with_code(mut self, code: Option<String>) -> Self {
+        self.code = code;
+        self
+    }
+
+    /// Sets the raw state value from the callback.
+    #[must_use]
+    pub fn with_state(mut self, state: Option<String>) -> Self {
+        self.state = state;
+        self
+    }
+
     /// Sets the browser-binding secret read from the host cookie.
+    #[must_use]
     pub fn with_browser_binding(mut self, browser_binding: impl Into<String>) -> Self {
         self.browser_binding = Some(browser_binding.into());
         self
     }
 
+    /// Sets the optional browser-binding secret read from the host cookie.
+    #[must_use]
+    pub fn with_browser_binding_opt(mut self, browser_binding: Option<String>) -> Self {
+        self.browser_binding = browser_binding;
+        self
+    }
+
     /// Sets the RFC 9207 `iss` authorization-response parameter.
+    #[must_use]
     pub fn with_issuer(mut self, iss: impl Into<String>) -> Self {
         self.iss = Some(iss.into());
+        self
+    }
+
+    /// Sets the optional RFC 9207 `iss` authorization-response parameter.
+    #[must_use]
+    pub fn with_issuer_opt(mut self, iss: Option<String>) -> Self {
+        self.iss = iss;
+        self
+    }
+
+    /// Sets the provider error code.
+    #[must_use]
+    pub fn with_error(mut self, error: Option<String>) -> Self {
+        self.error = error;
+        self
+    }
+
+    /// Sets the provider error description.
+    #[must_use]
+    pub fn with_error_description(mut self, error_description: Option<String>) -> Self {
+        self.error_description = error_description;
         self
     }
 }
@@ -162,6 +225,7 @@ impl OAuthCallbackInput {
 /// `Debug` redacts every token and the raw body, and dropping the response
 /// overwrites the tokens and the raw body.
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct OidcTokenResponse {
     /// Provider access token, if returned.
     pub access_token: Option<String>,
@@ -178,6 +242,63 @@ pub struct OidcTokenResponse {
     /// Raw token response.
     #[serde(default)]
     pub raw: JsonValue,
+}
+
+impl OidcTokenResponse {
+    /// Creates an OIDC token response containing `id_token` and empty optional fields.
+    pub fn new(id_token: impl Into<String>) -> Self {
+        Self {
+            access_token: None,
+            refresh_token: None,
+            id_token: id_token.into(),
+            token_type: None,
+            expires_in: None,
+            scope: None,
+            raw: JsonValue::Null,
+        }
+    }
+
+    /// Sets the provider access token.
+    #[must_use]
+    pub fn with_access_token(mut self, access_token: Option<String>) -> Self {
+        self.access_token = access_token;
+        self
+    }
+
+    /// Sets the provider refresh token.
+    #[must_use]
+    pub fn with_refresh_token(mut self, refresh_token: Option<String>) -> Self {
+        self.refresh_token = refresh_token;
+        self
+    }
+
+    /// Sets the token type.
+    #[must_use]
+    pub fn with_token_type(mut self, token_type: Option<String>) -> Self {
+        self.token_type = token_type;
+        self
+    }
+
+    /// Sets the access-token lifetime in seconds.
+    #[must_use]
+    pub fn with_expires_in(mut self, expires_in: Option<i64>) -> Self {
+        self.expires_in = expires_in;
+        self
+    }
+
+    /// Sets the provider-returned scope string.
+    #[must_use]
+    pub fn with_scope(mut self, scope: Option<String>) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// Sets the raw JSON token response payload.
+    #[must_use]
+    pub fn with_raw(mut self, raw: JsonValue) -> Self {
+        self.raw = raw;
+        self
+    }
 }
 
 impl fmt::Debug for OidcTokenResponse {
@@ -215,6 +336,7 @@ impl Drop for OidcTokenResponse {
 
 /// Claims accepted after OIDC ID-token validation.
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ValidatedOidcClaims {
     /// Provider name.
     pub provider_name: String,
@@ -306,6 +428,7 @@ impl fmt::Debug for ValidatedOidcClaims {
 
 /// Link between a provider identity and a local user.
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ExternalIdentity {
     /// Provider name.
     pub provider_name: String,
@@ -328,6 +451,51 @@ pub struct ExternalIdentity {
     pub updated_at: OffsetDateTime,
 }
 
+impl ExternalIdentity {
+    /// Creates an external-identity link with optional provider metadata unset.
+    pub fn new(
+        provider_name: impl Into<String>,
+        external_subject: impl Into<String>,
+        user_id: impl Into<String>,
+        issuer: impl Into<String>,
+        created_at: OffsetDateTime,
+        updated_at: OffsetDateTime,
+    ) -> Self {
+        Self {
+            provider_name: provider_name.into(),
+            external_subject: external_subject.into(),
+            user_id: user_id.into(),
+            issuer: issuer.into(),
+            tenant_id: None,
+            provider_user_id: None,
+            claims_snapshot: JsonValue::Null,
+            created_at,
+            updated_at,
+        }
+    }
+
+    /// Sets the optional provider tenant ID.
+    #[must_use]
+    pub fn with_tenant_id(mut self, tenant_id: Option<String>) -> Self {
+        self.tenant_id = tenant_id;
+        self
+    }
+
+    /// Sets the optional provider-specific user ID.
+    #[must_use]
+    pub fn with_provider_user_id(mut self, provider_user_id: Option<String>) -> Self {
+        self.provider_user_id = provider_user_id;
+        self
+    }
+
+    /// Sets the raw claims snapshot from the latest login.
+    #[must_use]
+    pub fn with_claims_snapshot(mut self, claims_snapshot: JsonValue) -> Self {
+        self.claims_snapshot = claims_snapshot;
+        self
+    }
+}
+
 impl fmt::Debug for ExternalIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExternalIdentity")
@@ -346,6 +514,7 @@ impl fmt::Debug for ExternalIdentity {
 
 /// Stored OIDC authorization state.
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct OAuthLoginState {
     /// Provider name.
     pub provider_name: String,
@@ -413,6 +582,75 @@ impl Drop for OAuthLoginState {
 }
 
 impl OAuthLoginState {
+    /// Creates a stored OAuth/OIDC authorization state with default query mode
+    /// and optional fields unset.
+    pub fn new(
+        provider_name: impl Into<String>,
+        state_hash: impl Into<String>,
+        nonce: impl Into<String>,
+        code_verifier: impl Into<String>,
+        redirect_uri: impl Into<String>,
+        created_at: OffsetDateTime,
+        expires_at: OffsetDateTime,
+    ) -> Self {
+        Self {
+            provider_name: provider_name.into(),
+            state_hash: state_hash.into(),
+            nonce: nonce.into(),
+            code_verifier: code_verifier.into(),
+            redirect_uri: redirect_uri.into(),
+            scopes: Vec::new(),
+            authorization_policy: None,
+            response_mode: crate::OAuthResponseMode::Query,
+            browser_binding_hash: None,
+            created_at,
+            expires_at,
+            consumed_at: None,
+        }
+    }
+
+    /// Sets the requested scopes bound to this authorization state.
+    #[must_use]
+    pub fn with_scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.scopes = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the normalized OIDC authorization policy bound to this state.
+    #[must_use]
+    pub fn with_authorization_policy(
+        mut self,
+        authorization_policy: Option<crate::OidcAuthorizationPolicy>,
+    ) -> Self {
+        self.authorization_policy = authorization_policy;
+        self
+    }
+
+    /// Sets the authorization response mode bound to this state.
+    #[must_use]
+    pub fn with_response_mode(mut self, response_mode: crate::OAuthResponseMode) -> Self {
+        self.response_mode = response_mode;
+        self
+    }
+
+    /// Sets the hex SHA-256 hash of the browser-binding secret.
+    #[must_use]
+    pub fn with_browser_binding_hash(mut self, browser_binding_hash: Option<String>) -> Self {
+        self.browser_binding_hash = browser_binding_hash;
+        self
+    }
+
+    /// Sets the consumption timestamp.
+    #[must_use]
+    pub fn with_consumed_at(mut self, consumed_at: Option<OffsetDateTime>) -> Self {
+        self.consumed_at = consumed_at;
+        self
+    }
+
     pub(crate) fn zeroize_secrets(&mut self) {
         self.code_verifier.zeroize();
         self.nonce.zeroize();
@@ -433,6 +671,7 @@ impl OAuthLoginState {
 
 /// Microsoft-specific view of validated OIDC claims.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MicrosoftEntraClaims {
     /// Token issuer.
     pub issuer: String,
@@ -483,6 +722,7 @@ impl TryFrom<&ValidatedOidcClaims> for MicrosoftEntraClaims {
 
 /// Result of a completed OIDC login and local session issuance.
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct OidcLoginResult {
     /// Local `agql-auth` session payload.
     pub auth: AuthPayload,

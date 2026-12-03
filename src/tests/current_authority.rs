@@ -69,12 +69,11 @@ async fn host_refresh_requires_authority_preserves_external_downscope_and_propag
         "synthetic-password",
     ));
     let issued = auth
-        .issue_verified_user_session_with_scopes(
-            "u",
-            vec!["external.member".into()],
-            vec!["external.read".into()],
-            AuthMethod::Oidc,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("u", AuthMethod::Oidc)
+                .with_roles(["external.member"])
+                .with_scopes(["external.read"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -123,7 +122,9 @@ async fn authority_failure_and_legacy_records_issue_nothing_and_disabled_deleted
     let mut user = stored_user(&auth, "u", "u@example.invalid", "synthetic-password");
     users.insert(user.clone());
     let issued = auth
-        .issue_verified_user_session("u", vec![], AuthMethod::Oidc, metadata())
+        .issue_session(
+            SessionIssueRequest::new("u", AuthMethod::Oidc).with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -460,12 +461,10 @@ async fn concurrent_grant_removal_is_ordered_at_authority_read_not_later_rotatio
         resume: resume.clone(),
     })));
     let first = auth
-        .issue_verified_user_session_with_scopes(
-            "u",
-            vec![],
-            vec!["write".into()],
-            AuthMethod::Oidc,
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("u", AuthMethod::Oidc)
+                .with_scopes(["write"])
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();
@@ -582,17 +581,16 @@ async fn ordinary_session_pair() -> (AuthPrincipal, AuthPrincipal, OffsetDateTim
     )
     .with_additional_token_roles_provider(Arc::new(DynamicAuthorizationRoles(roles)));
     let issued = auth
-        .issue_session_for_user_with_metadata(
-            "ordinary-user",
-            vec!["reader".into()],
-            vec!["records.read".into()],
-            SessionContext::for_auth_method(AuthMethod::Password),
-            RefreshableTokenMetadata {
-                tenant_id: Some("tenant-a".into()),
-                correlation_id: Some("original-correlation".into()),
-                ..Default::default()
-            },
-            metadata(),
+        .issue_session(
+            SessionIssueRequest::new("ordinary-user", AuthMethod::Password)
+                .with_roles(["reader"])
+                .with_scopes(["records.read"])
+                .with_refreshable_metadata(RefreshableTokenMetadata {
+                    tenant_id: Some("tenant-a".into()),
+                    correlation_id: Some("original-correlation".into()),
+                    ..Default::default()
+                })
+                .with_client_metadata(metadata()),
         )
         .await
         .unwrap();

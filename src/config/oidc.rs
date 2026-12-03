@@ -97,6 +97,7 @@ impl OAuthBrowserBinding {
 /// `Debug` redacts `client_secret` and `client_jwt`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct OidcProviderConfig {
     /// Stable provider name used in state and external-identity storage. It
     /// must not be shared with an [`crate::OAuth2Provider`] or another provider.
@@ -257,12 +258,165 @@ impl OidcProviderConfig {
             allowed_additional_audiences: Vec::new(),
             clock_skew: Duration::seconds(60),
             state_ttl: Duration::minutes(10),
-            allowed_id_token_algs: vec!["RS256".to_string()],
+            allowed_id_token_algs: default_rs256_algs(),
             response_mode: OAuthResponseMode::Query,
             browser_binding: OAuthBrowserBinding::Required,
             token_endpoint_auth_method: TokenEndpointAuthMethod::ClientSecretPost,
             client_jwt: None,
         }
+    }
+
+    /// Sets the provider-specific validation behavior.
+    #[must_use]
+    pub fn with_provider_kind(mut self, provider_kind: OidcProviderKind) -> Self {
+        self.provider_kind = provider_kind;
+        self
+    }
+
+    /// Sets the expected discovery issuer identifier.
+    #[must_use]
+    pub fn with_issuer(mut self, issuer: impl Into<String>) -> Self {
+        self.issuer = Some(issuer.into());
+        self
+    }
+
+    /// Sets the confidential client secret.
+    #[must_use]
+    pub fn with_client_secret(mut self, client_secret: impl Into<String>) -> Self {
+        self.client_secret = Some(client_secret.into());
+        self
+    }
+
+    /// Replaces the requested OAuth/OIDC scopes.
+    #[must_use]
+    pub fn with_requested_scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.requested_scopes = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets whether to request the `offline_access` scope.
+    #[must_use]
+    pub fn with_request_offline_access(mut self, request_offline_access: bool) -> Self {
+        self.request_offline_access = request_offline_access;
+        self
+    }
+
+    /// Sets allowed tenant IDs for providers that expose tenant claims.
+    #[must_use]
+    pub fn with_allowed_tenants<I, S>(mut self, tenants: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_tenants = tenants.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets allowed issuer strings (templates may include `{tenantid}`).
+    #[must_use]
+    pub fn with_allowed_issuers<I, S>(mut self, issuers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_issuers = issuers.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets whether Microsoft consumer accounts are allowed.
+    #[must_use]
+    pub fn with_allow_consumer_accounts(mut self, allow: bool) -> Self {
+        self.allow_consumer_accounts = allow;
+        self
+    }
+
+    /// Sets the in-memory JWKS cache TTL.
+    #[must_use]
+    pub fn with_jwks_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.jwks_cache_ttl = ttl;
+        self
+    }
+
+    /// Sets the in-memory discovery document cache TTL.
+    #[must_use]
+    pub fn with_discovery_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.discovery_cache_ttl = ttl;
+        self
+    }
+
+    /// Sets the minimum delay between forced JWKS refreshes for unknown key IDs.
+    #[must_use]
+    pub fn with_jwks_forced_refresh_cooldown(mut self, cooldown: Duration) -> Self {
+        self.jwks_forced_refresh_cooldown = cooldown;
+        self
+    }
+
+    /// Sets extra trusted audiences accepted in multi-audience ID tokens.
+    #[must_use]
+    pub fn with_allowed_additional_audiences<I, S>(mut self, audiences: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_additional_audiences = audiences.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets permitted clock skew for ID-token validation.
+    #[must_use]
+    pub fn with_clock_skew(mut self, clock_skew: Duration) -> Self {
+        self.clock_skew = clock_skew;
+        self
+    }
+
+    /// Sets the lifetime for one-time OAuth state records.
+    #[must_use]
+    pub fn with_state_ttl(mut self, state_ttl: Duration) -> Self {
+        self.state_ttl = state_ttl;
+        self
+    }
+
+    /// Sets the allowed asymmetric ID-token signature algorithms.
+    #[must_use]
+    pub fn with_allowed_id_token_algs<I, S>(mut self, algs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_id_token_algs = algs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the OAuth 2.0 authorization response mode.
+    #[must_use]
+    pub fn with_response_mode(mut self, response_mode: OAuthResponseMode) -> Self {
+        self.response_mode = response_mode;
+        self
+    }
+
+    /// Sets the browser-binding mode for one-time OAuth state.
+    #[must_use]
+    pub fn with_browser_binding(mut self, browser_binding: OAuthBrowserBinding) -> Self {
+        self.browser_binding = browser_binding;
+        self
+    }
+
+    /// Sets the token-endpoint client authentication method.
+    #[must_use]
+    pub fn with_token_endpoint_auth_method(mut self, method: TokenEndpointAuthMethod) -> Self {
+        self.token_endpoint_auth_method = method;
+        self
+    }
+
+    /// Sets the host-supplied JWT signer for `private_key_jwt` or signed client secrets.
+    #[must_use]
+    pub fn with_client_jwt(mut self, client_jwt: ClientJwtSigner) -> Self {
+        self.client_jwt = Some(client_jwt);
+        self
     }
 
     /// Validates required provider configuration.
@@ -491,6 +645,10 @@ impl OidcProviderConfig {
         }
         scopes
     }
+}
+
+pub(super) fn default_rs256_algs() -> Vec<String> {
+    vec!["RS256".to_string()]
 }
 
 fn is_invalid_oidc_token_element(value: &str) -> bool {

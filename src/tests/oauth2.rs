@@ -8,7 +8,7 @@ use time::{Duration, OffsetDateTime};
 
 use super::oidc::{MemoryOAuthStateStore, query_pairs};
 use super::provider_http::{RecordingHttpClient, bearer_token_response};
-use crate::prelude::*;
+use crate::*;
 use crate::{
     CLIENT_ASSERTION_TYPE_JWT_BEARER, DEFAULT_CLIENT_JWT_ISSUED_AT_SKEW_SECONDS,
     MAX_OAUTH2_SUBJECT_LENGTH, MAX_OAUTH2_VERIFIED_EMAIL_ENTRIES,
@@ -869,12 +869,14 @@ async fn oauth2_login_without_link_external_identity_returns_none_and_does_not_p
         .unwrap();
     let result = provider
         .login_with_callback(
-            &auth,
-            &state_store,
-            &identity_store,
-            &UnlinkedOAuth2Provisioner,
+            OAuth2LoginCallbackContext::new(
+                &auth,
+                &state_store,
+                &identity_store,
+                &UnlinkedOAuth2Provisioner,
+            )
+            .with_client_metadata(super::metadata()),
             callback(&request),
-            super::metadata(),
         )
         .await
         .unwrap();

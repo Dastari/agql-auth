@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Weak};
 
@@ -58,6 +59,11 @@ pub struct FixedAudienceDelegation<U, R> {
     audience: Arc<str>,
 }
 
+/// Map of startup-registered fixed delegation audiences to their restricted
+/// delegation facades, returned by
+/// [`AuthService::into_shared_with_fixed_audience_delegations`].
+pub type FixedAudienceDelegations<U, R> = BTreeMap<String, FixedAudienceDelegation<U, R>>;
+
 impl<U, R> Clone for FixedAudienceDelegation<U, R> {
     fn clone(&self) -> Self {
         Self {
@@ -82,7 +88,11 @@ where
     R: RefreshTokenStore + 'static,
 {
     /// Shares this fully configured owner and creates its restricted
-    /// fixed-audience delegation facade.
+    /// fixed-audience delegation facade for one startup-selected audience.
+    ///
+    /// Convenience wrapper over
+    /// [`Self::into_shared_with_fixed_audience_delegations`] for a single
+    /// receiver audience.
     ///
     /// Call this once from trusted startup code in place of `Arc::new`. Taking
     /// the service by value is the audience policy: code sharing an
@@ -134,24 +144,42 @@ where
     /// # }
     /// ```
     pub fn into_shared_with_fixed_audience_delegation(
-        mut self,
+        self,
         audience: impl Into<String>,
     ) -> AuthResult<(Arc<Self>, FixedAudienceDelegation<U, R>)> {
         let audience = audience.into();
-        if audience.is_empty()
-            || audience.len() > MAX_FIXED_AUDIENCE_LENGTH
-            || audience.trim() != audience
-            || audience.chars().any(char::is_control)
-        {
-            return Err(AuthError::InvalidConfiguration(
-                "fixed delegation audience is invalid".to_string(),
-            ));
-        }
-        if audience.eq_ignore_ascii_case(&self.config.audience) {
-            return Err(AuthError::InvalidConfiguration(
-                "fixed delegation audience must differ from the normal audience".to_string(),
-            ));
-        }
+        let (owner, mut facades) =
+            self.into_shared_with_fixed_audience_delegations([audience.clone()])?;
+        let facade = facades.remove(&audience).ok_or_else(|| {
+            AuthError::InvalidConfiguration("fixed delegation audience was not registered".into())
+        })?;
+        Ok((owner, facade))
+    }
+
+    /// Shares this fully configured owner and creates restricted
+    /// fixed-audience delegation facades for multiple startup-selected
+    /// audiences.
+    ///
+    /// Every registered audience receives its own [`FixedAudienceDelegation`]
+    /// keyed by the exact audience string, and every registered audience is
+    /// refused by [`AuthService::issue_purpose_token`]. Requests prepared by
+    /// one facade are rejected by every other facade and by the owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidConfiguration`] when `audiences` is empty,
+    /// contains duplicate audiences (ignoring ASCII case), or any entry is
+    /// empty, over 1024 bytes, padded with whitespace, contains control
+    /// characters, or matches the owner's normal audience ignoring ASCII case.
+    /// Also requires RS256 signing and a configured active-session resolver.
+    pub fn into_shared_with_fixed_audience_delegations<I, S>(
+        mut self,
+        audiences: I,
+    ) -> AuthResult<(Arc<Self>, FixedAudienceDelegations<U, R>)>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
         if self.jwt_keys.algorithm() != Algorithm::RS256 {
             return Err(AuthError::InvalidConfiguration(
                 "fixed-audience delegation requires an RS256 owner".to_string(),
@@ -163,13 +191,51 @@ where
             ));
         }
 
-        self.fixed_delegation_audience = Some(audience.clone());
+        let mut validated = Vec::new();
+        for audience in audiences {
+            let audience = audience.into();
+            if audience.is_empty()
+                || audience.len() > MAX_FIXED_AUDIENCE_LENGTH
+                || audience.trim() != audience
+                || audience.chars().any(char::is_control)
+            {
+                return Err(AuthError::InvalidConfiguration(
+                    "fixed delegation audience is invalid".to_string(),
+                ));
+            }
+            if audience.eq_ignore_ascii_case(&self.config.audience) {
+                return Err(AuthError::InvalidConfiguration(
+                    "fixed delegation audience must differ from the normal audience".to_string(),
+                ));
+            }
+            if validated
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&audience))
+            {
+                return Err(AuthError::InvalidConfiguration(
+                    "duplicate fixed delegation audience".to_string(),
+                ));
+            }
+            validated.push(audience);
+        }
+
+        if validated.is_empty() {
+            return Err(AuthError::InvalidConfiguration(
+                "at least one fixed delegation audience is required".to_string(),
+            ));
+        }
+
+        self.fixed_delegation_audiences = validated.clone();
         let owner = Arc::new(self);
-        let facade = FixedAudienceDelegation {
-            owner: Arc::downgrade(&owner),
-            audience: audience.into(),
-        };
-        Ok((owner, facade))
+        let mut facades = BTreeMap::new();
+        for audience in validated {
+            let facade = FixedAudienceDelegation {
+                owner: Arc::downgrade(&owner),
+                audience: audience.as_str().into(),
+            };
+            facades.insert(audience, facade);
+        }
+        Ok((owner, facades))
     }
 }
 

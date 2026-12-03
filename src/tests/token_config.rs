@@ -3,7 +3,7 @@ use std::sync::Arc;
 use time::{Duration, OffsetDateTime};
 
 use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata};
-use crate::prelude::*;
+use crate::*;
 
 fn build(config: AuthConfig) -> AuthResult<AuthService<MemoryUserStore, MemoryRefreshTokenStore>> {
     AuthService::new(
@@ -32,7 +32,10 @@ fn access_token_ttl_may_not_exceed_the_configured_maximum() {
 async fn user_principal_exposes_its_access_token_expiry() {
     let auth = build(AuthConfig::new(TEST_HS256_SECRET)).unwrap();
     let payload = auth
-        .issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Password)
+                .with_client_metadata(metadata()),
+        )
         .await
         .unwrap();
     let user = auth

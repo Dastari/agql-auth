@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::jwt_signing::RSA_PUBLIC_KEY_A;
 use super::validator::rs256_config;
 use super::{MemoryRefreshTokenStore, MemoryUserStore};
-use crate::prelude::*;
+use crate::*;
 
 mod enabled_parent;
 mod fixed_audience;
@@ -118,27 +118,17 @@ async fn session_bound_grant_preserves_active_session_and_current_assurance_with
     )
     .unwrap();
     let original = auth
-        .issue_assured_user_session(
-            "user-1",
-            vec![
-                "Editor".to_string(),
-                "Auditor".to_string(),
-                "Editor".to_string(),
-            ],
-            vec![
-                "records.read".to_string(),
-                "records.write".to_string(),
-                "records.read".to_string(),
-            ],
-            AuthMethod::Oidc,
-            assurance.clone(),
-            RefreshableTokenMetadata {
-                tenant_id: Some("tenant-1".to_string()),
-                organization_id: Some("organization-1".to_string()),
-                correlation_id: Some("login-correlation".to_string()),
-                ..RefreshableTokenMetadata::default()
-            },
-            ClientMetadata::default(),
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Oidc)
+                .with_roles(["Editor", "Auditor", "Editor"])
+                .with_scopes(["records.read", "records.write", "records.read"])
+                .with_assurance(assurance.clone())
+                .with_refreshable_metadata(RefreshableTokenMetadata {
+                    tenant_id: Some("tenant-1".to_string()),
+                    organization_id: Some("organization-1".to_string()),
+                    correlation_id: Some("login-correlation".to_string()),
+                    ..RefreshableTokenMetadata::default()
+                }),
         )
         .await
         .unwrap();
@@ -767,20 +757,19 @@ async fn delegated_credentials_cannot_manage_or_chain_the_session() {
     ));
 
     let impersonated = auth
-        .issue_session_for_user_with_metadata(
-            "user-1",
-            vec!["Editor".to_string()],
-            vec!["records.read".to_string()],
-            SessionContext::for_auth_method(AuthMethod::Oidc),
-            RefreshableTokenMetadata {
-                tenant_id: Some("tenant-1".to_string()),
-                actor: Some(ActorIdentity {
-                    sub: "support-admin".to_string(),
-                    amr: vec!["pwd".to_string()],
-                }),
-                ..RefreshableTokenMetadata::default()
-            },
-            super::metadata(),
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Oidc)
+                .with_roles(["Editor"])
+                .with_scopes(["records.read"])
+                .with_refreshable_metadata(RefreshableTokenMetadata {
+                    tenant_id: Some("tenant-1".to_string()),
+                    actor: Some(ActorIdentity {
+                        sub: "support-admin".to_string(),
+                        amr: vec!["pwd".to_string()],
+                    }),
+                    ..RefreshableTokenMetadata::default()
+                })
+                .with_client_metadata(super::metadata()),
         )
         .await
         .unwrap();

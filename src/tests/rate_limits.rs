@@ -10,7 +10,7 @@ use super::{
     MemoryLoginChallengeStore, MemoryPasswordResetStore, MemoryRefreshTokenStore, MemoryUserStore,
     TEST_HS256_SECRET, metadata, stored_user,
 };
-use crate::prelude::*;
+use crate::*;
 
 #[derive(Clone, Default)]
 struct BlockingClearRateLimitStore {
@@ -212,13 +212,11 @@ async fn totp_verification_locks_after_repeated_invalid_codes() {
 
     for code in ["00000000", "11111111"] {
         let err = auth
-            .verify_totp_code_for_principal(
-                "user-1",
-                &secret.base32_secret,
-                code,
-                options.clone(),
-                now,
-                client_metadata("192.0.2.50"),
+            .verify_totp(
+                TotpVerificationRequest::new(&secret.base32_secret, code, now)
+                    .with_options(options.clone())
+                    .with_principal("user-1")
+                    .with_client_metadata(client_metadata("192.0.2.50")),
             )
             .await
             .unwrap_err();
@@ -226,13 +224,11 @@ async fn totp_verification_locks_after_repeated_invalid_codes() {
     }
 
     let locked = auth
-        .verify_totp_code_for_principal(
-            "user-1",
-            &secret.base32_secret,
-            "94287082",
-            options,
-            now,
-            client_metadata("192.0.2.50"),
+        .verify_totp(
+            TotpVerificationRequest::new(&secret.base32_secret, "94287082", now)
+                .with_options(options)
+                .with_principal("user-1")
+                .with_client_metadata(client_metadata("192.0.2.50")),
         )
         .await
         .unwrap_err();
@@ -414,17 +410,19 @@ async fn concurrent_credential_failures_across_two_services_lose_no_increments()
         let barrier = barrier.clone();
         tasks.push(tokio::spawn(async move {
             barrier.wait().await;
-            auth.verify_totp_code_for_principal(
-                "user-atomic",
-                &BASE32_NOPAD.encode(b"12345678901234567890"),
-                "00000000",
-                TotpOptions {
+            let secret = BASE32_NOPAD.encode(b"12345678901234567890");
+            auth.verify_totp(
+                TotpVerificationRequest::new(
+                    &secret,
+                    "00000000",
+                    OffsetDateTime::from_unix_timestamp(59).unwrap(),
+                )
+                .with_options(TotpOptions {
                     digits: 8,
                     period_seconds: 30,
                     allowed_skew: 0,
-                },
-                OffsetDateTime::from_unix_timestamp(59).unwrap(),
-                ClientMetadata::default(),
+                })
+                .with_principal("user-atomic"),
             )
             .await
         }));
@@ -564,18 +562,20 @@ async fn maximum_attempt_count_saturates_locked_and_time_overflow_fails_safely()
             .unwrap()
     );
 
+    let secret = BASE32_NOPAD.encode(b"12345678901234567890");
     let error = auth
-        .verify_totp_code_for_principal(
-            "user-max",
-            &BASE32_NOPAD.encode(b"12345678901234567890"),
-            "00000000",
-            TotpOptions {
+        .verify_totp(
+            TotpVerificationRequest::new(
+                &secret,
+                "00000000",
+                OffsetDateTime::from_unix_timestamp(59).unwrap(),
+            )
+            .with_options(TotpOptions {
                 digits: 8,
                 period_seconds: 30,
                 allowed_skew: 0,
-            },
-            OffsetDateTime::from_unix_timestamp(59).unwrap(),
-            ClientMetadata::default(),
+            })
+            .with_principal("user-max"),
         )
         .await
         .unwrap_err();

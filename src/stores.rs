@@ -22,9 +22,9 @@ pub trait AdditionalTokenRolesProvider: Send + Sync {
 
 #[async_trait]
 /// Loads local users for password login, refresh, and host-owned identity reads.
-/// Trusted-host `issue_verified_user_session*` / `issue_session_for_user*` calls
-/// do not automatically consult this store; their caller must establish current
-/// identity/enabled state and grants before issuance.
+/// Trusted-host [`AuthService::issue_session`](crate::AuthService::issue_session)
+/// calls do not automatically consult this store; their caller must establish
+/// current identity/enabled state and grants before issuance.
 pub trait UserStore: Send + Sync {
     /// Finds a local user by login principal, such as email or username.
     async fn find_user_by_principal(&self, principal: &str) -> AuthResult<Option<StoredUser>>;
@@ -88,10 +88,12 @@ pub trait RefreshTokenStore: Send + Sync {
         reason: RefreshTokenRevocationReason,
     ) -> AuthResult<()>;
 
-    /// Revokes all refresh tokens in a session family.
+    /// Revokes all unrevoked refresh tokens in a session family.
     ///
-    /// Must not miss a replacement committed by a concurrent
-    /// [`Self::rotate_refresh_token`]; see the trait documentation.
+    /// Leave already-revoked records unchanged (`WHERE session_family_id = ? AND
+    /// revoked_at IS NULL`) so rotation timestamps and `replaced_by_token_id`
+    /// links remain intact. Must not miss a replacement committed by a
+    /// concurrent [`Self::rotate_refresh_token`]; see the trait documentation.
     async fn revoke_refresh_token_family(
         &self,
         session_family_id: Uuid,
@@ -396,9 +398,10 @@ pub trait OAuthStateStore: Send + Sync {
 #[async_trait]
 /// Persists consumed TOTP time steps to prevent code replay.
 ///
-/// Production MFA flows should prefer
-/// [`AuthService::verify_totp_code_with_replay_store`](crate::AuthService::verify_totp_code_with_replay_store)
-/// over stateless verification.
+/// Production MFA flows should pass a durable store via
+/// [`TotpVerificationRequest::with_replay_store`](crate::TotpVerificationRequest::with_replay_store)
+/// to [`AuthService::verify_totp`](crate::AuthService::verify_totp) over
+/// stateless verification.
 pub trait TotpReplayStore: Send + Sync {
     /// Consumes a valid TOTP time step once for a principal/factor.
     ///

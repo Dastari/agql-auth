@@ -18,7 +18,7 @@ use super::oidc::{
 };
 use super::provider_http::{RecordingHttpClient, bearer_token_response};
 use super::{MemoryRefreshTokenStore, MemoryUserStore, metadata, stored_user, test_auth_service};
-use crate::prelude::*;
+use crate::*;
 
 const RSA_N: &str = "yRE6rHuNR0QbHO3H3Kt2pOKGVhQqGZXInOduQNxXzuKlvQTLUTv4l4sggh5_CYYi_cvI-SXVT9kPWSKXxJXBXd_4LkvcPuUakBoAkfh-eiFVMh2VrUyWyj3MFl0HTVF9KwRXLAcwkREiS3npThHRyIxuy0ZMeZfxVL5arMhw1SRELB8HoGfG_AtH89BIE9jDBHZ9dLelK9a184zAf8LwoPLxvJb3Il5nncqPcSfKDDodMFBIMc4lQzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi-yUod-j8MtvIj812dkS4QMiRVN_by2h3ZY8LYVGrqZXZTcgn2ujn8uKjXLZVD5TdQ";
 const GITHUB_USER: &str = "https://api.github.com/user";
@@ -436,12 +436,9 @@ async fn oauth2_login_with_callback_enforces_local_account_state_and_issues_a_se
     let request = provider.create_authorization_request(&store).await.unwrap();
     let disabled = provider
         .login_with_callback(
-            &auth,
-            &store,
-            &identities,
-            &provisioner,
+            OAuth2LoginCallbackContext::new(&auth, &store, &identities, &provisioner)
+                .with_client_metadata(metadata()),
             oauth2_callback(&request),
-            metadata(),
         )
         .await
         .unwrap_err();
@@ -454,12 +451,9 @@ async fn oauth2_login_with_callback_enforces_local_account_state_and_issues_a_se
     let request = provider.create_authorization_request(&store).await.unwrap();
     let missing = provider
         .login_with_callback(
-            &auth,
-            &store,
-            &identities,
-            &missing_provisioner,
+            OAuth2LoginCallbackContext::new(&auth, &store, &identities, &missing_provisioner)
+                .with_client_metadata(metadata()),
             oauth2_callback(&request),
-            metadata(),
         )
         .await
         .unwrap_err();
@@ -471,12 +465,9 @@ async fn oauth2_login_with_callback_enforces_local_account_state_and_issues_a_se
     let request = provider.create_authorization_request(&store).await.unwrap();
     let result = provider
         .login_with_callback(
-            &auth,
-            &store,
-            &identities,
-            &provisioner,
+            OAuth2LoginCallbackContext::new(&auth, &store, &identities, &provisioner)
+                .with_client_metadata(metadata()),
             oauth2_callback(&request),
-            metadata(),
         )
         .await
         .unwrap();
@@ -510,12 +501,9 @@ async fn oauth2_login_with_callback_enforces_local_account_state_and_issues_a_se
     let request = provider.create_authorization_request(&store).await.unwrap();
     let hijack = provider
         .login_with_callback(
-            &auth,
-            &store,
-            &identities,
-            &ImpostorProvisioner,
+            OAuth2LoginCallbackContext::new(&auth, &store, &identities, &ImpostorProvisioner)
+                .with_client_metadata(metadata()),
             oauth2_callback(&request),
-            metadata(),
         )
         .await
         .unwrap_err();

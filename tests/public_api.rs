@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use agql_auth::AuthResult;
 use agql_auth::prelude::*;
 use async_trait::async_trait;
 use time::OffsetDateTime;
@@ -135,10 +134,9 @@ impl RefreshTokenStore for Sessions {
 }
 
 fn client() -> ClientMetadata {
-    ClientMetadata {
-        ip_address: Some("192.0.2.10".to_string()),
-        user_agent: Some("public-api-test".to_string()),
-    }
+    ClientMetadata::new()
+        .with_ip_address("192.0.2.10")
+        .with_user_agent("public-api-test")
 }
 
 fn setup() -> (AuthService<Users, Sessions>, Users, Sessions) {
@@ -150,14 +148,15 @@ fn setup() -> (AuthService<Users, Sessions>, Users, Sessions) {
         Arc::new(sessions.clone()),
     )
     .unwrap();
-    users.0.lock().unwrap().push(StoredUser {
-        id: "user-1".to_string(),
-        principal: "alice@example.com".to_string(),
-        password_hash: auth.hash_password("correct horse battery").unwrap(),
-        roles: vec!["member".to_string()],
-        scopes: vec!["orders.read".to_string()],
-        disabled: false,
-    });
+    users.0.lock().unwrap().push(
+        StoredUser::new(
+            "user-1",
+            "alice@example.com",
+            auth.hash_password("correct horse battery").unwrap(),
+        )
+        .with_roles(["member"])
+        .with_scopes(["orders.read"]),
+    );
     (auth, users, sessions)
 }
 
@@ -274,15 +273,18 @@ fn errors_display_only_public_messages() {
 
 #[test]
 fn graphql_orm_integration_exports_are_available_through_public_api() {
-    // Authorization-role bounds are exported from both root and prelude.
-    assert_eq!(
-        agql_auth::MAX_ACCESS_TOKEN_AUTHORIZATION_ROLES,
-        MAX_ACCESS_TOKEN_AUTHORIZATION_ROLES
-    );
-    assert_eq!(
-        agql_auth::MAX_ACCESS_TOKEN_AUTHORIZATION_ROLE_LENGTH,
-        MAX_ACCESS_TOKEN_AUTHORIZATION_ROLE_LENGTH
-    );
+    use agql_auth::assurance::SessionAssurance;
+    use agql_auth::role_scope::{
+        RoleScopeCatalogue, RoleScopeCatalogueClaims, RoleScopeCatalogueValidationOptions,
+        RoleScopeDefinition, RoleScopeGrant, SignedRoleScopeCatalogue, VerifiedRoleScopeCatalogue,
+    };
+    use agql_auth::token_status::revalidate_sensitive_principal_with_deadline;
+
+    // Authorization-role bounds are exported from crate root.
+    const {
+        assert!(agql_auth::MAX_ACCESS_TOKEN_AUTHORIZATION_ROLES > 0);
+        assert!(agql_auth::MAX_ACCESS_TOKEN_AUTHORIZATION_ROLE_LENGTH > 0);
+    }
 
     // Public type/function surface check for strict context helpers, deadline
     // revalidation, verified_assurance, and catalogue verification.
@@ -290,6 +292,12 @@ fn graphql_orm_integration_exports_are_available_through_public_api() {
         principal_from_ctx_strict;
     let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<Option<AuthPrincipal>> =
         principal_from_ctx_strict_opt;
+    let _: for<'a, 'b> fn(
+        &'a async_graphql::Context<'b>,
+    ) -> async_graphql::Result<AuthPrincipalRef<'a>> = principal_ref_from_ctx_strict;
+    let _: for<'a, 'b> fn(
+        &'a async_graphql::Context<'b>,
+    ) -> async_graphql::Result<Option<AuthPrincipalRef<'a>>> = principal_ref_from_ctx_strict_opt;
     let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<AuthUser> =
         auth_user_from_ctx_strict;
     let _: fn(&async_graphql::Context<'_>) -> async_graphql::Result<Option<AuthUser>> =
@@ -342,7 +350,7 @@ struct PasswordResetRecord {
 struct PasswordResets(Arc<Mutex<HashMap<Uuid, PasswordResetRecord>>>);
 
 #[async_trait]
-impl PasswordResetTokenStore for PasswordResets {
+impl agql_auth::stores::PasswordResetTokenStore for PasswordResets {
     async fn replace_password_reset_token(
         &self,
         token_id: Uuid,
@@ -447,6 +455,13 @@ async fn password_reset_replace_and_consume_through_public_api() {
 
 #[test]
 fn auth_config_uses_jwt_signing_as_single_source_of_truth_and_zeroizes_on_drop() {
+    use agql_auth::config::JwtSigningConfig;
+    use agql_auth::models::{
+        IssuedApiToken, IssuedLoginChallenge, IssuedPurposeToken, OAuthCallbackInput,
+        OAuthLoginState, OidcAuthorizationRequest, PasswordResetToken, StoredApiToken,
+        StoredLoginChallenge, TotpProvisioning, TotpSecret,
+    };
+
     let mut config = AuthConfig::with_hs256_secret(SECRET);
     let updated_secret = "updated-public-api-secret-at-least-32-bytes";
     config.set_jwt_signing(JwtSigningConfig::Hs256 {
@@ -480,7 +495,16 @@ fn auth_config_uses_jwt_signing_as_single_source_of_truth_and_zeroizes_on_drop()
 }
 
 #[tokio::test]
-async fn synchronous_service_helpers_and_deprecated_aliases_work_via_prelude() {
+async fn synchronous_service_helpers_and_deprecated_aliases_work_via_public_api() {
+    #[allow(deprecated)]
+    use agql_auth::OidcHttpClient;
+    use agql_auth::grant::AccessTokenOnlyRequest;
+    use agql_auth::models::OAuthCallbackInput;
+    #[allow(deprecated)]
+    use agql_auth::models::OidcCallbackInput;
+    use agql_auth::oidc::OAuthHttpClient;
+    use agql_auth::scope_match::{has_all_scopes, has_any_scope, has_scope};
+
     let (auth, _users, _sessions) = setup();
     let clock = Arc::new(FixedClock::new(OffsetDateTime::now_utc()));
     #[allow(deprecated)]
@@ -543,4 +567,289 @@ async fn synchronous_service_helpers_and_deprecated_aliases_work_via_prelude() {
         }
     }
     let _client: Arc<dyn OAuthHttpClient> = Arc::new(DummyClient);
+}
+
+#[test]
+fn config_builders_and_entra_parity_work_from_outside_the_crate() {
+    use agql_auth::client_auth::TokenEndpointAuthMethod;
+    use agql_auth::config::{
+        MicrosoftEntraConfig, OAuthBrowserBinding, OAuthResponseMode, OidcProviderConfig,
+    };
+    use time::Duration;
+
+    let auth_config = AuthConfig::new(SECRET)
+        .with_issuer("https://auth.example.com")
+        .with_audience("api.example.com")
+        .with_access_token_ttl(Duration::minutes(10))
+        .with_max_access_token_ttl(Duration::hours(2))
+        .with_refresh_token_ttl(Duration::days(14))
+        .with_max_session_lifetime(Some(Duration::days(30)))
+        .with_password_hashing(
+            PasswordHashingConfig::new()
+                .with_max_password_bytes(512)
+                .with_memory_kib(19 * 1024)
+                .with_iterations(2)
+                .with_parallelism(1),
+        )
+        .with_rate_limits(AuthRateLimitConfig::disabled());
+    assert_eq!(auth_config.issuer, "https://auth.example.com");
+    assert_eq!(auth_config.audience, "api.example.com");
+    assert_eq!(auth_config.access_token_ttl, Duration::minutes(10));
+    assert_eq!(auth_config.password_hashing.max_password_bytes, 512);
+    assert!(!auth_config.rate_limits.credential.enabled);
+
+    let oidc = OidcProviderConfig::new(
+        "okta",
+        "https://idp.example.com/.well-known/openid-configuration",
+        "client-1",
+        "https://app.example.com/callback",
+    )
+    .with_client_secret("top-secret")
+    .with_requested_scopes(["openid", "email"])
+    .with_response_mode(OAuthResponseMode::FormPost)
+    .with_browser_binding(OAuthBrowserBinding::NotRequiredHostBindsState)
+    .with_token_endpoint_auth_method(TokenEndpointAuthMethod::ClientSecretBasic)
+    .with_allowed_id_token_algs(["RS256", "PS256"]);
+    oidc.validate().unwrap();
+
+    let entra = MicrosoftEntraConfig::single_tenant(
+        "tenant-123",
+        "entra-client",
+        "https://app.example.com/entra/callback",
+    )
+    .with_client_secret("entra-secret")
+    .with_allow_consumer_accounts(false)
+    .with_response_mode(OAuthResponseMode::FormPost)
+    .with_browser_binding(OAuthBrowserBinding::NotRequiredHostBindsState)
+    .with_token_endpoint_auth_method(TokenEndpointAuthMethod::ClientSecretBasic)
+    .with_allowed_id_token_algs(["RS256", "RS384"]);
+    let converted = entra.into_oidc_provider_config().unwrap();
+    assert_eq!(converted.response_mode, OAuthResponseMode::FormPost);
+    assert_eq!(
+        converted.browser_binding,
+        OAuthBrowserBinding::NotRequiredHostBindsState
+    );
+    assert_eq!(
+        converted.token_endpoint_auth_method,
+        TokenEndpointAuthMethod::ClientSecretBasic
+    );
+    assert_eq!(converted.allowed_id_token_algs, vec!["RS256", "RS384"]);
+}
+
+#[test]
+fn non_exhaustive_models_construct_without_struct_literals() {
+    use agql_auth::channel::ChannelIdentity;
+    use agql_auth::claims::{AccessTokenMetadata, ClaimRequirements};
+    use agql_auth::models::{
+        ApiTokenPrincipalKind, AuthRateLimitBucket, AuthRateLimitFlow, AuthRateLimitKey,
+        AuthRateLimitSnapshot, AuthRateLimitState, ExternalIdentity, LoginChallengeOptions,
+        OAuthCallbackInput, OAuthLoginState, StoredApiToken, StoredLoginChallenge, TotpOptions,
+    };
+    use time::Duration;
+
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let user = AuthUser::new("user-1", Uuid::new_v4())
+        .with_roles(["admin"])
+        .with_scopes(["orders.write"])
+        .with_session(SessionContext::for_auth_method(AuthMethod::Password))
+        .with_token_claims(AccessTokenMetadata::default());
+    assert_eq!(user.user_id, "user-1");
+
+    let api_principal = ApiTokenPrincipal::new(
+        Uuid::new_v4(),
+        "svc-billing",
+        ApiTokenPrincipalKind::service(),
+        now + Duration::hours(1),
+    )
+    .with_scopes(["billing.read"])
+    .with_audience(Some("billing-api".into()))
+    .with_resource(Some("account".into()), Some("acct-1".into()));
+    assert_eq!(api_principal.subject, "svc-billing");
+
+    let stored_refresh = StoredRefreshToken::new(
+        Uuid::new_v4(),
+        "user-1",
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "hash",
+        now,
+        now + Duration::days(7),
+    )
+    .with_roles(["member"])
+    .with_scopes(["orders.read"])
+    .with_session_expires_at(Some(now + Duration::days(30)));
+    assert_eq!(stored_refresh.user_id, "user-1");
+
+    let stored_api = StoredApiToken::new(
+        Uuid::new_v4(),
+        "hash",
+        "CI token",
+        "svc-ci",
+        ApiTokenPrincipalKind::machine(),
+        now,
+        now + Duration::days(1),
+    )
+    .with_scopes(["deploy.run"]);
+    assert_eq!(stored_api.display_name, "CI token");
+
+    let stored_challenge = StoredLoginChallenge::new(
+        Uuid::new_v4(),
+        "alice@example.com",
+        "hash",
+        now,
+        now + Duration::minutes(10),
+        5,
+    )
+    .with_channel(Some("email".into()));
+    assert_eq!(stored_challenge.max_attempts, 5);
+
+    let oauth_state = OAuthLoginState::new(
+        "microsoft",
+        "state-hash",
+        "nonce",
+        "verifier",
+        "https://app.example.com/cb",
+        now,
+        now + Duration::minutes(5),
+    )
+    .with_scopes(["openid", "email"]);
+    assert_eq!(oauth_state.provider_name, "microsoft");
+
+    let ext = ExternalIdentity::new(
+        "microsoft",
+        "ext-sub",
+        "user-1",
+        "https://login.microsoftonline.com/tid/v2.0",
+        now,
+        now,
+    )
+    .with_tenant_id(Some("tid".into()));
+    assert_eq!(ext.user_id, "user-1");
+
+    let key = AuthRateLimitKey::new(
+        AuthRateLimitFlow::PasswordLogin,
+        AuthRateLimitBucket::Principal,
+        "hash",
+    );
+    let state = AuthRateLimitState::new(key, 1, now, now, now + Duration::hours(1));
+    let snapshot = AuthRateLimitSnapshot::new(state, Uuid::new_v4());
+    assert_eq!(snapshot.state.attempts, 1);
+
+    let _ = LoginChallengeOptions::new()
+        .with_code_length(8)
+        .with_max_attempts(3);
+    let _ = TotpOptions::new().with_digits(6).with_allowed_skew(1);
+    let _ = OAuthCallbackInput::empty()
+        .with_code(Some("abc".into()))
+        .with_state(Some("xyz".into()));
+    let channel = ChannelIdentity::new("mtls", "spiffe://cluster/ns/app").with_claim("fp", "123");
+    assert_eq!(channel.scheme, "mtls");
+
+    // ClaimRequirements implements Copy and FixedClock supports sub-second advance.
+    let reqs = ClaimRequirements::tenant_and_jti();
+    let copied = reqs;
+    assert_eq!(reqs, copied);
+
+    let clock = FixedClock::new(now);
+    clock.advance(Duration::milliseconds(250));
+    assert_eq!(clock.now(), now + Duration::milliseconds(250));
+}
+
+#[tokio::test]
+async fn issue_session_logout_and_verify_totp_work_via_request_structs() {
+    let (auth, _users, sessions) = setup();
+    let payload = auth
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::EmailCode)
+                .with_roles(["member"])
+                .with_scopes(["orders.read"])
+                .with_client_metadata(client()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sessions.live_count(), 1);
+    assert_eq!(payload.user.user_id, "user-1");
+
+    auth.logout(&payload.refresh_token).await.unwrap();
+    assert_eq!(sessions.live_count(), 0);
+
+    let secret = auth.generate_totp_secret(20).unwrap();
+    let err = auth
+        .verify_totp(
+            TotpVerificationRequest::new(
+                &secret.base32_secret,
+                "not-digits",
+                OffsetDateTime::UNIX_EPOCH,
+            )
+            .with_principal("user-1")
+            .with_client_metadata(client()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.public_code(), "INVALID_TOTP_CODE");
+}
+
+#[tokio::test]
+async fn role_and_delegation_binding_guards_enforce_claims() {
+    use agql_auth::claims::{AccessTokenGrantKind, AccessTokenMetadata, ExactOperationBinding};
+    use async_graphql::{EmptyMutation, EmptySubscription, Object, Request, Schema};
+
+    struct Query;
+
+    #[Object]
+    impl Query {
+        #[graphql(guard = "RequireRole::new(\"admin\")")]
+        async fn admin_only(&self) -> bool {
+            true
+        }
+
+        #[graphql(guard = "RequireOperation::new(\"ExportReport\", \"sha256-abc\")")]
+        async fn delegated_export(&self) -> bool {
+            true
+        }
+
+        #[graphql(guard = "RequireResource::new(\"report\", \"rep-42\")")]
+        async fn specific_report(&self) -> bool {
+            true
+        }
+    }
+
+    let schema = Schema::build(Query, EmptyMutation, EmptySubscription).finish();
+
+    let admin = AuthUser::new("u-admin", Uuid::new_v4()).with_roles(["admin"]);
+    let res = schema
+        .execute(Request::new("{ adminOnly }").data(admin))
+        .await;
+    assert!(res.errors.is_empty());
+
+    let member = AuthUser::new("u-member", Uuid::new_v4()).with_roles(["member"]);
+    let res = schema
+        .execute(Request::new("{ adminOnly }").data(member))
+        .await;
+    assert!(!res.errors.is_empty());
+
+    let delegated_claims = AccessTokenMetadata {
+        grant_kind: Some(AccessTokenGrantKind::SessionBoundDelegation),
+        operation: Some(ExactOperationBinding::new("ExportReport", "sha256-abc")),
+        resource_type: Some("report".into()),
+        resource_id: Some("rep-42".into()),
+        ..Default::default()
+    };
+    let delegated = AuthUser::new("u-1", Uuid::new_v4()).with_token_claims(delegated_claims);
+
+    let res = schema
+        .execute(Request::new("{ delegatedExport specificReport }").data(delegated))
+        .await;
+    assert!(res.errors.is_empty());
+
+    let wrong_res_user =
+        AuthUser::new("u-1", Uuid::new_v4()).with_token_claims(AccessTokenMetadata {
+            resource_type: Some("report".into()),
+            resource_id: Some("rep-99".into()),
+            ..Default::default()
+        });
+    let res = schema
+        .execute(Request::new("{ specificReport }").data(wrong_res_user))
+        .await;
+    assert!(!res.errors.is_empty());
 }

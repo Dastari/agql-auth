@@ -3,6 +3,7 @@ mod discovery;
 mod entra;
 mod jwks;
 
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use jsonwebtoken::Algorithm;
@@ -52,6 +53,72 @@ pub struct OidcCallbackOutcome {
     pub claims: ValidatedOidcClaims,
     /// Result of enforcing authorization options bound to the consumed state.
     pub authorization: OidcAuthorizationOutcome,
+}
+
+/// Host dependencies and request context for [`OidcProvider::login_with_callback`].
+#[non_exhaustive]
+pub struct OidcLoginCallbackContext<'a, U, R> {
+    /// Local authentication service used to verify the local user and issue a session.
+    pub auth_service: &'a AuthService<U, R>,
+    /// One-time OAuth state store.
+    pub state_store: &'a dyn OAuthStateStore,
+    /// Store for stable external-identity links.
+    pub external_identity_store: &'a dyn ExternalIdentityStore,
+    /// Host provisioner resolving or linking the local user.
+    pub provisioner: &'a dyn ExternalUserProvisioner,
+    /// Mapper deriving local roles, scopes, and optional assurance from ID-token claims.
+    pub claims_mapper: &'a dyn ClaimsMapper,
+    /// Authorization response mode in which the callback was delivered.
+    /// Defaults to [`OAuthResponseMode::Query`].
+    pub delivered_mode: OAuthResponseMode,
+    /// Client IP and user-agent metadata for the issued session.
+    pub client_metadata: ClientMetadata,
+}
+
+impl<'a, U, R> OidcLoginCallbackContext<'a, U, R> {
+    /// Creates an OIDC callback login context with [`OAuthResponseMode::Query`]
+    /// and empty client metadata.
+    pub fn new(
+        auth_service: &'a AuthService<U, R>,
+        state_store: &'a dyn OAuthStateStore,
+        external_identity_store: &'a dyn ExternalIdentityStore,
+        provisioner: &'a dyn ExternalUserProvisioner,
+        claims_mapper: &'a dyn ClaimsMapper,
+    ) -> Self {
+        Self {
+            auth_service,
+            state_store,
+            external_identity_store,
+            provisioner,
+            claims_mapper,
+            delivered_mode: OAuthResponseMode::Query,
+            client_metadata: ClientMetadata::default(),
+        }
+    }
+
+    /// Sets the HTTP response mode in which the callback was delivered
+    /// (for example [`OAuthResponseMode::FormPost`]).
+    #[must_use]
+    pub fn with_delivered_mode(mut self, delivered_mode: OAuthResponseMode) -> Self {
+        self.delivered_mode = delivered_mode;
+        self
+    }
+
+    /// Sets client IP and user-agent metadata for the issued session.
+    #[must_use]
+    pub fn with_client_metadata(mut self, client_metadata: ClientMetadata) -> Self {
+        self.client_metadata = client_metadata;
+        self
+    }
+}
+
+impl<U, R> fmt::Debug for OidcLoginCallbackContext<'_, U, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcLoginCallbackContext")
+            .field("delivered_mode", &self.delivered_mode)
+            .field("client_metadata", &self.client_metadata)
+            .finish_non_exhaustive()
+    }
 }
 
 /// OIDC provider client for discovery, authorization, token exchange, and validation.
@@ -226,7 +293,7 @@ impl OidcProvider {
         input: OAuthCallbackInput,
     ) -> AuthResult<OidcCallbackOutcome>
     where
-        S: OAuthStateStore,
+        S: OAuthStateStore + ?Sized,
     {
         self.handle_callback_in_mode(state_store, input, OAuthResponseMode::Query)
             .await
@@ -256,7 +323,7 @@ impl OidcProvider {
         delivered_mode: OAuthResponseMode,
     ) -> AuthResult<OidcCallbackOutcome>
     where
-        S: OAuthStateStore,
+        S: OAuthStateStore + ?Sized,
     {
         let consumed = consume_and_validate_callback_state(
             state_store,
@@ -329,74 +396,37 @@ impl OidcProvider {
         })
     }
 
-    /// Completes an OIDC login from a query-mode callback and issues a local
+    /// Completes an OIDC login from a provider callback and issues a local
     /// `agql-auth` session.
     ///
-    /// This method validates the provider callback, resolves or links a local
-    /// user through host extension points, and returns an [`OidcLoginResult`].
-    /// Use [`Self::login_with_callback_in_mode`] for `form_post`.
+    /// This method validates the provider callback (respecting
+    /// [`OidcLoginCallbackContext::delivered_mode`], which defaults to
+    /// [`OAuthResponseMode::Query`]), resolves or links a local user through
+    /// host extension points, and returns an [`OidcLoginResult`].
     ///
     /// After provisioning, the local user is re-read from the
     /// [`AuthService`]'s [`UserStore`]: a disabled user is refused with
     /// [`AuthError::UserDisabled`] and a missing user with
     /// [`AuthError::ExternalLoginRejected`], before any identity is linked or
     /// updated and before a session is issued.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn login_with_callback<U, R, S, E, P, M>(
+    pub async fn login_with_callback<U, R>(
         &self,
-        auth_service: &AuthService<U, R>,
-        state_store: &S,
-        external_identity_store: &E,
-        provisioner: &P,
-        claims_mapper: &M,
+        context: OidcLoginCallbackContext<'_, U, R>,
         input: OAuthCallbackInput,
-        metadata: ClientMetadata,
     ) -> AuthResult<OidcLoginResult>
     where
         U: UserStore + 'static,
         R: RefreshTokenStore + 'static,
-        S: OAuthStateStore,
-        E: ExternalIdentityStore,
-        P: ExternalUserProvisioner,
-        M: ClaimsMapper,
     {
-        self.login_with_callback_in_mode(
+        let OidcLoginCallbackContext {
             auth_service,
             state_store,
             external_identity_store,
             provisioner,
             claims_mapper,
-            input,
-            OAuthResponseMode::Query,
-            metadata,
-        )
-        .await
-    }
-
-    /// Completes an OIDC login from a callback delivered in `delivered_mode`
-    /// and issues a local `agql-auth` session.
-    ///
-    /// See [`Self::handle_callback_in_mode`] for response-mode binding.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn login_with_callback_in_mode<U, R, S, E, P, M>(
-        &self,
-        auth_service: &AuthService<U, R>,
-        state_store: &S,
-        external_identity_store: &E,
-        provisioner: &P,
-        claims_mapper: &M,
-        input: OAuthCallbackInput,
-        delivered_mode: OAuthResponseMode,
-        metadata: ClientMetadata,
-    ) -> AuthResult<OidcLoginResult>
-    where
-        U: UserStore + 'static,
-        R: RefreshTokenStore + 'static,
-        S: OAuthStateStore,
-        E: ExternalIdentityStore,
-        P: ExternalUserProvisioner,
-        M: ClaimsMapper,
-    {
+            delivered_mode,
+            client_metadata,
+        } = context;
         let outcome = self
             .handle_callback_in_mode(state_store, input, delivered_mode)
             .await?;
@@ -436,7 +466,7 @@ impl OidcProvider {
             identity_spec,
             auth_method,
             mapped_claims.assurance,
-            metadata,
+            client_metadata,
             now,
         )
         .await?;

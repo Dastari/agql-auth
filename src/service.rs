@@ -10,8 +10,10 @@ mod rate_limit;
 mod refresh;
 mod totp;
 
-pub use fixed_audience::FixedAudienceDelegation;
+pub use fixed_audience::{FixedAudienceDelegation, FixedAudienceDelegations};
 pub(crate) use jwt_keys::JwtKeyMaterial;
+pub use refresh::SessionIssueRequest;
+pub use totp::TotpVerificationRequest;
 
 use std::sync::Arc;
 
@@ -71,7 +73,7 @@ pub struct AuthService<U, R> {
     pub(super) session_clock: Arc<dyn Clock>,
     pub(super) refresh_reuse_grace: Option<Duration>,
     pub(super) refresh_reuse_grace_observer: Option<Arc<dyn RefreshReuseGraceObserver>>,
-    pub(super) fixed_delegation_audience: Option<String>,
+    pub(super) fixed_delegation_audiences: Vec<String>,
     #[cfg(test)]
     pub(super) password_work: Arc<std::sync::Mutex<Vec<String>>>,
     #[cfg(test)]
@@ -168,7 +170,7 @@ where
             session_clock,
             refresh_reuse_grace: None,
             refresh_reuse_grace_observer: None,
-            fixed_delegation_audience: None,
+            fixed_delegation_audiences: Vec::new(),
             config,
             user_store,
             refresh_store,

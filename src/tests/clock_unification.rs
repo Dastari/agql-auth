@@ -11,8 +11,8 @@ use super::{
     MemoryApiTokenStore, MemoryPasswordResetStore, MemoryRefreshTokenStore, MemoryUserStore,
     metadata, stored_user, test_auth_service,
 };
-use crate::prelude::*;
 use crate::util::hash_refresh_token;
+use crate::*;
 
 /// A fixed instant far from real time, so any system-clock read is visible.
 fn epoch() -> OffsetDateTime {
@@ -74,7 +74,7 @@ async fn login_issues_and_validates_on_the_session_clock() {
         Err(AuthError::AccessTokenExpired)
     ));
 
-    auth.logout(&payload.refresh_token, true).await.unwrap();
+    auth.logout(&payload.refresh_token).await.unwrap();
     let revoked = refresh
         .find_refresh_token_by_hash(&hash_refresh_token(&payload.refresh_token))
         .await
@@ -184,4 +184,20 @@ async fn api_tokens_use_the_injected_clock() {
             .await,
         Err(AuthError::ApiTokenExpired)
     ));
+}
+
+#[test]
+fn fixed_clock_advance_supports_subsecond_negative_and_saturates_on_overflow() {
+    let clock = FixedClock::new(epoch());
+    clock.advance(Duration::milliseconds(750));
+    assert_eq!(clock.now(), epoch() + Duration::milliseconds(750));
+
+    clock.advance(Duration::milliseconds(-250));
+    assert_eq!(clock.now(), epoch() + Duration::milliseconds(500));
+
+    clock.advance(Duration::MAX);
+    assert_eq!(clock.now(), time::PrimitiveDateTime::MAX.assume_utc());
+
+    clock.advance(Duration::MIN);
+    assert_eq!(clock.now(), time::PrimitiveDateTime::MIN.assume_utc());
 }

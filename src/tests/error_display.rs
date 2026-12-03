@@ -1,6 +1,6 @@
 use async_graphql::{EmptyMutation, EmptySubscription, Object, Request, Schema};
 
-use crate::prelude::*;
+use crate::*;
 
 fn detailed_errors() -> Vec<AuthError> {
     let secret = "postgres://admin:hunter2@db.internal/auth".to_string();

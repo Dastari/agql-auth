@@ -10,7 +10,7 @@ use super::jwt_signing::{
 };
 use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata};
 use crate::keys::{ResolvedKey, StaticHs256Key};
-use crate::prelude::*;
+use crate::*;
 
 // Test-only P-256 key pair; it protects nothing.
 const EC_PRIVATE_KEY_PKCS8: &str = "-----BEGIN PRIVATE KEY-----
@@ -39,11 +39,13 @@ fn issuer(
 }
 
 async fn access_token(auth: &AuthService<MemoryUserStore, MemoryRefreshTokenStore>) -> String {
-    auth.issue_verified_user_session("user-1", vec![], AuthMethod::Password, metadata())
-        .await
-        .unwrap()
-        .access_token
-        .clone()
+    auth.issue_session(
+        SessionIssueRequest::new("user-1", AuthMethod::Password).with_client_metadata(metadata()),
+    )
+    .await
+    .unwrap()
+    .access_token
+    .clone()
 }
 
 fn jwks_keys(auth: &AuthService<MemoryUserStore, MemoryRefreshTokenStore>) -> Vec<JsonValue> {

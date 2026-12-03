@@ -106,41 +106,41 @@
 
 #![forbid(unsafe_code)]
 
-mod api_tokens;
-mod assurance;
-mod channel;
-mod claims;
-mod client_auth;
-mod clock;
-mod combined;
-mod config;
-mod decision;
-mod errors;
-mod grant;
-mod graphql;
-mod guards;
-mod keys;
-mod memory_rate_limit;
-mod models;
-mod oauth2;
+pub mod api_tokens;
+pub mod assurance;
+pub mod channel;
+pub mod claims;
+pub mod client_auth;
+pub mod clock;
+pub mod combined;
+pub mod config;
+pub mod decision;
+pub mod errors;
+pub mod grant;
+pub mod graphql;
+pub mod guards;
+pub mod keys;
+pub mod memory_rate_limit;
+pub mod models;
+pub mod oauth2;
 mod oauth_flow;
-mod oidc;
-mod oidc_authorization;
-mod password_work;
+pub mod oidc;
+pub mod oidc_authorization;
+pub mod password_work;
 pub mod prelude;
-mod principal_reference;
-mod purpose_grant;
-mod refresh_authority;
-mod refresh_reuse_grace;
-mod role_scope;
-mod scope_match;
-mod service;
-mod session;
-mod stores;
+pub mod principal_reference;
+pub mod purpose_grant;
+pub mod refresh_authority;
+pub mod refresh_reuse_grace;
+pub mod role_scope;
+pub mod scope_match;
+pub mod service;
+pub mod session;
+pub mod stores;
 mod token_decode;
-mod token_status;
+pub mod token_status;
 mod util;
-mod validator;
+pub mod validator;
 
 #[cfg(test)]
 mod tests;
@@ -196,8 +196,8 @@ pub use graphql::{
 };
 pub use guards::{
     RequireAllPrincipalScopes, RequireAllRoles, RequireAllScopes, RequireAnyPrincipalScope,
-    RequireAnyRole, RequireAnyScope, RequireAuth, RequireChannelScheme, RequirePrincipal,
-    RequirePrincipalScope, RequireScope,
+    RequireAnyRole, RequireAnyScope, RequireAuth, RequireChannelScheme, RequireOperation,
+    RequirePrincipal, RequirePrincipalScope, RequireResource, RequireRole, RequireScope,
 };
 pub use keys::{
     AccessTokenKeyResolver, ForcedRefreshGuard, KeyRefreshPolicy, ResolvedKey, RotatingJwksKeySet,
@@ -224,15 +224,17 @@ pub use oauth_flow::OAuthHttpClient as OidcHttpClient;
 pub use oauth2::{
     MAX_OAUTH2_EMAIL_LENGTH, MAX_OAUTH2_NAME_LENGTH, MAX_OAUTH2_PICTURE_LENGTH,
     MAX_OAUTH2_SUBJECT_LENGTH, MAX_OAUTH2_VERIFIED_EMAIL_ENTRIES, OAuth2AuthorizationRequest,
-    OAuth2CallbackOutcome, OAuth2EmailVerification, OAuth2LoginResult, OAuth2ProfileMapping,
-    OAuth2Provider, OAuth2ProviderConfig, OAuth2TokenResponse, OAuth2UserProfile,
-    OAuth2UserProvisioner, OAuth2VerifiedEmailList, OAuth2VerifiedEmailSelection,
+    OAuth2CallbackOutcome, OAuth2EmailVerification, OAuth2LoginCallbackContext, OAuth2LoginResult,
+    OAuth2ProfileMapping, OAuth2Provider, OAuth2ProviderConfig, OAuth2TokenResponse,
+    OAuth2UserProfile, OAuth2UserProvisioner, OAuth2VerifiedEmailList,
+    OAuth2VerifiedEmailSelection,
 };
 pub use oidc::{
     ClaimsMapper, ExternalUserProvisioner, MAX_OAUTH_STATE_TTL_SECONDS, MappedClaims,
     MicrosoftClaimsMapper, NoopClaimsMapper, OidcCallbackOutcome, OidcDiscoveryDocument,
-    OidcProvider, PkcePair, ProvisionedExternalUser, generate_oauth_state, generate_oidc_nonce,
-    generate_pkce_pair, hash_oauth_state, pkce_s256_challenge, stable_external_subject,
+    OidcLoginCallbackContext, OidcProvider, PkcePair, ProvisionedExternalUser,
+    generate_oauth_state, generate_oidc_nonce, generate_pkce_pair, hash_oauth_state,
+    pkce_s256_challenge, stable_external_subject,
 };
 pub use oidc_authorization::{
     MAX_OIDC_AUTHORIZATION_TOTAL_VALUE_LENGTH, MAX_OIDC_AUTHORIZATION_VALUE_LENGTH,
@@ -266,7 +268,10 @@ pub use scope_match::{
     HierarchicalScopeValidationError, HierarchicalScopeValidationWarning, ScopeMatch, ScopeMatcher,
     has_all_scopes, has_any_scope, has_scope,
 };
-pub use service::{AuthService, FixedAudienceDelegation};
+pub use service::{
+    AuthService, FixedAudienceDelegation, FixedAudienceDelegations, SessionIssueRequest,
+    TotpVerificationRequest,
+};
 pub use session::{ActiveScope, AuthMethod, MfaFactor, MfaState, SessionContext};
 pub use stores::{
     AdditionalTokenRolesProvider, ApiTokenStore, AuthRateLimitStore, ExternalIdentityStore,

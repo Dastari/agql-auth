@@ -1,5 +1,175 @@
 # Migration Guide
 
+## Unreleased (post-0.27.0): public API ergonomics and SemVer hygiene (#68)
+
+This release marks error, channel, configuration, and model types
+`#[non_exhaustive]`, exposes curated public domain modules, trims `prelude` to
+core symbols, consolidates telescoping service/provider methods into typed
+request/context structs, simplifies `logout`, and supports multiple fixed
+delegation audiences at startup.
+
+### Summary of breaking changes
+
+| Old API | New API |
+|---|---|
+| Struct literals for `AuthConfig`, `PasswordHashingConfig`, `AuthRateLimitConfig`, `AuthRateLimitPolicy`, `ClientMetadata`, `OidcProviderConfig`, `MicrosoftEntraConfig`, `ChannelIdentity`, and `models::*` structs | Constructors (`::new`, `::credential_default`, `::empty`, etc.) + `with_*` builders |
+| Exhaustive `match` on `AuthError`, `AuthPrincipal`, `AuthPrincipalRef`, `AuthRateLimitFlow`, `AuthRateLimitBucket`, `ApiTokenRevocationReason`, `RefreshTokenRevocationReason` | Add a wildcard `_ => ...` arm |
+| `agql_auth::prelude::*` exporting 250+ specialized symbols | Focused core symbols in `prelude` (including strict context extractors, `AuthPrincipalRef`, `RevalidatedPrincipal`, and new guards); import specialized items from `agql_auth::oidc`, `agql_auth::oauth2`, `agql_auth::assurance`, `agql_auth::role_scope`, `agql_auth::keys`, `agql_auth::stores`, etc. (or crate root `agql_auth::*`) |
+| `issue_verified_user_session`, `issue_verified_user_session_with_scopes`, `issue_session_for_user`, `issue_session_for_user_with_scopes`, `issue_session_for_user_with_metadata`, `issue_assured_user_session` | `AuthService::issue_session(SessionIssueRequest::new(...)...)` or `SessionIssueRequest::for_session_context(...)` |
+| `verify_totp_code`, `verify_totp_code_for_principal`, `verify_totp_code_with_replay_store`, `verify_totp_code_with_replay_store_and_metadata` | `AuthService::verify_totp(TotpVerificationRequest::new(...)...)` (async) |
+| `OidcProvider::login_with_callback(auth, state, ext, prov, mapper, input, meta)` and `login_with_callback_in_mode(..., mode, meta)` | `OidcProvider::login_with_callback(OidcLoginCallbackContext::new(auth, state, ext, prov, mapper).with_delivered_mode(mode).with_client_metadata(meta), input)` |
+| `OAuth2Provider::login_with_callback(auth, state, ext, prov, input, meta)` | `OAuth2Provider::login_with_callback(OAuth2LoginCallbackContext::new(auth, state, ext, prov).with_client_metadata(meta), input)` |
+| `AuthService::logout(refresh_token, revoke_family)` | `AuthService::logout(refresh_token)` (always revokes the session family) |
+
+### Before / after recipes
+
+#### 1. `#[non_exhaustive]` config & model construction
+
+```rust
+// Before
+let mut config = AuthConfig::new(secret);
+config.issuer = "https://auth.example.com".into();
+config.access_token_ttl = Duration::minutes(10);
+let user = StoredUser {
+    id: row.id,
+    principal: row.email,
+    password_hash: row.hash,
+    roles: row.roles,
+    scopes: row.scopes,
+    disabled: row.disabled,
+};
+let meta = ClientMetadata {
+    ip_address: Some(ip),
+    user_agent: None,
+};
+
+// After
+let config = AuthConfig::new(secret)
+    .with_issuer("https://auth.example.com")
+    .with_access_token_ttl(Duration::minutes(10));
+let user = StoredUser::new(row.id, row.email, row.hash)
+    .with_roles(row.roles)
+    .with_scopes(row.scopes)
+    .with_disabled(row.disabled);
+let meta = ClientMetadata::new().with_ip_address(ip);
+```
+
+`MicrosoftEntraConfig` now also supports `with_allow_consumer_accounts`,
+`with_response_mode`, `with_browser_binding`, `with_token_endpoint_auth_method`,
+`with_client_jwt`, and `with_allowed_id_token_algs` directly before
+`into_oidc_provider_config()`.
+
+#### 2. Trimmed `prelude` and curated public domain modules
+
+```rust
+// Core types remain in prelude (now also including AuthResult, PasswordHashingConfig,
+// PasswordWorkPool, PasswordWorkPoolConfig, AuthErrorDiagnostic, AuthPrincipalRef,
+// RevalidatedPrincipal, strict context extractors, RequireRole, RequireOperation,
+// RequireResource):
+use agql_auth::prelude::*;
+
+// Import specialized domains from their dedicated modules (or crate root):
+use agql_auth::oidc::{OidcLoginCallbackContext, OidcProvider};
+use agql_auth::stores::MemoryAuthRateLimitStore;
+```
+
+#### 3. Session issuance (`SessionIssueRequest`)
+
+```rust
+// Before
+let payload = auth
+    .issue_verified_user_session_with_scopes(
+        user.id,
+        user.roles,
+        user.scopes,
+        AuthMethod::EmailCode,
+        metadata,
+    )
+    .await?;
+
+// After
+let payload = auth
+    .issue_session(
+        SessionIssueRequest::new(user.id, AuthMethod::EmailCode)
+            .with_roles(user.roles)
+            .with_scopes(user.scopes)
+            .with_client_metadata(metadata),
+    )
+    .await?;
+```
+
+#### 4. TOTP verification (`TotpVerificationRequest`)
+
+```rust
+// Before
+auth.verify_totp_code_with_replay_store_and_metadata(
+    &replay_store,
+    &user.id,
+    Some("primary"),
+    &secret,
+    &code,
+    TotpOptions::default(),
+    now,
+    metadata,
+)
+.await?;
+
+// After
+auth.verify_totp(
+    TotpVerificationRequest::new(&secret, &code, now)
+        .with_principal(&user.id)
+        .with_factor_id("primary")
+        .with_replay_store(&replay_store)
+        .with_client_metadata(metadata),
+)
+.await?;
+```
+
+#### 5. OIDC / OAuth 2.0 callbacks & `logout`
+
+```rust
+// Before
+let result = oidc
+    .login_with_callback_in_mode(
+        &auth,
+        &state_store,
+        &identity_store,
+        &provisioner,
+        &claims_mapper,
+        input,
+        OAuthResponseMode::FormPost,
+        metadata,
+    )
+    .await?;
+auth.logout(&refresh_token, true).await?;
+
+// After
+let result = oidc
+    .login_with_callback(
+        OidcLoginCallbackContext::new(
+            &auth,
+            &state_store,
+            &identity_store,
+            &provisioner,
+            &claims_mapper,
+        )
+        .with_delivered_mode(OAuthResponseMode::FormPost)
+        .with_client_metadata(metadata),
+        input,
+    )
+    .await?;
+auth.logout(&refresh_token).await?;
+```
+
+#### 6. Multi-audience fixed delegation (additive)
+
+```rust
+let (auth, delegations) = AuthService::new(config, users, refresh_tokens)?
+    .with_active_user_session_resolver(sessions)
+    .into_shared_with_fixed_audience_delegations(["billing-service", "export-worker"])?;
+let billing = &delegations["billing-service"];
+```
+
 ## Unreleased (post-0.27.0): architecture unification and OIDC/OAuth 2.0 deduplication
 
 This release unifies local JWT validation across `AuthService` and

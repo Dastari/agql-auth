@@ -22,6 +22,108 @@ use crate::util::{dedupe_stable, generate_opaque_token, hash_refresh_token};
 
 const MAX_REFRESH_REUSE_GRACE_RETRIES: usize = 32;
 
+/// Request to issue a local refreshable session for a user already verified by
+/// the trusted host.
+///
+/// Construct with [`Self::new`] (from an [`AuthMethod`]) or
+/// [`Self::for_session_context`] (from an explicit [`SessionContext`]), then
+/// refine with `with_*` builders before calling [`AuthService::issue_session`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SessionIssueRequest {
+    /// Stable local user ID.
+    pub user_id: String,
+    /// Local roles authorized for the session.
+    pub roles: Vec<String>,
+    /// Local scopes authorized for the session.
+    pub scopes: Vec<String>,
+    /// Session context (authentication method, MFA state, optional assurance).
+    pub session: SessionContext,
+    /// Refresh-safe standard access-token metadata preserved across rotation.
+    pub refreshable_metadata: RefreshableTokenMetadata,
+    /// Client IP and user-agent metadata.
+    pub client_metadata: ClientMetadata,
+}
+
+impl SessionIssueRequest {
+    /// Creates a session-issuance request for `user_id` authenticated via `auth_method`.
+    pub fn new(user_id: impl Into<String>, auth_method: AuthMethod) -> Self {
+        Self {
+            user_id: user_id.into(),
+            roles: Vec::new(),
+            scopes: Vec::new(),
+            session: SessionContext::for_auth_method(auth_method),
+            refreshable_metadata: RefreshableTokenMetadata::default(),
+            client_metadata: ClientMetadata::default(),
+        }
+    }
+
+    /// Creates a session-issuance request with an explicit [`SessionContext`].
+    pub fn for_session_context(user_id: impl Into<String>, session: SessionContext) -> Self {
+        Self {
+            user_id: user_id.into(),
+            roles: Vec::new(),
+            scopes: Vec::new(),
+            session,
+            refreshable_metadata: RefreshableTokenMetadata::default(),
+            client_metadata: ClientMetadata::default(),
+        }
+    }
+
+    /// Sets the local roles authorized for the session.
+    #[must_use]
+    pub fn with_roles<I, S>(mut self, roles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.roles = roles.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the local scopes authorized for the session.
+    #[must_use]
+    pub fn with_scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.scopes = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Replaces the session context.
+    #[must_use]
+    pub fn with_session(mut self, session: SessionContext) -> Self {
+        self.session = session;
+        self
+    }
+
+    /// Attaches host-accepted [`SessionAssurance`] to the session context.
+    #[must_use]
+    pub fn with_assurance(mut self, assurance: SessionAssurance) -> Self {
+        self.session = self.session.with_assurance(assurance);
+        self
+    }
+
+    /// Sets refresh-safe standard access-token metadata preserved across rotation.
+    #[must_use]
+    pub fn with_refreshable_metadata(
+        mut self,
+        refreshable_metadata: RefreshableTokenMetadata,
+    ) -> Self {
+        self.refreshable_metadata = refreshable_metadata;
+        self
+    }
+
+    /// Sets client IP and user-agent metadata.
+    #[must_use]
+    pub fn with_client_metadata(mut self, client_metadata: ClientMetadata) -> Self {
+        self.client_metadata = client_metadata;
+        self
+    }
+}
+
 impl<U, R> AuthService<U, R>
 where
     U: UserStore + 'static,
@@ -547,19 +649,20 @@ where
             .await
     }
 
-    /// Ends the session that `refresh_token` belongs to.
+    /// Ends the session family that `refresh_token` belongs to.
     ///
-    /// Use `revoke_family = true` for sign-out. It revokes every token in the
-    /// session family.
+    /// Every token in the family is revoked with
+    /// [`RefreshTokenRevocationReason::Logout`]. Because a family has at most
+    /// one live token, revoking the family also ensures any concurrently
+    /// rotated successor cannot outlive sign-out.
     ///
-    /// With `false`, only the presented token is revoked while it is the
-    /// family's live token. A token that rotation has superseded, before or
-    /// during this call, is a reuse signal: its successor may be held by
-    /// someone else, so the whole family is revoked, with
-    /// [`RefreshTokenRevocationReason::ReplayDetected`] when it was already
-    /// superseded. Either way no token of the family stays live. A token
-    /// revoked for another reason, or an unknown token, changes nothing.
-    pub async fn logout(&self, refresh_token: &str, revoke_family: bool) -> AuthResult<()> {
+    /// A token that rotation has already superseded is treated as a reuse
+    /// signal and revokes the family with
+    /// [`RefreshTokenRevocationReason::ReplayDetected`]. A token already
+    /// revoked without a replacement (for example from an earlier logout,
+    /// expiry, or administrative revocation), or an unknown token, is an
+    /// idempotent no-op.
+    pub async fn logout(&self, refresh_token: &str) -> AuthResult<()> {
         let now = self.session_clock.now();
         let token_hash = hash_refresh_token(refresh_token);
         let Some(existing) = self
@@ -569,90 +672,34 @@ where
         else {
             return Ok(());
         };
-
-        if revoke_family {
-            return self
-                .refresh_store
-                .revoke_refresh_token_family(
-                    existing.session_family_id,
-                    now,
-                    RefreshTokenRevocationReason::Logout,
-                )
-                .await;
+        if existing.is_revoked() && existing.replaced_by_token_id.is_none() {
+            // Already ended by sign-out, expiry, or revocation.
+            return Ok(());
         }
-        if existing.is_revoked() {
-            if existing.replaced_by_token_id.is_none() {
-                // Already ended by sign-out, expiry or revocation. A second
-                // revocation could only move `revoked_at`.
-                return Ok(());
-            }
-            return self
-                .refresh_store
-                .revoke_refresh_token_family(
-                    existing.session_family_id,
-                    now,
-                    RefreshTokenRevocationReason::ReplayDetected,
-                )
-                .await;
-        }
-
+        let reason = if existing.replaced_by_token_id.is_some() {
+            RefreshTokenRevocationReason::ReplayDetected
+        } else {
+            RefreshTokenRevocationReason::Logout
+        };
         self.refresh_store
-            .revoke_refresh_token(existing.id, now, None, RefreshTokenRevocationReason::Logout)
-            .await?;
-        // The store leaves a token that a concurrent rotation revoked first
-        // unchanged, so read again: a successor must not outlive the sign-out.
-        let rotated = self
-            .refresh_store
-            .find_refresh_token_by_hash(&token_hash)
-            .await?
-            .is_none_or(|current| current.replaced_by_token_id.is_some());
-        if rotated {
-            self.refresh_store
-                .revoke_refresh_token_family(
-                    existing.session_family_id,
-                    now,
-                    RefreshTokenRevocationReason::Logout,
-                )
-                .await?;
-        }
-        Ok(())
+            .revoke_refresh_token_family(existing.session_family_id, now, reason)
+            .await
     }
 
-    /// Issues a local session for a user already verified by the trusted host.
+    /// Issues a local refreshable session for a user already verified by the
+    /// trusted host.
     ///
     /// This is an issuance primitive, not a credential verifier: it does not
     /// load the user, check disabled/deleted state, validate a code/assertion,
-    /// or authorize caller-supplied roles. Resolve current identity/grants and
-    /// verify evidence first. The auth-method label does not establish MFA.
-    /// Host-issued refresh requires [`Self::with_refresh_grant_authority`].
-    /// See [`Self::issue_verified_user_session_with_scopes`] for a complete
-    /// challenge-to-session example and the
-    /// [complete host-flow guide](https://github.com/Dastari/agql-auth/blob/main/docs/secure-primitive-flows.md).
-    pub async fn issue_verified_user_session(
-        &self,
-        user_id: impl Into<String>,
-        roles: Vec<String>,
-        auth_method: AuthMethod,
-        metadata: ClientMetadata,
-    ) -> AuthResult<AuthPayload> {
-        self.issue_verified_user_session_with_scopes(
-            user_id,
-            roles,
-            Vec::new(),
-            auth_method,
-            metadata,
-        )
-        .await
-    }
-
-    /// Issues a local session with grants already authorized by the trusted host.
+    /// or authorize caller-supplied roles or scopes. Resolve current identity
+    /// and grants and verify authentication evidence first. The auth-method
+    /// label does not establish MFA, and structural assurance validation cannot
+    /// prove external evidence occurred.
     ///
-    /// Does not independently verify identity, current user state, grant ownership
-    /// or authentication evidence. Never pass request-selected roles/scopes here.
-    /// Configure [`Self::with_refresh_grant_authority`] for subsequent refresh.
-    /// This example consumes a bound challenge and reads current user authority;
-    /// delivery, channel/CSRF controls and cross-store transaction fencing remain
-    /// host responsibilities. Failed lookup/issuance leaves the challenge consumed.
+    /// Records host grant provenance (`RefreshGrantSource::Host`), so
+    /// subsequent refresh requires [`Self::with_refresh_grant_authority`].
+    /// Sender/resource bindings and arbitrary custom claims are not accepted on
+    /// refreshable sessions because their validity may be per-token.
     ///
     /// ```no_run
     /// # use agql_auth::*;
@@ -665,97 +712,21 @@ where
     /// let user = users.find_user_by_principal(&verified.principal).await?
     ///     .ok_or(AuthError::InvalidCredentials)?;
     /// if user.disabled { return Err(AuthError::UserDisabled); }
-    /// auth.issue_verified_user_session_with_scopes(
-    ///     user.id.clone(),
-    ///     user.roles.clone(),
-    ///     user.scopes.clone(),
-    ///     AuthMethod::EmailCode,
-    ///     metadata,
+    /// auth.issue_session(
+    ///     SessionIssueRequest::new(user.id.clone(), AuthMethod::EmailCode)
+    ///         .with_roles(user.roles.clone())
+    ///         .with_scopes(user.scopes.clone())
+    ///         .with_client_metadata(metadata),
     /// ).await
     /// # }
     /// ```
-    pub async fn issue_verified_user_session_with_scopes(
-        &self,
-        user_id: impl Into<String>,
-        roles: Vec<String>,
-        scopes: Vec<String>,
-        auth_method: AuthMethod,
-        metadata: ClientMetadata,
-    ) -> AuthResult<AuthPayload> {
-        self.issue_session_for_user_with_scopes(
-            user_id,
-            roles,
-            scopes,
-            SessionContext::for_auth_method(auth_method),
-            metadata,
-        )
-        .await
-    }
-
-    /// Issues a local session from host-verified identity and context.
-    ///
-    /// Shares the trusted-caller contract of [`Self::issue_verified_user_session`];
-    /// an explicit context is a host assertion, not verification of its contents.
-    pub async fn issue_session_for_user(
-        &self,
-        user_id: impl Into<String>,
-        roles: Vec<String>,
-        session: SessionContext,
-        metadata: ClientMetadata,
-    ) -> AuthResult<AuthPayload> {
-        self.issue_session_for_user_with_scopes(user_id, roles, Vec::new(), session, metadata)
-            .await
-    }
-
-    /// Issues a local session from host-authorized grants and context.
-    ///
-    /// Shares the trusted-caller contract of
-    /// [`Self::issue_verified_user_session_with_scopes`]. It does not read user
-    /// state or validate external authentication evidence.
-    pub async fn issue_session_for_user_with_scopes(
-        &self,
-        user_id: impl Into<String>,
-        roles: Vec<String>,
-        scopes: Vec<String>,
-        session: SessionContext,
-        metadata: ClientMetadata,
-    ) -> AuthResult<AuthPayload> {
-        self.issue_session_for_user_with_metadata(
-            user_id,
-            roles,
-            scopes,
-            session,
-            RefreshableTokenMetadata::default(),
-            metadata,
-        )
-        .await
-    }
-
-    /// Issues a refreshable session with host-validated assurance and an
-    /// explicitly refresh-safe subset of standard access-token metadata.
-    ///
-    /// Existing issuance methods call this with no assurance or refreshable
-    /// metadata. Sender/resource bindings and arbitrary custom claims are not
-    /// accepted here because their validity may be per-token. This records host
-    /// grant provenance; refresh requires [`Self::with_refresh_grant_authority`],
-    /// including when the host verified a password itself. Structural assurance
-    /// validation cannot establish that evidence happened: current identity,
-    /// enabled state, grant ownership and MFA acceptance are host assertions.
-    pub async fn issue_session_for_user_with_metadata(
-        &self,
-        user_id: impl Into<String>,
-        roles: Vec<String>,
-        scopes: Vec<String>,
-        mut session: SessionContext,
-        refreshable_metadata: RefreshableTokenMetadata,
-        metadata: ClientMetadata,
-    ) -> AuthResult<AuthPayload> {
-        let user_id = user_id.into();
-        if user_id.trim().is_empty() {
+    pub async fn issue_session(&self, request: SessionIssueRequest) -> AuthResult<AuthPayload> {
+        if request.user_id.trim().is_empty() {
             return Err(AuthError::InvalidConfiguration(
                 "session user_id must not be empty".to_string(),
             ));
         }
+        let mut session = request.session;
         if let Some(assurance) = session.assurance.as_ref() {
             assurance
                 .validate()
@@ -773,56 +744,28 @@ where
             .as_ref()
             .and_then(|value| value.acr.clone());
         let auth_user = AuthUser {
-            user_id,
+            user_id: request.user_id,
             session_id: Uuid::new_v4(),
-            roles: dedupe_stable(roles),
-            scopes: dedupe_stable(scopes),
+            roles: dedupe_stable(request.roles),
+            scopes: dedupe_stable(request.scopes),
             session,
             token_claims: AccessTokenMetadata {
                 session_family_id: Some(session_family_id.to_string()),
-                tenant_id: refreshable_metadata.tenant_id.clone(),
-                organization_id: refreshable_metadata.organization_id.clone(),
-                actor: refreshable_metadata.actor.clone(),
+                tenant_id: request.refreshable_metadata.tenant_id.clone(),
+                organization_id: request.refreshable_metadata.organization_id.clone(),
+                actor: request.refreshable_metadata.actor.clone(),
                 auth_time: assurance_auth_time,
                 amr: assurance_amr,
                 acr: assurance_acr,
-                correlation_id: refreshable_metadata.correlation_id.clone(),
+                correlation_id: request.refreshable_metadata.correlation_id.clone(),
                 ..AccessTokenMetadata::default()
             },
         };
         self.issue_auth_payload(
             auth_user,
             session_family_id,
-            metadata,
+            request.client_metadata,
             crate::RefreshGrantSource::Host,
-        )
-        .await
-    }
-
-    /// Issues a refreshable session from host-accepted authentication facts.
-    ///
-    /// This is the direct typed entry point for password, passkey, OIDC, or
-    /// other host flows that have already established authoritative assurance.
-    /// It validates assurance structure, not the external proof or its meaning.
-    /// The host must bind that proof to this user/session and authorize grants.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn issue_assured_user_session(
-        &self,
-        user_id: impl Into<String>,
-        roles: Vec<String>,
-        scopes: Vec<String>,
-        auth_method: AuthMethod,
-        assurance: SessionAssurance,
-        refreshable_metadata: RefreshableTokenMetadata,
-        metadata: ClientMetadata,
-    ) -> AuthResult<AuthPayload> {
-        self.issue_session_for_user_with_metadata(
-            user_id,
-            roles,
-            scopes,
-            SessionContext::for_auth_method(auth_method).with_assurance(assurance),
-            refreshable_metadata,
-            metadata,
         )
         .await
     }

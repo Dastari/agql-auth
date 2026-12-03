@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::jwt_signing::{RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A};
 use super::{MemoryApiTokenStore, MemoryRefreshTokenStore, MemoryUserStore, metadata};
-use crate::prelude::*;
+use crate::*;
 
 const THUMBPRINT: &str = "bwcK0esc3ACC3DB2Y5_lESsXE8o9ltc05O89jdN-dg2";
 

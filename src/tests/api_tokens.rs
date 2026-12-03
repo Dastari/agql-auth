@@ -4,8 +4,8 @@ use async_graphql::{Context, EmptyMutation, EmptySubscription, Object, Request, 
 use time::{Duration, OffsetDateTime};
 
 use super::{MemoryApiTokenStore, metadata};
-use crate::prelude::*;
 use crate::util::hash_api_token;
+use crate::*;
 
 struct PrincipalQuery;
 

@@ -1,3 +1,5 @@
+use std::fmt;
+
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use time::OffsetDateTime;
@@ -13,6 +15,112 @@ use crate::util::{
     fill_os_random, generate_totp_value_for_step, totp_step, validate_totp_options,
 };
 use crate::{AuthError, AuthResult};
+
+/// Request for verifying a TOTP code through [`AuthService::verify_totp`].
+///
+/// Construct with [`Self::new`] for stateless verification, then chain
+/// [`Self::with_principal`], [`Self::with_replay_store`],
+/// [`Self::with_factor_id`], [`Self::with_options`], and
+/// [`Self::with_client_metadata`] as needed.
+///
+/// `Debug` redacts both `secret_base32` and `code`.
+#[non_exhaustive]
+pub struct TotpVerificationRequest<'a> {
+    /// Base32-encoded TOTP secret supplied by the trusted host.
+    pub secret_base32: &'a str,
+    /// Submitted TOTP digits to verify.
+    pub code: &'a str,
+    /// TOTP generation and skew options. Defaults to [`TotpOptions::default`].
+    pub options: TotpOptions,
+    /// Trusted verification timestamp.
+    pub now: OffsetDateTime,
+    /// Optional principal identifier for abuse protection and replay tracking.
+    pub principal_id: Option<&'a str>,
+    /// Optional factor identifier disambiguating multiple factors per principal.
+    pub factor_id: Option<&'a str>,
+    /// Optional atomic replay store for single-use time-step consumption.
+    pub replay_store: Option<&'a dyn TotpReplayStore>,
+    /// Client IP and user-agent metadata for abuse protection.
+    pub client_metadata: ClientMetadata,
+}
+
+impl<'a> TotpVerificationRequest<'a> {
+    /// Creates a TOTP verification request with [`TotpOptions::default`].
+    pub fn new(secret_base32: &'a str, code: &'a str, now: OffsetDateTime) -> Self {
+        Self {
+            secret_base32,
+            code,
+            options: TotpOptions::default(),
+            now,
+            principal_id: None,
+            factor_id: None,
+            replay_store: None,
+            client_metadata: ClientMetadata::default(),
+        }
+    }
+
+    /// Sets custom TOTP generation and skew options.
+    #[must_use]
+    pub fn with_options(mut self, options: TotpOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Binds verification to `principal_id`, enabling principal and client
+    /// abuse protection and allowing replay-step tracking.
+    #[must_use]
+    pub fn with_principal(mut self, principal_id: &'a str) -> Self {
+        self.principal_id = Some(principal_id);
+        self
+    }
+
+    /// Sets the optional factor identifier passed to [`TotpReplayStore::consume_totp_step`].
+    #[must_use]
+    pub fn with_factor_id(mut self, factor_id: &'a str) -> Self {
+        self.factor_id = Some(factor_id);
+        self
+    }
+
+    /// Sets the optional factor identifier passed to [`TotpReplayStore::consume_totp_step`].
+    #[must_use]
+    pub fn with_factor_id_opt(mut self, factor_id: Option<&'a str>) -> Self {
+        self.factor_id = factor_id;
+        self
+    }
+
+    /// Enables atomic single-use step consumption using `store`.
+    ///
+    /// Requires [`Self::with_principal`] to also be set; otherwise
+    /// [`AuthService::verify_totp`] fails closed with
+    /// [`AuthError::InvalidConfiguration`].
+    #[must_use]
+    pub fn with_replay_store(mut self, store: &'a dyn TotpReplayStore) -> Self {
+        self.replay_store = Some(store);
+        self
+    }
+
+    /// Sets client IP and user-agent metadata for abuse protection.
+    #[must_use]
+    pub fn with_client_metadata(mut self, client_metadata: ClientMetadata) -> Self {
+        self.client_metadata = client_metadata;
+        self
+    }
+}
+
+impl fmt::Debug for TotpVerificationRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TotpVerificationRequest")
+            .field("secret_base32", &"[redacted]")
+            .field("code", &"[redacted]")
+            .field("options", &self.options)
+            .field("now", &self.now)
+            .field("principal_id", &self.principal_id)
+            .field("factor_id", &self.factor_id)
+            .field("has_replay_store", &self.replay_store.is_some())
+            .field("client_metadata", &self.client_metadata)
+            .finish()
+    }
+}
 
 impl<U, R> AuthService<U, R>
 where
@@ -73,156 +181,55 @@ where
         })
     }
 
-    /// Verifies a TOTP code for the supplied secret and time.
+    /// Verifies a TOTP code according to `request`.
     ///
-    /// This method is stateless and can accept the same valid code more than
-    /// once within the configured skew window. It has no principal/factor
-    /// ownership check, attempt limiter, replay consumption, enrollment update
-    /// or session/MFA state transition. `now` and the secret must come from the
-    /// trusted host. Production MFA flows should prefer
-    /// [`Self::verify_totp_code_with_replay_store_and_metadata`], then bind the
-    /// result to the exact authenticated session before recording step-up.
-    pub fn verify_totp_code(
-        &self,
-        secret_base32: &str,
-        code: &str,
-        options: TotpOptions,
-        now: OffsetDateTime,
-    ) -> AuthResult<()> {
-        self.verify_totp_code_step(secret_base32, code, options, now)
-            .map(|_| ())
-    }
+    /// - Without [`TotpVerificationRequest::principal_id`], verification is
+    ///   stateless: it validates the options and secret and checks the code
+    ///   within `options.allowed_skew` steps of `request.now`.
+    /// - With [`TotpVerificationRequest::principal_id`], configured credential
+    ///   abuse protection applies to the principal and client buckets. The
+    ///   attempt is reserved before checking the code, so concurrent guesses
+    ///   cannot exceed the lockout budget and a store that cannot record fails
+    ///   closed with [`AuthError::AuthServiceUnavailable`].
+    /// - With [`TotpVerificationRequest::replay_store`], the matched time step
+    ///   is atomically consumed once for `(principal_id, factor_id, step)` and
+    ///   a replayed step stays counted and returns [`AuthError::TotpCodeReplayed`].
+    ///   Production MFA flows should supply both `principal_id` and a durable
+    ///   shared [`TotpReplayStore`], then bind the accepted result to the exact
+    ///   authenticated session (for example via [`Self::step_up_session`]).
+    pub async fn verify_totp(&self, request: TotpVerificationRequest<'_>) -> AuthResult<()> {
+        let secret = prepare_totp_secret(request.secret_base32, &request.options)?;
 
-    /// Verifies a TOTP code with configured principal/client abuse protection.
-    ///
-    /// This does not consume a replay step: the same valid code can succeed
-    /// again within its time window. It does not check factor ownership or
-    /// establish MFA/session state. For one-time acceptance use
-    /// [`Self::verify_totp_code_with_replay_store_and_metadata`].
-    ///
-    /// The attempt is counted against the principal and client buckets before
-    /// the code is checked, so concurrent guesses cannot exceed the lockout
-    /// budget and a store that cannot count fails with
-    /// `AuthServiceUnavailable` for every code. Success clears the principal
-    /// bucket and refunds only this attempt from the client bucket.
-    pub async fn verify_totp_code_for_principal(
-        &self,
-        principal_id: &str,
-        secret_base32: &str,
-        code: &str,
-        options: TotpOptions,
-        now: OffsetDateTime,
-        metadata: ClientMetadata,
-    ) -> AuthResult<()> {
+        let Some(principal_id) = request.principal_id else {
+            if request.replay_store.is_some() {
+                return Err(AuthError::InvalidConfiguration(
+                    "totp replay protection requires principal_id".to_string(),
+                ));
+            }
+            let match_result =
+                match_totp_code(&secret, request.code, &request.options, request.now);
+            drop(secret);
+            match_result?;
+            return Ok(());
+        };
+
         if principal_id.trim().is_empty() {
             return Err(AuthError::InvalidConfiguration(
                 "totp principal_id must not be empty".to_string(),
             ));
         }
+
         let policy = &self.config.rate_limits.credential;
-        let secret = prepare_totp_secret(secret_base32, &options)?;
         let rate_limit_keys = self.rate_limit_keys(
             AuthRateLimitFlow::TotpVerification,
             Some(principal_id),
-            &metadata,
+            &request.client_metadata,
         );
         let reservation = self
             .reserve_credential_attempt(policy, &rate_limit_keys)
             .await?;
 
-        let match_result = match_totp_code(&secret, code, &options, now);
-        drop(secret);
-        match match_result {
-            Ok(_) => self.settle_rate_limit_success(policy, reservation).await,
-            Err(AuthError::InvalidTotpCode) => {
-                self.settle_rate_limit_failure(policy, reservation).await?;
-                Err(AuthError::InvalidTotpCode)
-            }
-            Err(err) => {
-                self.refund_rate_limit_reservation(policy, reservation)
-                    .await?;
-                Err(err)
-            }
-        }
-    }
-
-    /// Verifies a TOTP code and consumes the accepted time step once.
-    ///
-    /// `store.consume_totp_step` must atomically return `true` only for the
-    /// first use of `(principal_id, factor_id, step)`. Configured principal
-    /// abuse protection applies; client protection requires the metadata variant.
-    /// The host still binds the stored factor and accepted result to the exact
-    /// authenticated principal/session and records any resulting assurance.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn verify_totp_code_with_replay_store<S>(
-        &self,
-        store: &S,
-        principal_id: &str,
-        factor_id: Option<&str>,
-        secret_base32: &str,
-        code: &str,
-        options: TotpOptions,
-        now: OffsetDateTime,
-    ) -> AuthResult<()>
-    where
-        S: TotpReplayStore,
-    {
-        self.verify_totp_code_with_replay_store_and_metadata(
-            store,
-            principal_id,
-            factor_id,
-            secret_base32,
-            code,
-            options,
-            now,
-            ClientMetadata::default(),
-        )
-        .await
-    }
-
-    /// Verifies a TOTP code, consumes the accepted time step once, and applies
-    /// configured abuse protection using principal and client metadata.
-    ///
-    /// Replay safety requires an atomic, durable [`TotpReplayStore`] shared by
-    /// all workers. The host supplies the correct factor/secret and trusted
-    /// time, verifies factor ownership and session binding, and only then records
-    /// accepted MFA (for example through [`Self::step_up_session`]). This method
-    /// neither enrolls a factor nor changes session assurance itself.
-    ///
-    /// Attempts are counted before the code is checked, as for
-    /// [`Self::verify_totp_code_for_principal`]; a replayed step stays counted.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn verify_totp_code_with_replay_store_and_metadata<S>(
-        &self,
-        store: &S,
-        principal_id: &str,
-        factor_id: Option<&str>,
-        secret_base32: &str,
-        code: &str,
-        options: TotpOptions,
-        now: OffsetDateTime,
-        metadata: ClientMetadata,
-    ) -> AuthResult<()>
-    where
-        S: TotpReplayStore,
-    {
-        if principal_id.trim().is_empty() {
-            return Err(AuthError::InvalidConfiguration(
-                "totp principal_id must not be empty".to_string(),
-            ));
-        }
-        let policy = &self.config.rate_limits.credential;
-        let secret = prepare_totp_secret(secret_base32, &options)?;
-        let rate_limit_keys = self.rate_limit_keys(
-            AuthRateLimitFlow::TotpVerification,
-            Some(principal_id),
-            &metadata,
-        );
-        let reservation = self
-            .reserve_credential_attempt(policy, &rate_limit_keys)
-            .await?;
-
-        let match_result = match_totp_code(&secret, code, &options, now);
+        let match_result = match_totp_code(&secret, request.code, &request.options, request.now);
         drop(secret);
         let step = match match_result {
             Ok(step) => step,
@@ -236,26 +243,19 @@ where
                 return Err(err);
             }
         };
-        // A replayed step and a replay-store error stay counted.
-        if !store
-            .consume_totp_step(principal_id, factor_id, step, now)
-            .await?
-        {
-            self.settle_rate_limit_failure(policy, reservation).await?;
-            return Err(AuthError::TotpCodeReplayed);
-        }
-        self.settle_rate_limit_success(policy, reservation).await
-    }
 
-    fn verify_totp_code_step(
-        &self,
-        secret_base32: &str,
-        code: &str,
-        options: TotpOptions,
-        now: OffsetDateTime,
-    ) -> AuthResult<i64> {
-        let secret = prepare_totp_secret(secret_base32, &options)?;
-        match_totp_code(&secret, code, &options, now)
+        if let Some(store) = request.replay_store {
+            // A replayed step and a replay-store error stay counted.
+            if !store
+                .consume_totp_step(principal_id, request.factor_id, step, request.now)
+                .await?
+            {
+                self.settle_rate_limit_failure(policy, reservation).await?;
+                return Err(AuthError::TotpCodeReplayed);
+            }
+        }
+
+        self.settle_rate_limit_success(policy, reservation).await
     }
 }
 

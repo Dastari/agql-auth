@@ -22,7 +22,7 @@ use crate::config::{ClientMetadata, OAuthBrowserBinding, OAuthResponseMode};
 use crate::models::{AuthPayload, ExternalIdentity, OAuthCallbackInput, OAuthLoginState};
 use crate::oidc::ProvisionedExternalUser;
 use crate::oidc_authorization::OidcAuthorizationPolicy;
-use crate::service::AuthService;
+use crate::service::{AuthService, SessionIssueRequest};
 use crate::session::{AuthMethod, SessionContext};
 use crate::stores::{ExternalIdentityStore, OAuthStateStore, RefreshTokenStore, UserStore};
 use crate::util::{encode_hex, fill_os_random};
@@ -261,7 +261,7 @@ pub(crate) struct ConsumedCallback {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn consume_and_validate_callback_state<S: OAuthStateStore>(
+pub(crate) async fn consume_and_validate_callback_state<S: OAuthStateStore + ?Sized>(
     state_store: &S,
     flow: CallbackFlowKind,
     provider_name: &str,
@@ -423,7 +423,7 @@ pub(crate) async fn complete_external_login<U, R, E>(
 where
     U: UserStore + 'static,
     R: RefreshTokenStore + 'static,
-    E: ExternalIdentityStore,
+    E: ExternalIdentityStore + ?Sized,
 {
     if let Some(existing) = existing_identity.as_ref()
         && existing.user_id != provisioned_user.user_id
@@ -475,13 +475,11 @@ where
     };
 
     let auth = auth_service
-        .issue_session_for_user_with_metadata(
-            provisioned_user.user_id,
-            provisioned_user.roles,
-            provisioned_user.scopes,
-            session,
-            crate::RefreshableTokenMetadata::default(),
-            metadata,
+        .issue_session(
+            SessionIssueRequest::for_session_context(provisioned_user.user_id, session)
+                .with_roles(provisioned_user.roles)
+                .with_scopes(provisioned_user.scopes)
+                .with_client_metadata(metadata),
         )
         .await?;
 

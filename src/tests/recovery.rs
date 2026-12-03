@@ -4,7 +4,7 @@ use super::{
     MemoryPasswordResetStore, MemoryRefreshTokenStore, MemoryUserStore, metadata, stored_user,
     test_auth_service,
 };
-use crate::prelude::*;
+use crate::*;
 
 #[tokio::test]
 async fn password_reset_tokens_support_success_expiry_and_replay() {

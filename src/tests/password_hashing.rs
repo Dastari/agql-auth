@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use super::{MemoryRefreshTokenStore, MemoryUserStore, TEST_HS256_SECRET, metadata};
-use crate::prelude::*;
+use crate::*;
 use crate::{DEFAULT_MAX_PASSWORD_BYTES, MAX_PASSWORD_BYTES_LIMIT, PasswordHashingConfig};
 
 type Service = AuthService<MemoryUserStore, MemoryRefreshTokenStore>;

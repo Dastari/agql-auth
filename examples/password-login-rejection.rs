@@ -2,8 +2,8 @@
 //! No production schema or routes: stores below are deliberately test-only.
 use std::sync::Arc;
 
-use agql_auth::AuthResult;
 use agql_auth::prelude::*;
+use agql_auth::stores::MemoryAuthRateLimitStore;
 use async_trait::async_trait;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -68,17 +68,18 @@ impl RefreshTokenStore for NoSessions {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut config = AuthConfig::new("example-secret-at-least-thirty-two-bytes");
-    config.rate_limits.credential = AuthRateLimitPolicy {
-        enabled: true,
-        window: Duration::minutes(15),
-        backoff_after_attempts: 1,
-        max_attempts_before_lockout: 2,
-        base_backoff: Duration::ZERO,
-        max_backoff: Duration::ZERO,
-        lockout_duration: Duration::minutes(5),
-        state_ttl: Duration::hours(1),
-    };
+    let config = AuthConfig::new("example-secret-at-least-thirty-two-bytes").with_rate_limits(
+        AuthRateLimitConfig::new().with_credential(
+            AuthRateLimitPolicy::credential_default()
+                .with_window(Duration::minutes(15))
+                .with_backoff_after_attempts(1)
+                .with_max_attempts_before_lockout(2)
+                .with_base_backoff(Duration::ZERO)
+                .with_max_backoff(Duration::ZERO)
+                .with_lockout_duration(Duration::minutes(5))
+                .with_state_ttl(Duration::hours(1)),
+        ),
+    );
     let hasher = AuthService::new(
         config.clone(),
         Arc::new(Users(vec![])),
@@ -89,14 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_iter()
         .map(|disabled| {
             let id = if disabled { "disabled" } else { "enabled" };
-            StoredUser {
-                id: id.into(),
-                principal: format!("{id}@example.com"),
-                password_hash: hash.clone(),
-                roles: vec![],
-                scopes: vec![],
-                disabled,
-            }
+            StoredUser::new(id, format!("{id}@example.com"), hash.clone()).with_disabled(disabled)
         })
         .collect();
     // The store and the service must share one trusted clock.
@@ -119,10 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .into_iter()
     .enumerate()
     {
-        let metadata = ClientMetadata {
-            ip_address: Some(format!("192.0.2.{}", index + 1)),
-            ..Default::default()
-        };
+        let metadata = ClientMetadata::new().with_ip_address(format!("192.0.2.{}", index + 1));
         for attempt in 1..=3 {
             let error = auth
                 .login(&format!("{case}@example.com"), password, metadata.clone())
