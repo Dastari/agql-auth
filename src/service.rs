@@ -191,7 +191,7 @@ where
     /// contract of [`AuthRateLimitStore`]. The clock controls only rate-limit
     /// windows, backoff, lockout, expiry, and retry-after calculations.
     pub fn new_with_rate_limit_store_and_clock<S>(
-        config: AuthConfig,
+        mut config: AuthConfig,
         user_store: Arc<U>,
         refresh_store: Arc<R>,
         rate_limit_store: Arc<S>,
@@ -202,6 +202,9 @@ where
     {
         config.validate()?;
         let jwt_keys = JwtKeyMaterial::from_config(&config)?;
+        // Parsed encoding/decoding keys are stored separately; scrub the raw
+        // secret/PEM copy from the retained config immediately.
+        config.jwt_signing.zeroize_secrets();
         let argon2 = config.password_hashing.argon2()?;
         let dummy_password_hash = dummy_password_hash(&config.password_hashing, &argon2)?;
         let rate_limit_store: Arc<dyn AuthRateLimitStore> = rate_limit_store;
@@ -616,10 +619,10 @@ where
         let session_id = Uuid::new_v4();
         let session_family_id = Uuid::new_v4();
         let auth_user = AuthUser {
-            user_id: user.id,
+            user_id: user.id.clone(),
             session_id,
-            roles: dedupe_stable(user.roles),
-            scopes: dedupe_stable(user.scopes),
+            roles: dedupe_stable(user.roles.clone()),
+            scopes: dedupe_stable(user.scopes.clone()),
             session: SessionContext::for_auth_method(AuthMethod::Password),
             token_claims: AccessTokenMetadata {
                 session_family_id: Some(session_family_id.to_string()),
@@ -954,7 +957,7 @@ where
             .as_ref()
             .and_then(|value| value.acr.clone());
         let auth_user = AuthUser {
-            user_id: user.id,
+            user_id: user.id.clone(),
             session_id: source.session_id,
             roles: dedupe_stable(roles),
             scopes: dedupe_stable(scopes),
@@ -1339,7 +1342,11 @@ where
     ///     .ok_or(AuthError::InvalidCredentials)?;
     /// if user.disabled { return Err(AuthError::UserDisabled); }
     /// auth.issue_verified_user_session_with_scopes(
-    ///     user.id, user.roles, user.scopes, AuthMethod::EmailCode, metadata,
+    ///     user.id.clone(),
+    ///     user.roles.clone(),
+    ///     user.scopes.clone(),
+    ///     AuthMethod::EmailCode,
+    ///     metadata,
     /// ).await
     /// # }
     /// ```
@@ -3032,11 +3039,13 @@ struct JwtKeyMaterial {
 
 impl JwtKeyMaterial {
     fn from_config(config: &AuthConfig) -> AuthResult<Self> {
-        let signing = effective_signing_config(config);
-        let algorithm = signing.algorithm();
+        let algorithm = match &config.jwt_signing {
+            JwtSigningConfig::Hs256 { .. } => Algorithm::HS256,
+            JwtSigningConfig::Rs256 { .. } => Algorithm::RS256,
+        };
         let mut previous_decoding_keys = Vec::new();
-        let (encoding_key, decoding_key, key_id, jwks) = match signing {
-            EffectiveJwtSigningConfig::Hs256 { secret } => {
+        let (encoding_key, decoding_key, key_id, jwks) = match &config.jwt_signing {
+            JwtSigningConfig::Hs256 { secret } => {
                 crate::keys::validate_hs256_secret(secret)?;
                 if !config.previous_verification_keys.is_empty() {
                     return Err(AuthError::InvalidConfiguration(
@@ -3051,7 +3060,7 @@ impl JwtKeyMaterial {
                     None,
                 )
             }
-            EffectiveJwtSigningConfig::Rs256 {
+            JwtSigningConfig::Rs256 {
                 private_key_pem,
                 public_key_pem,
                 key_id,
@@ -3132,41 +3141,6 @@ impl JwtKeyMaterial {
             previous_decoding_keys,
             jwks,
         })
-    }
-}
-
-enum EffectiveJwtSigningConfig<'a> {
-    Hs256 {
-        secret: &'a str,
-    },
-    Rs256 {
-        private_key_pem: &'a str,
-        public_key_pem: &'a str,
-        key_id: &'a str,
-    },
-}
-
-impl EffectiveJwtSigningConfig<'_> {
-    fn algorithm(&self) -> Algorithm {
-        match self {
-            Self::Hs256 { .. } => Algorithm::HS256,
-            Self::Rs256 { .. } => Algorithm::RS256,
-        }
-    }
-}
-
-fn effective_signing_config(config: &AuthConfig) -> EffectiveJwtSigningConfig<'_> {
-    match &config.jwt_signing {
-        JwtSigningConfig::Hs256 { secret } => EffectiveJwtSigningConfig::Hs256 { secret },
-        JwtSigningConfig::Rs256 {
-            private_key_pem,
-            public_key_pem,
-            key_id,
-        } => EffectiveJwtSigningConfig::Rs256 {
-            private_key_pem,
-            public_key_pem,
-            key_id,
-        },
     }
 }
 

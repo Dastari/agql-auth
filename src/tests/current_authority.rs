@@ -202,7 +202,7 @@ async fn sensitive_revalidation_uses_current_grants_every_time_and_fails_closed(
         .login(&user.principal, "synthetic-password", metadata())
         .await
         .unwrap();
-    let accepted = AuthPrincipal::User(issued.user);
+    let accepted = AuthPrincipal::User(issued.user.clone());
     let now = OffsetDateTime::now_utc();
     let mut current = accepted.clone();
     if let AuthPrincipal::User(user) = &mut current {
@@ -279,7 +279,7 @@ async fn delegation_revalidation_checks_original_status_and_exact_parent_context
         .login(&user.principal, "synthetic-password", metadata())
         .await
         .unwrap();
-    let mut parent = issued.user;
+    let mut parent = issued.user.clone();
     parent.token_claims.session_version = Some("current-v1".into());
     parent.token_claims.tenant_id = Some("tenant-a".into());
     let mut delegated = parent.clone();

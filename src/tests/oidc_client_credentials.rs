@@ -713,10 +713,8 @@ fn legacy_state_records_deserialize_as_query_mode() {
     let restored: OAuthLoginState = serde_json::from_value(query).unwrap();
     assert_eq!(restored.response_mode, OAuthResponseMode::Query);
 
-    let form_post = OAuthLoginState {
-        response_mode: OAuthResponseMode::FormPost,
-        ..state
-    };
+    let mut form_post = state.clone();
+    form_post.response_mode = OAuthResponseMode::FormPost;
     let value = serde_json::to_value(&form_post).unwrap();
     assert_eq!(value["response_mode"], "form_post");
     let restored: OAuthLoginState = serde_json::from_value(value).unwrap();

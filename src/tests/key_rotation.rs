@@ -43,6 +43,7 @@ async fn access_token(auth: &AuthService<MemoryUserStore, MemoryRefreshTokenStor
         .await
         .unwrap()
         .access_token
+        .clone()
 }
 
 fn jwks_keys(auth: &AuthService<MemoryUserStore, MemoryRefreshTokenStore>) -> Vec<JsonValue> {
@@ -401,13 +402,15 @@ async fn issuer_previous_verification_keys_allow_rotation_overlap() {
             Duration::minutes(5),
         ))
         .unwrap()
-        .token;
+        .token
+        .clone();
     let reset_store = crate::tests::MemoryPasswordResetStore::default();
     let old_reset = old
         .issue_password_reset_token(&reset_store, "user-1")
         .await
         .unwrap()
-        .token;
+        .token
+        .clone();
 
     let rotated = service(
         AuthConfig::with_rs256_pem(RSA_PRIVATE_KEY_B, RSA_PUBLIC_KEY_B, "auth-key-2")

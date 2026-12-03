@@ -165,11 +165,11 @@ fn legacy_refresh_record_deserializes_without_assurance_and_recent_mfa_fails_clo
     assert!(record.authorization_roles.is_empty());
 
     let user = AuthUser {
-        user_id: record.user_id,
+        user_id: record.user_id.clone(),
         session_id: record.session_id,
         roles: vec![],
         scopes: vec![],
-        session: record.session,
+        session: record.session.clone(),
         token_claims: AccessTokenMetadata::default(),
     };
     let clock = FixedClock::new(OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap());

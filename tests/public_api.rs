@@ -286,3 +286,37 @@ fn errors_display_only_public_messages() {
     let graphql: async_graphql::Error = error.into();
     assert!(!graphql.message.contains("hunter2"));
 }
+
+#[test]
+fn auth_config_uses_jwt_signing_as_single_source_of_truth_and_zeroizes_on_drop() {
+    let mut config = AuthConfig::with_hs256_secret(SECRET);
+    let updated_secret = "updated-public-api-secret-at-least-32-bytes";
+    config.set_jwt_signing(JwtSigningConfig::Hs256 {
+        secret: updated_secret.to_string(),
+    });
+    assert!(matches!(
+        &config.jwt_signing,
+        JwtSigningConfig::Hs256 { secret } if secret == updated_secret
+    ));
+    let rendered = format!("{config:?}");
+    assert!(!rendered.contains("jwt_secret"));
+    assert!(!rendered.contains(SECRET));
+    assert!(!rendered.contains(updated_secret));
+
+    assert!(std::mem::needs_drop::<AuthConfig>());
+    assert!(std::mem::needs_drop::<JwtSigningConfig>());
+    assert!(std::mem::needs_drop::<AuthPayload>());
+    assert!(std::mem::needs_drop::<TotpSecret>());
+    assert!(std::mem::needs_drop::<TotpProvisioning>());
+    assert!(std::mem::needs_drop::<OAuthLoginState>());
+    assert!(std::mem::needs_drop::<IssuedApiToken>());
+    assert!(std::mem::needs_drop::<IssuedPurposeToken>());
+    assert!(std::mem::needs_drop::<PasswordResetToken>());
+    assert!(std::mem::needs_drop::<IssuedLoginChallenge>());
+    assert!(std::mem::needs_drop::<OidcAuthorizationRequest>());
+    assert!(std::mem::needs_drop::<OidcCallbackInput>());
+    assert!(std::mem::needs_drop::<StoredUser>());
+    assert!(std::mem::needs_drop::<StoredRefreshToken>());
+    assert!(std::mem::needs_drop::<StoredApiToken>());
+    assert!(std::mem::needs_drop::<StoredLoginChallenge>());
+}

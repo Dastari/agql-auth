@@ -45,11 +45,11 @@ where
 
         Ok(IssuedLoginChallenge {
             challenge_id: challenge.id,
-            principal: challenge.principal,
+            principal: challenge.principal.clone(),
             code,
             expires_at: challenge.expires_at,
             max_attempts: challenge.max_attempts,
-            channel: challenge.channel,
+            channel: challenge.channel.clone(),
         })
     }
 
@@ -236,9 +236,9 @@ where
         }
         Ok(VerifiedLoginChallenge {
             challenge_id,
-            principal: reserved.principal,
+            principal: reserved.principal.clone(),
             verified_at,
-            channel: reserved.channel,
+            channel: reserved.channel.clone(),
         })
     }
 }
