@@ -203,11 +203,10 @@ async fn totp_verification_locks_after_repeated_invalid_codes() {
         raw_secret: b"12345678901234567890".to_vec(),
         base32_secret: BASE32_NOPAD.encode(b"12345678901234567890"),
     };
-    let options = TotpOptions {
-        digits: 8,
-        period_seconds: 30,
-        allowed_skew: 0,
-    };
+    let options = TotpOptions::new()
+        .with_digits(8)
+        .with_period_seconds(30)
+        .with_allowed_skew(0);
     let now = OffsetDateTime::from_unix_timestamp(59).unwrap();
 
     for code in ["00000000", "11111111"] {
@@ -417,11 +416,12 @@ async fn concurrent_credential_failures_across_two_services_lose_no_increments()
                     "00000000",
                     OffsetDateTime::from_unix_timestamp(59).unwrap(),
                 )
-                .with_options(TotpOptions {
-                    digits: 8,
-                    period_seconds: 30,
-                    allowed_skew: 0,
-                })
+                .with_options(
+                    TotpOptions::new()
+                        .with_digits(8)
+                        .with_period_seconds(30)
+                        .with_allowed_skew(0),
+                )
                 .with_principal("user-atomic"),
             )
             .await
@@ -570,11 +570,12 @@ async fn maximum_attempt_count_saturates_locked_and_time_overflow_fails_safely()
                 "00000000",
                 OffsetDateTime::from_unix_timestamp(59).unwrap(),
             )
-            .with_options(TotpOptions {
-                digits: 8,
-                period_seconds: 30,
-                allowed_skew: 0,
-            })
+            .with_options(
+                TotpOptions::new()
+                    .with_digits(8)
+                    .with_period_seconds(30)
+                    .with_allowed_skew(0),
+            )
             .with_principal("user-max"),
         )
         .await

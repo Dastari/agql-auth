@@ -17,7 +17,7 @@ pub use credentials::{
     VerifiedLoginChallenge, VerifiedPasswordResetToken, VerifiedPurposeToken,
 };
 #[cfg(feature = "totp")]
-pub use credentials::{TotpOptions, TotpProvisioning, TotpSecret};
+pub use credentials::{TotpAlgorithm, TotpOptions, TotpProvisioning, TotpSecret};
 #[cfg(any(feature = "oidc", feature = "oauth2"))]
 #[allow(deprecated)]
 pub use oidc::OidcCallbackInput;

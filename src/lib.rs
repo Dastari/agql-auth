@@ -240,7 +240,8 @@ pub use guards::{
 };
 pub use keys::{
     AccessTokenKeyResolver, ForcedRefreshGuard, KeyRefreshPolicy, ResolvedKey, RotatingJwksKeySet,
-    StaleKeyPolicy, StaticHs256Key, StaticJwksKeySet, StaticRs256Key,
+    StaleKeyPolicy, StaticHs256Key, StaticHs384Key, StaticHs512Key, StaticJwksKeySet,
+    StaticRs256Key,
 };
 #[cfg(any(feature = "oidc", feature = "oauth2"))]
 #[allow(deprecated)]
@@ -263,7 +264,7 @@ pub use models::{
     ValidatedOidcClaims,
 };
 #[cfg(feature = "totp")]
-pub use models::{TotpOptions, TotpProvisioning, TotpSecret};
+pub use models::{TotpAlgorithm, TotpOptions, TotpProvisioning, TotpSecret};
 /// Deprecated alias for [`OAuthHttpClient`].
 #[cfg(any(feature = "oidc", feature = "oauth2"))]
 #[deprecated(note = "use `OAuthHttpClient` instead")]

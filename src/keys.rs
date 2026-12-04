@@ -1,6 +1,6 @@
 //! Access-token key resolution for resource servers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration as StdDuration;
 
@@ -16,8 +16,14 @@ use crate::AuthResult;
 use crate::clock::{Clock, SystemClock};
 use crate::errors::AuthError;
 
-/// Minimum HS256 secret length in bytes, enforced on every HS256 path.
+/// Minimum HS256 secret length in bytes (256 bits), enforced on every HS256 path.
 pub(crate) const MIN_HS256_SECRET_BYTES: usize = 32;
+
+/// Minimum HS384 secret length in bytes (384 bits), enforced on every HS384 path.
+pub(crate) const MIN_HS384_SECRET_BYTES: usize = 48;
+
+/// Minimum HS512 secret length in bytes (512 bits), enforced on every HS512 path.
+pub(crate) const MIN_HS512_SECRET_BYTES: usize = 64;
 
 /// Minimum RSA modulus length in bits, enforced on signing and verification keys.
 pub(crate) const MIN_RSA_MODULUS_BITS: usize = 2048;
@@ -27,6 +33,26 @@ pub(crate) fn validate_hs256_secret(secret: &str) -> AuthResult<()> {
     if secret.len() < MIN_HS256_SECRET_BYTES {
         return Err(AuthError::InvalidConfiguration(
             "HS256 secret must be at least 32 bytes".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses an HS384 secret shorter than [`MIN_HS384_SECRET_BYTES`].
+pub(crate) fn validate_hs384_secret(secret: &str) -> AuthResult<()> {
+    if secret.len() < MIN_HS384_SECRET_BYTES {
+        return Err(AuthError::InvalidConfiguration(
+            "HS384 secret must be at least 48 bytes".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses an HS512 secret shorter than [`MIN_HS512_SECRET_BYTES`].
+pub(crate) fn validate_hs512_secret(secret: &str) -> AuthResult<()> {
+    if secret.len() < MIN_HS512_SECRET_BYTES {
+        return Err(AuthError::InvalidConfiguration(
+            "HS512 secret must be at least 64 bytes".to_string(),
         ));
     }
     Ok(())
@@ -185,15 +211,20 @@ impl AccessTokenKeyResolver for StaticRs256Key {
 /// its key type when `alg` is absent: RSA as RS256, EC P-256 as ES256, EC
 /// P-384 as ES384 and OKP Ed25519 as EdDSA. A key verifies only tokens whose
 /// header `alg` matches. Keys with `use` other than `sig` or with `key_ops`
-/// that do not include `verify` are skipped.
+/// that do not include `verify` are skipped. Keys using unrecognized future
+/// key types (such as RFC 9964 `kty: "AKP"` for ML-DSA) with an unrecognized or
+/// omitted `alg` are also skipped during transitional dual-key rollouts as long
+/// as at least one supported signing key remains; their `kid` still participates
+/// in non-empty, uniqueness, and multi-key identification checks.
 ///
 /// Parsing refuses symmetric (`oct`) keys, HMAC or encryption `alg` values,
-/// RSA keys smaller than 2048 bits, blank/whitespace or duplicate `kid`s and,
-/// in a document with more than one signing key, any key without a `kid`. A
-/// multi-key set resolves only by token `kid`, so it can hold the outgoing and
-/// incoming keys during a rotation overlap. A one-key set whose JWK has a `kid`
-/// requires tokens to carry that `kid`; a one-key set without a `kid` accepts
-/// only tokens without one.
+/// malformed or unsupported classical (`RSA`, `EC`, `OKP`) keys, RSA keys
+/// smaller than 2048 bits, blank/whitespace or duplicate `kid`s, documents with
+/// zero supported signing keys and, in a document with more than one signing
+/// key, any key without a `kid`. A multi-key set resolves only by token `kid`,
+/// so it can hold the outgoing and incoming keys during a rotation overlap. A
+/// one-key set whose JWK has a `kid` requires tokens to carry that `kid`; a
+/// one-key set without a `kid` accepts only tokens without one.
 #[derive(Clone)]
 pub struct StaticJwksKeySet {
     keys_by_kid: HashMap<String, (Algorithm, Arc<DecodingKey>)>,
@@ -228,34 +259,52 @@ impl StaticJwksKeySet {
             return Err(invalid("JWKS document contains no signing keys"));
         }
 
+        let mut seen_kids = HashSet::with_capacity(signing_keys.len());
         let mut keys_by_kid = HashMap::new();
         let mut unnamed_key = None;
         for jwk in &signing_keys {
+            // Enforce key-id rules across every signing key, including skipped
+            // future key types (such as RFC 9964 `kty: "AKP"`), so an
+            // unsupported key cannot collide on `kid` with a supported key or
+            // weaken multi-key identification rules.
+            let kid = match jwk.common.key_id.as_deref() {
+                Some(kid) if kid.trim().is_empty() => {
+                    return Err(invalid("JWKS key id must not be empty"));
+                }
+                Some(kid) => {
+                    if !seen_kids.insert(kid.to_string()) {
+                        return Err(invalid("JWKS document contains a duplicate key id"));
+                    }
+                    Some(kid)
+                }
+                None if signing_keys.len() == 1 => None,
+                None => {
+                    return Err(invalid(
+                        "every key in a multi-key JWKS document requires a key id",
+                    ));
+                }
+            };
+
+            if is_skippable_unknown_key_type(jwk)? {
+                continue;
+            }
+
             let algorithm = jwk_algorithm(jwk)?;
             if let AlgorithmParameters::RSA(rsa) = &jwk.algorithm {
                 validate_rsa_modulus_b64(&rsa.n)?;
             }
             let key =
                 Arc::new(DecodingKey::from_jwk(jwk).map_err(|_| invalid("unsupported JWKS key"))?);
-            match jwk.common.key_id.as_deref() {
-                Some(kid) if kid.trim().is_empty() => {
-                    return Err(invalid("JWKS key id must not be empty"));
-                }
+            match kid {
                 Some(kid) => {
-                    if keys_by_kid
-                        .insert(kid.to_string(), (algorithm, key))
-                        .is_some()
-                    {
-                        return Err(invalid("JWKS document contains a duplicate key id"));
-                    }
+                    keys_by_kid.insert(kid.to_string(), (algorithm, key));
                 }
-                None if signing_keys.len() == 1 => unnamed_key = Some((algorithm, key)),
-                None => {
-                    return Err(invalid(
-                        "every key in a multi-key JWKS document requires a key id",
-                    ));
-                }
+                None => unnamed_key = Some((algorithm, key)),
             }
+        }
+
+        if keys_by_kid.is_empty() && unnamed_key.is_none() {
+            return Err(invalid("JWKS document contains no supported signing keys"));
         }
 
         Ok(Self {
@@ -294,6 +343,41 @@ impl StaticJwksKeySet {
             }
         }
         algorithms
+    }
+}
+
+/// Returns `Ok(true)` when `jwk` uses an unrecognized future key type (such as
+/// RFC 9964 `kty: "AKP"` for ML-DSA) that should be skipped during transitional
+/// dual-key rollouts.
+///
+/// Because `jsonwebtoken::jwk::AlgorithmParameters` is `#[serde(untagged)]`,
+/// malformed classical/symmetric keys (`kty` in `RSA`, `EC`, `OKP`, `oct`) and
+/// unsupported curves on `EC`/`OKP` also deserialize into `Other`. Those fail
+/// closed here rather than being silently skipped, as does any unknown `kty`
+/// declaring a known classical, HMAC, or encryption `alg`.
+fn is_skippable_unknown_key_type(jwk: &Jwk) -> AuthResult<bool> {
+    let AlgorithmParameters::Other(other) = &jwk.algorithm else {
+        return Ok(false);
+    };
+    let invalid = || AuthError::InvalidConfiguration("unsupported JWKS key".to_string());
+    let Some(kty) = other
+        .fields
+        .get("kty")
+        .and_then(serde_json::Value::as_str)
+        .filter(|kty| !kty.trim().is_empty())
+    else {
+        return Err(invalid());
+    };
+    if kty.eq_ignore_ascii_case("rsa")
+        || kty.eq_ignore_ascii_case("ec")
+        || kty.eq_ignore_ascii_case("okp")
+        || kty.eq_ignore_ascii_case("oct")
+    {
+        return Err(invalid());
+    }
+    match jwk.common.key_algorithm {
+        None | Some(KeyAlgorithm::UNKNOWN_ALGORITHM) => Ok(true),
+        Some(_) => Err(invalid()),
     }
 }
 
@@ -420,6 +504,116 @@ impl AccessTokenKeyResolver for StaticHs256Key {
 
     fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
         Some(vec![Algorithm::HS256])
+    }
+}
+
+/// Static HS384 secret resolver. Requires explicit HMAC enablement by the host.
+#[derive(Clone)]
+pub struct StaticHs384Key {
+    decoding_key: Arc<DecodingKey>,
+    kid: Option<String>,
+}
+
+impl StaticHs384Key {
+    /// Creates an HS384 resolver from a secret of at least 48 bytes (384 bits).
+    ///
+    /// An `AccessTokenValidator` uses it only with `accept_hmac(true)` (or
+    /// `accept_hs256(true)`).
+    pub fn from_secret(secret: &str, kid: Option<String>) -> AuthResult<Self> {
+        validate_optional_kid(kid.as_deref())?;
+        validate_hs384_secret(secret)?;
+        let decoding_key = DecodingKey::from_secret(secret.as_bytes())
+            .map_err(|_| AuthError::InvalidConfiguration("invalid HS384 secret".to_string()))?;
+        Ok(Self {
+            decoding_key: Arc::new(decoding_key),
+            kid,
+        })
+    }
+}
+
+impl std::fmt::Debug for StaticHs384Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticHs384Key")
+            .field("kid", &self.kid)
+            .field("decoding_key", &"[redacted]")
+            .finish()
+    }
+}
+
+impl AccessTokenKeyResolver for StaticHs384Key {
+    fn resolve(&self, kid: Option<&str>) -> AuthResult<ResolvedKey> {
+        if let (Some(expected), Some(actual)) = (self.kid.as_deref(), kid)
+            && expected != actual
+        {
+            return Err(AuthError::InvalidAccessToken);
+        }
+        if self.kid.is_some() && kid.is_none() {
+            return Err(AuthError::InvalidAccessToken);
+        }
+        Ok(ResolvedKey {
+            decoding_key: Arc::clone(&self.decoding_key),
+            algorithm: Algorithm::HS384,
+            kid: self.kid.clone(),
+        })
+    }
+
+    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
+        Some(vec![Algorithm::HS384])
+    }
+}
+
+/// Static HS512 secret resolver. Requires explicit HMAC enablement by the host.
+#[derive(Clone)]
+pub struct StaticHs512Key {
+    decoding_key: Arc<DecodingKey>,
+    kid: Option<String>,
+}
+
+impl StaticHs512Key {
+    /// Creates an HS512 resolver from a secret of at least 64 bytes (512 bits).
+    ///
+    /// An `AccessTokenValidator` uses it only with `accept_hmac(true)` (or
+    /// `accept_hs256(true)`).
+    pub fn from_secret(secret: &str, kid: Option<String>) -> AuthResult<Self> {
+        validate_optional_kid(kid.as_deref())?;
+        validate_hs512_secret(secret)?;
+        let decoding_key = DecodingKey::from_secret(secret.as_bytes())
+            .map_err(|_| AuthError::InvalidConfiguration("invalid HS512 secret".to_string()))?;
+        Ok(Self {
+            decoding_key: Arc::new(decoding_key),
+            kid,
+        })
+    }
+}
+
+impl std::fmt::Debug for StaticHs512Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticHs512Key")
+            .field("kid", &self.kid)
+            .field("decoding_key", &"[redacted]")
+            .finish()
+    }
+}
+
+impl AccessTokenKeyResolver for StaticHs512Key {
+    fn resolve(&self, kid: Option<&str>) -> AuthResult<ResolvedKey> {
+        if let (Some(expected), Some(actual)) = (self.kid.as_deref(), kid)
+            && expected != actual
+        {
+            return Err(AuthError::InvalidAccessToken);
+        }
+        if self.kid.is_some() && kid.is_none() {
+            return Err(AuthError::InvalidAccessToken);
+        }
+        Ok(ResolvedKey {
+            decoding_key: Arc::clone(&self.decoding_key),
+            algorithm: Algorithm::HS512,
+            kid: self.kid.clone(),
+        })
+    }
+
+    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
+        Some(vec![Algorithm::HS512])
     }
 }
 

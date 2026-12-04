@@ -25,11 +25,10 @@ fn rfc_secret() -> String {
 }
 
 fn rfc_options() -> TotpOptions {
-    TotpOptions {
-        digits: 8,
-        period_seconds: 30,
-        allowed_skew: 0,
-    }
+    TotpOptions::new()
+        .with_digits(8)
+        .with_period_seconds(30)
+        .with_allowed_skew(0)
 }
 
 fn rfc_now() -> OffsetDateTime {
