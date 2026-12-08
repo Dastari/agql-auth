@@ -15,7 +15,7 @@ dependencies = [
  "argon2",
  "async-graphql",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "data-encoding",
  "futures-channel",
  "getrandom",
