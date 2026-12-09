@@ -10,11 +10,11 @@ fn now() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp()).unwrap()
 }
 
-fn assured_user(methods: &[&str], context: Option<&str>) -> AuthUser {
+fn assured_user_with(methods: &[&str], acr: Option<&str>, context: Option<&str>) -> AuthUser {
     let assurance = SessionAssurance::new(
         now(),
         methods.iter().copied(),
-        Some("urn:example:loa:2".to_string()),
+        acr.map(str::to_string),
         context.map(str::to_string),
         MfaAcceptance::Satisfied,
     )
@@ -33,6 +33,10 @@ fn assured_user(methods: &[&str], context: Option<&str>) -> AuthUser {
             ..AccessTokenMetadata::default()
         },
     }
+}
+
+fn assured_user(methods: &[&str], context: Option<&str>) -> AuthUser {
+    assured_user_with(methods, Some("urn:example:loa:2"), context)
 }
 
 fn open_policy() -> RecentMfaPolicy {
@@ -55,13 +59,27 @@ fn denial(policy: &RecentMfaPolicy, user: &AuthUser) -> Option<AssuranceDenialCo
 }
 
 #[test]
-fn accepted_mfa_without_any_method_never_satisfies_a_policy() {
-    let user = assured_user(&[], None);
+fn accepted_mfa_without_any_evidence_never_satisfies_a_policy() {
+    let completely_empty = assured_user_with(&[], None, None);
     assert_eq!(
-        denial(&open_policy(), &user),
+        denial(&open_policy(), &completely_empty),
         Some(AssuranceDenialCode::AssuranceMethodNotAllowed)
     );
     assert_eq!(denial(&open_policy(), &assured_user(&["otp"], None)), None);
+    assert_eq!(
+        denial(
+            &open_policy(),
+            &assured_user_with(&[], Some("urn:example:loa:2"), None)
+        ),
+        None
+    );
+    assert_eq!(
+        denial(
+            &open_policy(),
+            &assured_user_with(&[], None, Some("provider/acrs/c1"))
+        ),
+        None
+    );
 }
 
 #[test]
@@ -99,7 +117,7 @@ impl RefreshGrantAuthority for CurrentGrant {
 }
 
 #[tokio::test]
-async fn step_up_with_no_methods_is_refused_without_rotating() {
+async fn step_up_with_no_evidence_is_refused_without_rotating() {
     let refresh_store = MemoryRefreshTokenStore::default();
     let users = MemoryUserStore::default();
     let auth = test_auth_service(users.clone(), refresh_store.clone())
@@ -112,15 +130,53 @@ async fn step_up_with_no_methods_is_refused_without_rotating() {
         )
         .await
         .unwrap();
-    for methods in [vec![], vec!["  ".to_string()]] {
+    let invalid_step_ups = [
+        StepUpAuthentication {
+            methods: vec![],
+            acr: None,
+            context: None,
+        },
+        StepUpAuthentication {
+            methods: vec!["  ".to_string()],
+            acr: None,
+            context: None,
+        },
+        StepUpAuthentication {
+            methods: vec![],
+            acr: Some("  ".to_string()),
+            context: None,
+        },
+        StepUpAuthentication {
+            methods: vec![],
+            acr: Some(String::new()),
+            context: None,
+        },
+        StepUpAuthentication {
+            methods: vec![],
+            acr: None,
+            context: Some("  ".to_string()),
+        },
+        StepUpAuthentication {
+            methods: vec![],
+            acr: None,
+            context: Some(String::new()),
+        },
+        StepUpAuthentication {
+            methods: vec![],
+            acr: Some("  ".to_string()),
+            context: Some("provider/acrs/c1".to_string()),
+        },
+        StepUpAuthentication {
+            methods: vec![],
+            acr: Some("urn:mace:incommon:iap:silver".to_string()),
+            context: Some("  ".to_string()),
+        },
+    ];
+    for step_up in invalid_step_ups {
         let error = auth
             .step_up_session(
                 &session.refresh_token,
-                StepUpAuthentication {
-                    methods,
-                    acr: None,
-                    context: None,
-                },
+                step_up,
                 metadata(),
                 &FixedClock::new(now()),
             )
@@ -135,6 +191,364 @@ async fn step_up_with_no_methods_is_refused_without_rotating() {
     auth.refresh(&session.refresh_token, metadata())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn context_backed_mfa_without_amr_works_end_to_end() {
+    let refresh_store = MemoryRefreshTokenStore::default();
+    let users = MemoryUserStore::default();
+    let auth = test_auth_service(users.clone(), refresh_store)
+        .with_refresh_grant_authority(Arc::new(CurrentGrant));
+    users.insert(stored_user(&auth, "user-1", "user@example.test", "pw-123"));
+
+    let auth_time = now();
+    let clock = FixedClock::new(auth_time);
+    let assurance = SessionAssurance::new(
+        auth_time,
+        Vec::<String>::new(),
+        None,
+        Some("provider/acrs/c1".to_string()),
+        MfaAcceptance::Satisfied,
+    )
+    .unwrap();
+    let session =
+        SessionContext::for_auth_method(AuthMethod::Oidc).with_assurance(assurance.clone());
+
+    let issued = auth
+        .issue_session(
+            SessionIssueRequest::for_session_context("user-1", session)
+                .with_roles(["member"])
+                .with_scopes(["records.read"])
+                .with_client_metadata(metadata()),
+        )
+        .await
+        .unwrap();
+
+    let decoded = auth
+        .authenticate_access_token(&issued.access_token)
+        .unwrap();
+    assert_eq!(decoded.token_claims.amr, Some(Vec::new()));
+    assert_eq!(decoded.token_claims.acr, None);
+    assert_eq!(decoded.verified_assurance(), Some(&assurance));
+    assert!(SessionAssuranceStatus::from_user(Some(&decoded)).mfa_satisfied);
+
+    // Passes open policy and matching required_context.
+    assert_eq!(open_policy().evaluate(&decoded, &clock), Ok(()));
+    let mut matching_ctx = open_policy();
+    matching_ctx.required_context = Some("provider/acrs/c1".to_string());
+    assert_eq!(matching_ctx.evaluate(&decoded, &clock), Ok(()));
+
+    // Fails mismatched required_context, non-empty allowed_amr with All, non-empty required_amr, and non-empty allowed_acr.
+    let mut wrong_ctx = open_policy();
+    wrong_ctx.required_context = Some("provider/acrs/c2".to_string());
+    assert_eq!(
+        wrong_ctx.evaluate(&decoded, &clock).unwrap_err().code(),
+        AssuranceDenialCode::AssuranceMethodNotAllowed
+    );
+
+    let mut amr_all = open_policy();
+    amr_all.allowed_amr = vec!["otp".to_string()];
+    amr_all.match_mode = AssuranceMatchMode::All;
+    assert_eq!(
+        amr_all.evaluate(&decoded, &clock).unwrap_err().code(),
+        AssuranceDenialCode::AssuranceMethodNotAllowed
+    );
+
+    let mut req_amr = open_policy();
+    req_amr.required_amr = vec!["otp".to_string()];
+    assert_eq!(
+        req_amr.evaluate(&decoded, &clock).unwrap_err().code(),
+        AssuranceDenialCode::AssuranceMethodNotAllowed
+    );
+
+    let mut req_acr = open_policy();
+    req_acr.allowed_acr = vec!["urn:mace:incommon:iap:silver".to_string()];
+    assert_eq!(
+        req_acr.evaluate(&decoded, &clock).unwrap_err().code(),
+        AssuranceDenialCode::AssuranceMethodNotAllowed
+    );
+
+    // Claim parity is still enforced: stripping amr from token claims fails closed.
+    let mut missing_amr_claim = decoded.clone();
+    missing_amr_claim.token_claims.amr = None;
+    assert_eq!(missing_amr_claim.verified_assurance(), None);
+    assert_eq!(
+        open_policy()
+            .evaluate(&missing_amr_claim, &clock)
+            .unwrap_err()
+            .code(),
+        AssuranceDenialCode::AssuranceRequired
+    );
+}
+
+#[tokio::test]
+async fn acr_backed_mfa_without_amr_works_end_to_end() {
+    let refresh_store = MemoryRefreshTokenStore::default();
+    let users = MemoryUserStore::default();
+    let auth = test_auth_service(users.clone(), refresh_store)
+        .with_refresh_grant_authority(Arc::new(CurrentGrant));
+    users.insert(stored_user(&auth, "user-1", "user@example.test", "pw-123"));
+
+    let auth_time = now();
+    let clock = FixedClock::new(auth_time);
+    let acr = "urn:mace:incommon:iap:silver";
+    let assurance = SessionAssurance::new(
+        auth_time,
+        Vec::<String>::new(),
+        Some(acr.to_string()),
+        None,
+        MfaAcceptance::Satisfied,
+    )
+    .unwrap();
+    let session =
+        SessionContext::for_auth_method(AuthMethod::Oidc).with_assurance(assurance.clone());
+
+    let issued = auth
+        .issue_session(
+            SessionIssueRequest::for_session_context("user-1", session)
+                .with_roles(["member"])
+                .with_scopes(["records.read"])
+                .with_client_metadata(metadata()),
+        )
+        .await
+        .unwrap();
+
+    let decoded = auth
+        .authenticate_access_token(&issued.access_token)
+        .unwrap();
+    assert_eq!(decoded.token_claims.amr, Some(Vec::new()));
+    assert_eq!(decoded.token_claims.acr.as_deref(), Some(acr));
+    assert_eq!(decoded.verified_assurance(), Some(&assurance));
+    assert!(SessionAssuranceStatus::from_user(Some(&decoded)).mfa_satisfied);
+
+    // Passes open policy, matching allowed_acr, and Any with allowed_amr + matching allowed_acr.
+    assert_eq!(open_policy().evaluate(&decoded, &clock), Ok(()));
+
+    let mut matching_acr = open_policy();
+    matching_acr.allowed_acr = vec![acr.to_string()];
+    assert_eq!(matching_acr.evaluate(&decoded, &clock), Ok(()));
+
+    let mut any_amr_or_acr = open_policy();
+    any_amr_or_acr.allowed_amr = vec!["otp".to_string()];
+    any_amr_or_acr.allowed_acr = vec![acr.to_string()];
+    any_amr_or_acr.match_mode = AssuranceMatchMode::Any;
+    assert_eq!(any_amr_or_acr.evaluate(&decoded, &clock), Ok(()));
+
+    // Fails mismatched allowed_acr, All with allowed_amr, and required_amr even with Any.
+    let mut wrong_acr = open_policy();
+    wrong_acr.allowed_acr = vec!["urn:mace:incommon:iap:bronze".to_string()];
+    assert_eq!(
+        wrong_acr.evaluate(&decoded, &clock).unwrap_err().code(),
+        AssuranceDenialCode::AssuranceMethodNotAllowed
+    );
+
+    let mut all_amr_and_acr = open_policy();
+    all_amr_and_acr.allowed_amr = vec!["otp".to_string()];
+    all_amr_and_acr.allowed_acr = vec![acr.to_string()];
+    all_amr_and_acr.match_mode = AssuranceMatchMode::All;
+    assert_eq!(
+        all_amr_and_acr
+            .evaluate(&decoded, &clock)
+            .unwrap_err()
+            .code(),
+        AssuranceDenialCode::AssuranceMethodNotAllowed
+    );
+
+    let mut any_with_required_amr = any_amr_or_acr;
+    any_with_required_amr.required_amr = vec!["otp".to_string()];
+    assert_eq!(
+        any_with_required_amr
+            .evaluate(&decoded, &clock)
+            .unwrap_err()
+            .code(),
+        AssuranceDenialCode::AssuranceMethodNotAllowed
+    );
+}
+
+#[tokio::test]
+async fn step_up_session_accepts_acr_only_and_context_only_evidence_without_amr() {
+    let refresh_store = MemoryRefreshTokenStore::default();
+    let users = MemoryUserStore::default();
+    let auth = test_auth_service(users.clone(), refresh_store.clone())
+        .with_refresh_grant_authority(Arc::new(CurrentGrant));
+    users.insert(stored_user(&auth, "user-1", "user@example.test", "pw-123"));
+
+    let step_time = now();
+    let clock = FixedClock::new(step_time);
+
+    // 1. Context-only step-up (e.g., Entra ID / provider `acrs` mapped into assurance context).
+    let session_ctx = auth
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Oidc)
+                .with_roles(["member"])
+                .with_scopes(["records.read"])
+                .with_client_metadata(metadata()),
+        )
+        .await
+        .unwrap();
+    let stepped_ctx = auth
+        .step_up_session(
+            &session_ctx.refresh_token,
+            StepUpAuthentication {
+                methods: vec![],
+                acr: None,
+                context: Some("provider/acrs/c1".to_string()),
+            },
+            metadata(),
+            &clock,
+        )
+        .await
+        .unwrap();
+    let decoded_ctx = auth
+        .authenticate_access_token(&stepped_ctx.access_token)
+        .unwrap();
+    assert_eq!(decoded_ctx.token_claims.amr, Some(Vec::new()));
+    assert_eq!(decoded_ctx.token_claims.acr, None);
+    let verified_ctx = decoded_ctx
+        .verified_assurance()
+        .expect("context-only step-up must satisfy verified_assurance");
+    assert!(verified_ctx.methods.is_empty());
+    assert_eq!(verified_ctx.context.as_deref(), Some("provider/acrs/c1"));
+    assert_eq!(open_policy().evaluate(&decoded_ctx, &clock), Ok(()));
+    let mut ctx_policy = open_policy();
+    ctx_policy.required_context = Some("provider/acrs/c1".to_string());
+    assert_eq!(ctx_policy.evaluate(&decoded_ctx, &clock), Ok(()));
+
+    // 2. ACR-only step-up (standard OIDC `acr` without `amr`).
+    let session_acr = auth
+        .issue_session(
+            SessionIssueRequest::new("user-1", AuthMethod::Oidc)
+                .with_roles(["member"])
+                .with_scopes(["records.read"])
+                .with_client_metadata(metadata()),
+        )
+        .await
+        .unwrap();
+    let acr = "urn:mace:incommon:iap:silver";
+    let stepped_acr = auth
+        .step_up_session(
+            &session_acr.refresh_token,
+            StepUpAuthentication {
+                methods: vec![],
+                acr: Some(acr.to_string()),
+                context: None,
+            },
+            metadata(),
+            &clock,
+        )
+        .await
+        .unwrap();
+    let decoded_acr = auth
+        .authenticate_access_token(&stepped_acr.access_token)
+        .unwrap();
+    assert_eq!(decoded_acr.token_claims.amr, Some(Vec::new()));
+    assert_eq!(decoded_acr.token_claims.acr.as_deref(), Some(acr));
+    let verified_acr = decoded_acr
+        .verified_assurance()
+        .expect("ACR-only step-up must satisfy verified_assurance");
+    assert!(verified_acr.methods.is_empty());
+    assert_eq!(verified_acr.acr.as_deref(), Some(acr));
+    assert_eq!(open_policy().evaluate(&decoded_acr, &clock), Ok(()));
+    let mut acr_policy = open_policy();
+    acr_policy.allowed_acr = vec![acr.to_string()];
+    assert_eq!(acr_policy.evaluate(&decoded_acr, &clock), Ok(()));
+    assert_eq!(*refresh_store.rotations.lock().unwrap(), 2);
+}
+
+struct StaticParentResolver(AuthUser);
+
+#[async_trait]
+impl CurrentPrincipalResolver for StaticParentResolver {
+    async fn resolve(
+        &self,
+        reference: &PrincipalReference,
+    ) -> crate::AuthResult<ResolvedPrincipal> {
+        ResolvedPrincipal::new(
+            reference.clone(),
+            AuthPrincipal::from(self.0.clone()),
+            now(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn delegation_ceiling_and_revalidation_preserve_acr_and_context_only_assurance() {
+    let auth_time = now();
+    let expires_at = auth_time + Duration::minutes(10);
+    let clock = FixedClock::new(auth_time);
+    let session_id = uuid::Uuid::new_v4();
+
+    for (acr, context) in [
+        (Some("urn:mace:incommon:iap:silver"), None),
+        (None, Some("provider/acrs/c1")),
+    ] {
+        let assurance = SessionAssurance::new(
+            auth_time,
+            Vec::<String>::new(),
+            acr.map(str::to_string),
+            context.map(str::to_string),
+            MfaAcceptance::Satisfied,
+        )
+        .unwrap();
+        let make_user = |grant_kind: AccessTokenGrantKind| AuthUser {
+            user_id: "user-1".to_string(),
+            session_id,
+            roles: vec!["member".to_string()],
+            scopes: vec!["records.read".to_string()],
+            session: SessionContext::for_auth_method(AuthMethod::Oidc)
+                .with_assurance(assurance.clone()),
+            token_claims: AccessTokenMetadata {
+                issuer: Some("https://auth.example.test".to_string()),
+                audience: Some("api".to_string()),
+                jti: Some("jti-1".to_string()),
+                session_family_id: Some("family-1".to_string()),
+                grant_kind: Some(grant_kind),
+                session_version: Some("v1".to_string()),
+                actor: (grant_kind == AccessTokenGrantKind::SessionBoundDelegation).then(|| {
+                    ActorIdentity {
+                        sub: "agent-1".to_string(),
+                        amr: Vec::new(),
+                    }
+                }),
+                auth_time: Some(assurance.auth_time()),
+                amr: Some(Vec::new()),
+                acr: assurance.acr.clone(),
+                resource_type: (grant_kind == AccessTokenGrantKind::SessionBoundDelegation)
+                    .then(|| "project".to_string()),
+                resource_id: (grant_kind == AccessTokenGrantKind::SessionBoundDelegation)
+                    .then(|| "proj-1".to_string()),
+                correlation_id: (grant_kind == AccessTokenGrantKind::SessionBoundDelegation)
+                    .then(|| "corr-1".to_string()),
+                operation: (grant_kind == AccessTokenGrantKind::SessionBoundDelegation)
+                    .then(|| ExactOperationBinding::new("Approve", "sha256:op")),
+                expires_at: Some(expires_at),
+                ..AccessTokenMetadata::default()
+            },
+        };
+
+        let parent = make_user(AccessTokenGrantKind::UserSession);
+        let delegated = make_user(AccessTokenGrantKind::SessionBoundDelegation);
+        let reference = AuthPrincipal::from(delegated.clone()).reference();
+        let ceiling = reference.grant_ceiling.as_ref().unwrap();
+        assert_eq!(ceiling.amr, Some(Vec::new()));
+        assert_eq!(ceiling.acr.as_deref(), acr);
+        assert_eq!(ceiling.assurance_context.as_deref(), context);
+        assert!(ceiling.mfa_satisfied);
+
+        let revalidated = revalidate_sensitive_principal(
+            &AuthPrincipal::from(delegated),
+            &StaticParentResolver(parent),
+            &AlwaysActiveTokenStatus,
+            auth_time,
+        )
+        .await
+        .unwrap();
+        let revalidated_user = revalidated.as_user().unwrap();
+        assert_eq!(revalidated_user.verified_assurance(), Some(&assurance));
+        assert_eq!(revalidated_user.token_claims.amr, Some(Vec::new()));
+        assert_eq!(revalidated_user.token_claims.acr.as_deref(), acr);
+        assert_eq!(open_policy().evaluate(revalidated_user, &clock), Ok(()));
+    }
 }
 
 #[test]

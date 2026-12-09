@@ -2,8 +2,39 @@
 
 ## 0.28.1
 
-Additive Phase 0 post-quantum crypto-agility release with zero new crate
-dependencies and zero breaking API changes (#91).
+Additive patch release combining Phase 0 post-quantum crypto-agility (#91),
+ACR/`context`-backed MFA assurance support without `amr` (#100), and RustSec
+dependency security updates with zero breaking API changes.
+
+### Fixed
+
+- **ACR- and `context`-backed MFA assurance & step-up without `amr` (#100):**
+  - Updated `RecentMfaPolicy` evaluation to accept host-accepted MFA assurance
+    when `methods` (`amr`) is empty as long as a validated `acr` or assurance
+    `context` is recorded (such as OIDC `acr`-only IdPs or Entra ID `acrs`
+    context-backed flows). Completely empty evidence (`methods: []`, `acr: None`,
+    `context: None`) continues to fail closed with
+    `AssuranceDenialCode::AssuranceMethodNotAllowed`, and `required_context`,
+    `required_amr`, `allowed_amr`, `allowed_acr`, `match_mode`, and token claim
+    parity (`auth_time`, `amr`, `acr`) remain strictly enforced.
+  - Updated `AuthService::step_up_session` to construct and validate
+    `SessionAssurance` before checking for non-empty evidence, accepting
+    ACR-only or `context`-only step-up events while still rejecting empty or
+    blank/whitespace-only `methods`, `acr`, or `context` values with
+    `AuthError::InvalidConfiguration` without rotating the refresh token.
+
+### Dependencies and security hygiene
+
+- Upgraded `serde_json` from `1.0.151` to `1.0.157` across the root and
+  GraphQL feature-graph test lockfiles, resolving `RUSTSEC-2026-0649`,
+  `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659` (supersedes #99).
+- Upgraded `serde`, `serde_core`, and `serde_derive` from yanked `1.0.229` to
+  `1.0.230`.
+- Upgraded direct `base64` dependency from `0.22` (`0.22.1`) to `0.23`
+  (`0.23.1`), unifying with `jsonwebtoken 12` (supersedes #98), and upgraded
+  `uuid` from `1.26.1` to `1.29.3` (supersedes #97).
+- Bumped `actions/cache` in `.github/workflows/ci.yml` from `v5` to `v6.1.0`
+  (supersedes #96).
 
 ### Interoperability
 

@@ -315,10 +315,11 @@ pub struct RefreshableTokenMetadata {
 }
 
 /// Input for a successful, host-verified step-up event.
+///
+/// At least one authentication method, ACR, or assurance context is required.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepUpAuthentication {
-    /// Authentication methods used by the successful step-up. At least one is
-    /// required.
+    /// Authentication methods used by the successful step-up.
     pub methods: Vec<String>,
     /// Host-accepted ACR for the step-up.
     pub acr: Option<String>,
@@ -534,7 +535,8 @@ impl std::error::Error for AssuranceDenial {}
 
 /// Opt-in resource policy requiring current host-accepted MFA assurance.
 ///
-/// Accepted MFA that records no authentication method never satisfies it.
+/// Accepted MFA that records no authentication method, ACR, or assurance
+/// context never satisfies it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentMfaPolicy {
     /// Maximum authentication age (inclusive).
@@ -705,10 +707,10 @@ impl RecentMfaPolicy {
                 "host MFA acceptance is unsatisfied",
             ));
         }
-        if assurance.methods.is_empty() {
+        if assurance.methods.is_empty() && assurance.acr.is_none() && assurance.context.is_none() {
             return Err(AssuranceDenial::new(
                 AssuranceDenialCode::AssuranceMethodNotAllowed,
-                "accepted MFA records no authentication method",
+                "accepted MFA records no authentication method, ACR, or assurance context",
             ));
         }
         if self

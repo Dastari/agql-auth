@@ -9,6 +9,14 @@ resolves it.
 
 None. `.cargo/audit.toml` currently ignores zero advisories (`ignore = []`).
 
+## Resolved in 0.28.1
+
+| Advisory | Crate | Resolution |
+|---|---|---|
+| RUSTSEC-2026-0649 | serde_json 1.0.151 | Upgraded `serde_json` to `1.0.157` (and moved `serde`/`serde_core`/`serde_derive` off yanked `1.0.229` to `1.0.230`). |
+| RUSTSEC-2026-0650 | serde_json 1.0.151 | Upgraded `serde_json` to `1.0.157`. |
+| RUSTSEC-2026-0659 | serde_json 1.0.151 | Upgraded `serde_json` to `1.0.157`. |
+
 ## Resolved in 0.28.0
 
 | Advisory | Crate | Resolution |
