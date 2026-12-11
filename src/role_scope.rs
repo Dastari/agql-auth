@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use jsonwebtoken::{Validation, decode, decode_header};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -300,7 +299,7 @@ impl SignedRoleScopeCatalogue {
             return invalid("catalogue verification requires non-empty issuer and audience");
         }
 
-        let header = decode_header(&self.signature).map_err(|_| {
+        let header = crate::jws::decode_header(&self.signature).map_err(|_| {
             RoleScopeCatalogueError::Invalid("catalogue signature header is invalid")
         })?;
         let resolved = resolver.resolve(header.kid.as_deref()).map_err(|_| {
@@ -308,7 +307,7 @@ impl SignedRoleScopeCatalogue {
                 "catalogue verification key is unavailable or rejected",
             )
         })?;
-        if resolved.algorithm != header.alg {
+        if resolved.algorithm != header.alg || !resolved.key.supports(resolved.algorithm) {
             return invalid("catalogue signature algorithm does not match resolved key");
         }
         if let Some(expected_kid) = resolved.kid.as_deref()
@@ -317,25 +316,24 @@ impl SignedRoleScopeCatalogue {
             return invalid("catalogue signature key id does not match resolved key");
         }
 
-        let mut validation = Validation::new(resolved.algorithm);
-        validation.algorithms = vec![resolved.algorithm];
-        validation.set_issuer(&[expected_issuer]);
-        validation.set_audience(&[expected_audience]);
+        let mut validation = crate::jws::JwtValidation::new(resolved.algorithm);
+        let policy = &mut validation.claims;
+        policy.set_issuer(&[expected_issuer]);
+        policy.set_audience(&[expected_audience]);
         // Validate iat/exp deterministically against `now` and `options` below.
-        validation.validate_exp = false;
-        validation.validate_nbf = false;
-        validation.required_spec_claims.clear();
-        validation
+        policy.validate_exp = false;
+        policy.validate_nbf = false;
+        policy.required_spec_claims.clear();
+        policy
             .required_spec_claims
             .extend(["exp", "iat", "iss", "aud"].into_iter().map(str::to_string));
 
-        let token_data = decode::<RoleScopeCatalogueClaims>(
+        let claims = crate::jws::decode::<RoleScopeCatalogueClaims>(
             &self.signature,
-            &resolved.decoding_key,
+            &resolved.key,
             &validation,
         )
         .map_err(|_| RoleScopeCatalogueError::Invalid("catalogue signature verification failed"))?;
-        let claims = token_data.claims;
 
         let expires_at = OffsetDateTime::from_unix_timestamp(claims.exp).map_err(|_| {
             RoleScopeCatalogueError::Invalid("catalogue signature expiry is out of range")

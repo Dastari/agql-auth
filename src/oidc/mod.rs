@@ -6,7 +6,6 @@ mod jwks;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use jsonwebtoken::Algorithm;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
@@ -124,7 +123,7 @@ impl<U, R> fmt::Debug for OidcLoginCallbackContext<'_, U, R> {
 #[derive(Clone)]
 pub struct OidcProvider {
     config: OidcProviderConfig,
-    allowed_id_token_algs: Vec<Algorithm>,
+    allowed_id_token_algs: Vec<crate::JwsAlgorithm>,
     http_client: Arc<dyn OAuthHttpClient>,
     discovery_cache: Arc<Mutex<Option<CachedDiscovery>>>,
     jwks_cache: Arc<Mutex<Option<Arc<CachedJwks>>>>,

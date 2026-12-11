@@ -73,7 +73,7 @@ fn signing_configs_require_drop_and_zeroize_secret_material() {
     hs256.jwt_signing.zeroize_secrets();
     match &hs256.jwt_signing {
         JwtSigningConfig::Hs256 { secret } => assert!(secret.is_empty()),
-        JwtSigningConfig::Rs256 { .. } => panic!("expected HS256 signing config"),
+        _ => panic!("expected HS256 signing config"),
     }
 
     let mut rs256 = AuthConfig::with_rs256_pem(RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A, "auth-key-1");
@@ -88,7 +88,7 @@ fn signing_configs_require_drop_and_zeroize_secret_material() {
             assert_eq!(public_key_pem, RSA_PUBLIC_KEY_A);
             assert_eq!(key_id, "auth-key-1");
         }
-        JwtSigningConfig::Hs256 { .. } => panic!("expected RS256 signing config"),
+        _ => panic!("expected RS256 signing config"),
     }
 }
 
@@ -105,7 +105,7 @@ async fn auth_service_scrubs_raw_signing_secrets_after_constructing_keys() {
             secret.is_empty(),
             "HS256 secret must be scrubbed from AuthService::config"
         ),
-        JwtSigningConfig::Rs256 { .. } => panic!("expected HS256"),
+        _ => panic!("expected HS256"),
     }
     let hs_payload = hs256_service
         .issue_session(
@@ -137,7 +137,7 @@ async fn auth_service_scrubs_raw_signing_secrets_after_constructing_keys() {
             assert_eq!(public_key_pem, RSA_PUBLIC_KEY_A);
             assert_eq!(key_id, "auth-key-1");
         }
-        JwtSigningConfig::Hs256 { .. } => panic!("expected RS256"),
+        _ => panic!("expected RS256"),
     }
     let rs_payload = rs256_service
         .issue_session(

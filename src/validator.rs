@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 #[cfg(feature = "graphql")]
 use async_graphql::{Data, Request};
-use jsonwebtoken::{Algorithm, Validation, decode_header};
 #[cfg(feature = "graphql")]
 use serde_json::Value as JsonValue;
 use zeroize::Zeroizing;
@@ -10,9 +9,10 @@ use zeroize::Zeroizing;
 use crate::claims::{ClaimRequirements, PresentedConfirmation};
 use crate::clock::{Clock, SystemClock};
 use crate::config::LegacyScopeClaims;
+use crate::jws::{JwsAlgorithm, JwsHeader, JwtValidation, decode_header};
 use crate::keys::{
     AccessTokenKeyResolver, StaticHs256Key, StaticHs384Key, StaticHs512Key, StaticJwksKeySet,
-    StaticRs256Key, is_hmac, validate_hs256_secret, validate_hs384_secret, validate_hs512_secret,
+    StaticRs256Key, validate_hs256_secret, validate_hs384_secret, validate_hs512_secret,
 };
 #[cfg(feature = "graphql")]
 use crate::scope_match::AuthRuntime;
@@ -34,7 +34,7 @@ const DEFAULT_MAX_LEEWAY_SECONDS: u64 = 300;
 pub struct AccessTokenValidator {
     issuer: String,
     leeway_seconds: u64,
-    validations: Vec<(Algorithm, Validation)>,
+    validations: Vec<JwtValidation>,
     purpose_policy: PurposePolicy,
     legacy_scope_claims: LegacyScopeClaims,
     claim_requirements: ClaimRequirements,
@@ -55,7 +55,7 @@ pub struct AccessTokenValidatorBuilder {
     key_material: Option<ValidatorKeyMaterial>,
     key_resolver: Option<Arc<dyn AccessTokenKeyResolver>>,
     accept_hs256: bool,
-    allowed_algorithms: Option<Vec<Algorithm>>,
+    allowed_algorithms: Option<Vec<JwsAlgorithm>>,
     purpose_policy: PurposePolicy,
     legacy_scope_claims: LegacyScopeClaims,
     claim_requirements: ClaimRequirements,
@@ -222,8 +222,12 @@ impl AccessTokenValidatorBuilder {
     /// Restricts accepted signature algorithms.
     ///
     /// Algorithms are never inferred solely from untrusted token headers without
-    /// comparison to this configured policy.
-    pub fn allowed_algorithms(mut self, algorithms: impl IntoIterator<Item = Algorithm>) -> Self {
+    /// comparison to this configured policy. ML-DSA algorithms are available
+    /// with the `pqc` feature.
+    pub fn allowed_algorithms(
+        mut self,
+        algorithms: impl IntoIterator<Item = JwsAlgorithm>,
+    ) -> Self {
         self.allowed_algorithms = Some(algorithms.into_iter().collect());
         self
     }
@@ -336,7 +340,7 @@ impl AccessTokenValidatorBuilder {
                 )
             })?,
         };
-        if !self.accept_hs256 && allowed_algorithms.iter().copied().any(is_hmac) {
+        if !self.accept_hs256 && allowed_algorithms.iter().any(|alg| alg.is_hmac()) {
             return Err(AuthError::InvalidConfiguration(
                 "HMAC algorithms must be enabled with accept_hs256(true)".to_string(),
             ));
@@ -346,12 +350,16 @@ impl AccessTokenValidatorBuilder {
         for algorithm in allowed_algorithms {
             if validations
                 .iter()
-                .any(|(existing, _): &(Algorithm, Validation)| *existing == algorithm)
+                .any(|existing: &JwtValidation| existing.algorithm == algorithm)
             {
                 continue;
             }
-            let validation = build_jwt_validation(algorithm, &issuer, &self.audiences, leeway);
-            validations.push((algorithm, validation));
+            validations.push(build_jwt_validation(
+                algorithm,
+                &issuer,
+                &self.audiences,
+                leeway,
+            ));
         }
 
         Ok(AccessTokenValidator {
@@ -425,7 +433,7 @@ impl AccessTokenValidator {
             self.leeway_seconds,
         );
         let decode_config = AccessTokenDecodeConfig {
-            decoding_key: &resolved.decoding_key,
+            key: &resolved.key,
             validation: &validation,
             leeway_seconds: self.leeway_seconds,
             purpose_policy: self.purpose_policy,
@@ -500,7 +508,7 @@ impl AccessTokenValidator {
     fn resolve_key_for_token(
         &self,
         token: &str,
-    ) -> AuthResult<(jsonwebtoken::Header, crate::keys::ResolvedKey)> {
+    ) -> AuthResult<(JwsHeader, crate::keys::ResolvedKey)> {
         let header = decode_header(token).map_err(|_| AuthError::InvalidAccessToken)?;
         if !self.algorithm_permitted(header.alg) {
             return Err(AuthError::InvalidAccessToken);
@@ -517,7 +525,10 @@ impl AccessTokenValidator {
         let resolved = self.key_resolver.resolve(header.kid.as_deref())?;
         // A key verifies only its own algorithm, and a resolver cannot hand out
         // an HMAC key unless HMAC was explicitly enabled.
-        if resolved.algorithm != header.alg || !self.algorithm_permitted(resolved.algorithm) {
+        if resolved.algorithm != header.alg
+            || !resolved.key.supports(resolved.algorithm)
+            || !self.algorithm_permitted(resolved.algorithm)
+        {
             return Err(AuthError::InvalidAccessToken);
         }
         Ok((header, resolved))
@@ -534,7 +545,7 @@ impl AccessTokenValidator {
             .ok_or(AuthError::InvalidAccessToken)?;
 
         let decode_config = AccessTokenDecodeConfig {
-            decoding_key: &resolved.decoding_key,
+            key: &resolved.key,
             validation,
             leeway_seconds: self.leeway_seconds,
             purpose_policy: self.purpose_policy,
@@ -657,16 +668,15 @@ impl AccessTokenValidator {
         self.authenticate(token, presented)
     }
 
-    fn validation_for_algorithm(&self, algorithm: Algorithm) -> Option<&Validation> {
+    fn validation_for_algorithm(&self, algorithm: JwsAlgorithm) -> Option<&JwtValidation> {
         self.validations
             .iter()
-            .find(|(alg, _)| *alg == algorithm)
-            .map(|(_, validation)| validation)
+            .find(|validation| validation.algorithm == algorithm)
     }
 
-    fn algorithm_permitted(&self, algorithm: Algorithm) -> bool {
+    fn algorithm_permitted(&self, algorithm: JwsAlgorithm) -> bool {
         self.validation_for_algorithm(algorithm).is_some()
-            && (self.accept_hs256 || !is_hmac(algorithm))
+            && (self.accept_hs256 || !algorithm.is_hmac())
     }
 }
 
@@ -694,7 +704,7 @@ fn required_non_empty(value: Option<String>, name: &str) -> AuthResult<String> {
 }
 
 struct BuiltKeyResolver {
-    default_algorithms: Option<Vec<Algorithm>>,
+    default_algorithms: Option<Vec<JwsAlgorithm>>,
     resolver: Arc<dyn AccessTokenKeyResolver>,
 }
 
@@ -723,7 +733,7 @@ fn build_key_resolver(
 
     if let Some(resolver) = key_resolver {
         if let Some(algorithms) = resolver.known_algorithms() {
-            if !accept_hs256 && algorithms.iter().copied().any(is_hmac) {
+            if !accept_hs256 && algorithms.iter().any(|alg| alg.is_hmac()) {
                 return Err(hmac_refused());
             }
             return Ok(BuiltKeyResolver {
@@ -736,7 +746,7 @@ fn build_key_resolver(
         // never guess a default algorithm if probing fails.
         match resolver.resolve(key_ids.first().map(String::as_str)) {
             Ok(key) => {
-                if is_hmac(key.algorithm) && !accept_hs256 {
+                if key.algorithm.is_hmac() && !accept_hs256 {
                     return Err(hmac_refused());
                 }
                 return Ok(BuiltKeyResolver {
@@ -764,7 +774,7 @@ fn build_key_resolver(
             let resolver = Arc::new(StaticRs256Key::from_pem(&public_key_pem, single_kid()?)?)
                 as Arc<dyn AccessTokenKeyResolver>;
             Ok(BuiltKeyResolver {
-                default_algorithms: Some(vec![Algorithm::RS256]),
+                default_algorithms: Some(vec![JwsAlgorithm::Rs256]),
                 resolver,
             })
         }
@@ -789,7 +799,7 @@ fn build_key_resolver(
             let resolver = Arc::new(StaticHs256Key::from_secret(&secret, single_kid()?)?)
                 as Arc<dyn AccessTokenKeyResolver>;
             Ok(BuiltKeyResolver {
-                default_algorithms: Some(vec![Algorithm::HS256]),
+                default_algorithms: Some(vec![JwsAlgorithm::Hs256]),
                 resolver,
             })
         }
@@ -801,7 +811,7 @@ fn build_key_resolver(
             let resolver = Arc::new(StaticHs384Key::from_secret(&secret, single_kid()?)?)
                 as Arc<dyn AccessTokenKeyResolver>;
             Ok(BuiltKeyResolver {
-                default_algorithms: Some(vec![Algorithm::HS384]),
+                default_algorithms: Some(vec![JwsAlgorithm::Hs384]),
                 resolver,
             })
         }
@@ -813,7 +823,7 @@ fn build_key_resolver(
             let resolver = Arc::new(StaticHs512Key::from_secret(&secret, single_kid()?)?)
                 as Arc<dyn AccessTokenKeyResolver>;
             Ok(BuiltKeyResolver {
-                default_algorithms: Some(vec![Algorithm::HS512]),
+                default_algorithms: Some(vec![JwsAlgorithm::Hs512]),
                 resolver,
             })
         }

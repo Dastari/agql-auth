@@ -41,7 +41,7 @@ and the [compilable current-authority boundary example](examples/current-authori
 
 ```toml
 [dependencies]
-agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.28.0" }
+agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.29.0" }
 ```
 
 Pin the immutable annotated release tag (`tag = "v<version>"`) and record the
@@ -50,13 +50,13 @@ matching commit from the release manifest (`v<version>.json`); see the
 
 ## Cargo features
 
-All optional features are enabled in `default` (`graphql`, `password`, `totp`, `oidc`, `oauth2`, `api-tokens`), so existing hosts keep the full batteries-included surface unchanged.
+All optional features except `pqc` are enabled in `default` (`graphql`, `password`, `totp`, `oidc`, `oauth2`, `api-tokens`), so existing hosts keep the full batteries-included surface unchanged. `pqc` is opt-in because its ML-DSA backend has not been independently audited.
 
 Minimal consumers such as stateless JWT resource servers can disable default features to compile only the core JWT validation, keys, claims, scopes, assurance, role-scope, decision, principal-reference, and token-status modules:
 
 ```toml
 [dependencies]
-agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.28.0", default-features = false }
+agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.29.0", default-features = false }
 ```
 
 | Feature | Enables | Optional dependencies |
@@ -67,6 +67,7 @@ agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.28.0",
 | `oidc` | OIDC discovery, JWKS caching, ID-token validation, Microsoft Entra ID helpers, `client_auth` | `percent-encoding` |
 | `oauth2` | OAuth 2.0 authorization-code + PKCE + userinfo providers without OIDC, `client_auth` | `percent-encoding` |
 | `api-tokens` | `ApiTokenService`, `ApiTokenStore`, `CombinedAuth` | none |
+| `pqc` (opt-in, not in `default`) | RFC 9964 ML-DSA (`ML-DSA-44`/`65`/`87`) JWT signing, JWKS `kty: "AKP"` export and verification; see [Post-quantum](docs/post-quantum.md) | `ml-dsa`, `pkcs8` |
 
 ## GraphQL features
 
@@ -249,7 +250,9 @@ async fn jwks(auth: &AuthService<AppUserStore, AppRefreshTokenStore>)
 }
 ```
 
-See [JWT signing and JWKS](docs/jwt-signing-and-jwks.md).
+With the `pqc` feature, `AuthConfig::from_jwt_signing(JwtSigningConfig::ml_dsa_from_private_jwk(&jwk)?)` signs with post-quantum RFC 9964 ML-DSA instead, and `jwks()` publishes a `kty: "AKP"` key. `JwtSigningConfig::Hs384`/`Hs512` are available for symmetric deployments.
+
+See [JWT signing and JWKS](docs/jwt-signing-and-jwks.md) and [Post-quantum](docs/post-quantum.md).
 
 Validate the same access tokens in a resource server without user or refresh
 stores:

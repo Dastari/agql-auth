@@ -50,6 +50,7 @@ class ReleaseTests(unittest.TestCase):
                 'oidc = ["dep:percent-encoding"]\n'
                 'oauth2 = ["dep:percent-encoding"]\n'
                 'api-tokens = []\n'
+                'pqc = ["dep:ml-dsa", "dep:pkcs8", "getrandom/sys_rng"]\n'
             )
         if graphql_dep is None:
             graphql_dep = (

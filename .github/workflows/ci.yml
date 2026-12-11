@@ -130,13 +130,18 @@ jobs:
           cargo clippy --locked --no-default-features --all-targets -- -D warnings
           cargo test --locked --no-default-features
           cargo doc --locked --no-default-features --no-deps
-          for feature in graphql password totp oidc oauth2 api-tokens; do
+          for feature in graphql password totp oidc oauth2 api-tokens pqc; do
             cargo clippy --locked --no-default-features --features "$feature" --all-targets -- -D warnings
             cargo test --locked --no-default-features --features "$feature"
           done
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           cargo doc --locked --no-deps
+          # `pqc` is opt-in, so the default lane does not cover it with the
+          # other features enabled.
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+          cargo test --locked --all-features
+          cargo doc --locked --all-features --no-deps
           cargo run --locked --example operation-assurance
           cargo run --locked --example password-login-rejection
           cargo run --locked --example current-authority

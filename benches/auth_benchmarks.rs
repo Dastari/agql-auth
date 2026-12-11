@@ -7,6 +7,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
+use agql_auth::AccessTokenOnlyRequest;
 use agql_auth::DEFAULT_MEMORY_AUTH_RATE_LIMIT_CAPACITY;
 use agql_auth::models::{
     AuthRateLimitBucket, AuthRateLimitFlow, AuthRateLimitKey, AuthRateLimitSnapshot,
@@ -20,6 +21,8 @@ use agql_auth::role_scope::{
 };
 use agql_auth::scope_match::HierarchicalScopeOptions;
 use agql_auth::stores::MemoryAuthRateLimitStore;
+#[cfg(feature = "pqc")]
+use agql_auth::{JwtSigningConfig, ML_DSA_SEED_BYTES, MlDsaParameterSet};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -43,6 +46,7 @@ fn main() {
     println!("{}", "-".repeat(88));
 
     bench_jwt_decode(&should_run);
+    bench_jwt_algorithms(&should_run);
     bench_scope_match(&should_run);
     bench_role_expansion(&should_run);
     bench_hashing(&should_run);
@@ -149,6 +153,104 @@ fn bench_jwt_decode(should_run: &impl Fn(&str) -> bool) {
             black_box(user);
         },
     );
+}
+
+/// Signing and verification cost per algorithm, through the public
+/// `AuthService` and `AccessTokenValidator` paths. ML-DSA lanes need `pqc`.
+fn bench_jwt_algorithms(should_run: &impl Fn(&str) -> bool) {
+    #[cfg_attr(not(feature = "pqc"), allow(unused_mut))]
+    let mut lanes: Vec<(&str, AuthConfig)> = vec![
+        ("hs256", AuthConfig::new(HS256_SECRET)),
+        (
+            "rs256",
+            AuthConfig::with_rs256_pem(
+                include_str!("../testdata/bench/rs256-private.pem"),
+                include_str!("../testdata/bench/rs256-public.pem"),
+                "bench-rs256",
+            ),
+        ),
+    ];
+    #[cfg(feature = "pqc")]
+    for (name, parameter_set) in [
+        ("ml_dsa_44", MlDsaParameterSet::MlDsa44),
+        ("ml_dsa_65", MlDsaParameterSet::MlDsa65),
+        ("ml_dsa_87", MlDsaParameterSet::MlDsa87),
+    ] {
+        lanes.push((
+            name,
+            AuthConfig::from_jwt_signing(JwtSigningConfig::MlDsa {
+                parameter_set,
+                seed: [7; ML_DSA_SEED_BYTES],
+                key_id: format!("bench-{name}"),
+            }),
+        ));
+    }
+
+    for (name, config) in lanes {
+        let hmac = config.jwt_signing.algorithm().is_hmac();
+        let builder = AccessTokenValidator::builder()
+            .issuer(config.issuer.clone())
+            .audience(config.audience.clone());
+        let service = AuthService::new(
+            config,
+            Arc::new(BenchUserStore),
+            Arc::new(BenchRefreshStore),
+        )
+        .expect("service");
+        let validator = if hmac {
+            builder.hs256_secret(HS256_SECRET).accept_hmac(true)
+        } else {
+            builder.jwks_json(service.jwks().expect("jwks").to_string())
+        }
+        .build()
+        .expect("validator");
+        let request = || {
+            AccessTokenOnlyRequest::new(
+                "bench-user-1".to_string(),
+                vec!["operator".to_string()],
+                vec!["orders.read".to_string()],
+                SessionContext::for_auth_method(AuthMethod::ServiceToken),
+            )
+        };
+        let token = service
+            .issue_access_token_only(request())
+            .expect("issue")
+            .access_token
+            .clone();
+        let iterations = if name.starts_with("hs") { 5_000 } else { 500 };
+
+        if should_run(&format!("jwt_alg/{name}")) {
+            println!(
+                "{:<48} {:>12}",
+                format!("jwt_alg/{name}/token_bytes"),
+                token.len()
+            );
+        }
+        run_bench(
+            &format!("jwt_alg/{name}/sign"),
+            iterations,
+            should_run,
+            || {
+                black_box(
+                    service
+                        .issue_access_token_only(black_box(request()))
+                        .expect("issue"),
+                );
+            },
+        );
+        run_bench(
+            &format!("jwt_alg/{name}/verify"),
+            iterations,
+            should_run,
+            || {
+                black_box(
+                    validator
+                        .authenticate_access_token(black_box(&token))
+                        .expect("valid token"),
+                );
+            },
+        );
+    }
 }
 
 fn bench_scope_match(should_run: &impl Fn(&str) -> bool) {

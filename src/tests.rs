@@ -60,6 +60,8 @@ mod password_hashing;
 mod password_login;
 #[cfg(feature = "password")]
 mod password_reset_siblings;
+#[cfg(feature = "pqc")]
+mod pqc;
 mod principal_reference;
 #[cfg(any(feature = "oidc", feature = "oauth2"))]
 mod provider_http;

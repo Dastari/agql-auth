@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
+use crate::jws::{JwtValidation, decode_header};
 use async_trait::async_trait;
-use jsonwebtoken::{Validation, decode, decode_header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
@@ -156,7 +156,7 @@ impl OidcProvider {
 
         if !self.allowed_id_token_algs.contains(&header.alg) {
             return Err(AuthError::OidcTokenValidation(format!(
-                "ID token alg {:?} is not allowed",
+                "ID token alg {} is not allowed",
                 header.alg
             )));
         }
@@ -186,30 +186,26 @@ impl OidcProvider {
 
         validate_cached_jwk_for_header(entry, header.alg)?;
 
-        let decoding_key = entry.decoding_key.as_deref().ok_or_else(|| {
+        let key = entry.key.as_ref().ok_or_else(|| {
             AuthError::OidcTokenValidation("ID token verification key is invalid".to_string())
         })?;
-        let mut validation = Validation::new(header.alg);
-        validation.set_audience(std::slice::from_ref(&self.config.client_id));
-        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub", "iat"]);
+        let mut validation = JwtValidation::new(header.alg);
+        let policy = &mut validation.claims;
+        policy.set_audience(std::slice::from_ref(&self.config.client_id));
+        policy.set_required_spec_claims(&["exp", "iss", "aud", "sub", "iat"]);
         // `exp` and `nbf` are checked in `validate_claims` against the
         // injected clock rather than the system clock.
-        validation.validate_exp = false;
-        validation.validate_nbf = false;
+        policy.validate_exp = false;
+        policy.validate_nbf = false;
 
-        let token_data = decode::<RawOidcIdTokenClaims>(id_token, decoding_key, &validation)
+        let claims = crate::jws::decode::<RawOidcIdTokenClaims>(id_token, key, &validation)
             .map_err(|_| {
                 AuthError::OidcTokenValidation(
                     "ID token signature, time, or claim types are invalid".to_string(),
                 )
             })?;
 
-        self.validate_claims(
-            token_data.claims,
-            expected_nonce,
-            discovery,
-            entry.issuer.as_deref(),
-        )
+        self.validate_claims(claims, expected_nonce, discovery, entry.issuer.as_deref())
     }
 
     fn validate_claims(

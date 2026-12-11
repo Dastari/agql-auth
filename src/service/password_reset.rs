@@ -1,4 +1,3 @@
-use jsonwebtoken::decode;
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -135,13 +134,13 @@ where
         &self,
         token: &str,
     ) -> AuthResult<VerifiedPasswordResetToken> {
-        let decoding_key = self
-            .local_jwt_decoding_key(token)
+        let resolved = self
+            .local_jwt_key(token)
             .map_err(|_| AuthError::InvalidPasswordResetToken)?;
-        let validation = self.validation_for_audience(&self.config.audience);
-        let token_data = decode::<PasswordResetTokenClaims>(token, &decoding_key, &validation)
-            .map_err(map_password_reset_decode_error)?;
-        let claims = token_data.claims;
+        let validation = self.validation_for_audience(resolved.algorithm, &self.config.audience);
+        let claims =
+            crate::jws::decode::<PasswordResetTokenClaims>(token, &resolved.key, &validation)
+                .map_err(map_password_reset_decode_error)?;
         if claims.typ.as_deref() != Some(PASSWORD_RESET_TOKEN_TYPE)
             || claims.purpose != PASSWORD_RESET_TOKEN_PURPOSE
             || claims.sub.trim().is_empty()

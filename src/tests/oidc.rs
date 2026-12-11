@@ -2568,3 +2568,138 @@ async fn oidc_jwks_caching_tolerates_rfc9964_akp_keys_alongside_classical_keys()
         .unwrap_err();
     assert!(matches!(err, AuthError::OidcTokenValidation(_)));
 }
+
+#[cfg(feature = "pqc")]
+#[tokio::test]
+async fn oidc_validates_ml_dsa_id_tokens_from_an_akp_jwks() {
+    use crate::jws::ml_dsa::{MlDsaSigningKey, public_jwk};
+    use crate::jws::{JwsEncodeHeader, JwsSigningKey};
+
+    let signing = MlDsaSigningKey::from_seed(MlDsaParameterSet::MlDsa65, &[11; ML_DSA_SEED_BYTES]);
+    let mut jwks = jwks_document("rsa01");
+    jwks["keys"]
+        .as_array_mut()
+        .unwrap()
+        .push(public_jwk("idp-ml-dsa", &signing.verifying_key()));
+    let signing = JwsSigningKey::MlDsa(signing);
+    let sign = |claims: JsonValue, kid: &str| {
+        crate::jws::encode(
+            &JwsEncodeHeader {
+                kid: Some(kid),
+                x5t_s256: None,
+            },
+            &claims,
+            &signing,
+        )
+        .unwrap()
+    };
+
+    let client = MockOidcHttpClient::new();
+    client
+        .get_responses
+        .lock()
+        .unwrap()
+        .insert(JWKS_URI.to_string(), jwks);
+    let provider_for = |algs: &[&str]| {
+        OidcProvider::new(
+            OidcProviderConfig::new("generic", DISCOVERY_URL, CLIENT_ID, REDIRECT_URI)
+                .with_allowed_id_token_algs(algs.iter().copied()),
+            Arc::new(client.clone()),
+        )
+        .unwrap()
+    };
+    let state_store = MemoryOAuthStateStore::default();
+
+    // RS256 plus ML-DSA-65 accepts both during an IdP migration.
+    let provider = provider_for(&["RS256", "ML-DSA-65"]);
+    let request = provider
+        .create_authorization_request(&state_store)
+        .await
+        .unwrap();
+    client.set_token_response(sign(valid_claims(&request.nonce), "idp-ml-dsa"));
+    let outcome = provider
+        .handle_callback(&state_store, callback_with_code(&request, "auth-code"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.claims.subject, SUBJECT);
+
+    let request = provider
+        .create_authorization_request(&state_store)
+        .await
+        .unwrap();
+    client.set_token_response(signed_id_token(valid_claims(&request.nonce), "rsa01"));
+    provider
+        .handle_callback(&state_store, callback_with_code(&request, "auth-code"))
+        .await
+        .unwrap();
+
+    // The default RS256-only allowlist refuses the ML-DSA token.
+    let provider = provider_for(&["RS256"]);
+    let request = provider
+        .create_authorization_request(&state_store)
+        .await
+        .unwrap();
+    client.set_token_response(sign(valid_claims(&request.nonce), "idp-ml-dsa"));
+    let error = provider
+        .handle_callback(&state_store, callback_with_code(&request, "auth-code"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AuthError::OidcTokenValidation(_)));
+
+    // An ML-DSA token naming the RSA kid fails closed.
+    let provider = provider_for(&["RS256", "ML-DSA-65"]);
+    let request = provider
+        .create_authorization_request(&state_store)
+        .await
+        .unwrap();
+    client.set_token_response(sign(valid_claims(&request.nonce), "rsa01"));
+    let error = provider
+        .handle_callback(&state_store, callback_with_code(&request, "auth-code"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AuthError::OidcTokenValidation(_)));
+
+    // ML-DSA-44 is not in the allowlist even though the key set is AKP.
+    let provider = provider_for(&["ML-DSA-44"]);
+    let request = provider
+        .create_authorization_request(&state_store)
+        .await
+        .unwrap();
+    client.set_token_response(sign(valid_claims(&request.nonce), "idp-ml-dsa"));
+    assert!(
+        provider
+            .handle_callback(&state_store, callback_with_code(&request, "auth-code"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn oidc_refuses_a_jwks_that_publishes_an_akp_private_key() {
+    let (provider, client) = generic_provider_and_client();
+    let mut jwks = jwks_document("rsa01");
+    jwks["keys"].as_array_mut().unwrap().push(json!({
+        "kty": "AKP",
+        "alg": "ML-DSA-65",
+        "use": "enc",
+        "kid": "leaked",
+        "pub": "AAAA",
+        "priv": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }));
+    client
+        .get_responses
+        .lock()
+        .unwrap()
+        .insert(JWKS_URI.to_string(), jwks);
+    let state_store = MemoryOAuthStateStore::default();
+    let request = provider
+        .create_authorization_request(&state_store)
+        .await
+        .unwrap();
+    client.set_token_response(signed_id_token(valid_claims(&request.nonce), "rsa01"));
+    let error = provider
+        .handle_callback(&state_store, callback_with_code(&request, "auth-code"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AuthError::OidcDiscovery(_)));
+}

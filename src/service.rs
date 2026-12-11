@@ -26,7 +26,6 @@ use std::sync::Arc;
 use argon2::Argon2;
 #[cfg(feature = "graphql")]
 use async_graphql::Data;
-use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use time::{Duration, OffsetDateTime};
@@ -39,6 +38,8 @@ use crate::claims::{AccessTokenGrantKind, ClaimRequirements, PresentedConfirmati
 use crate::clock::{Clock, SystemClock};
 use crate::config::AuthConfig;
 use crate::errors::AuthError;
+use crate::jws::{JwsAlgorithm, JwtValidation};
+use crate::keys::ResolvedKey;
 use crate::models::AuthUser;
 use crate::principal_reference::VerifiedActiveUserSessionResolver;
 use crate::refresh_reuse_grace::{MAX_REFRESH_REUSE_GRACE, RefreshReuseGraceObserver};
@@ -158,14 +159,14 @@ where
             .issuer(config.issuer.clone())
             .audience(config.audience.clone())
             .key_resolver(jwt_keys.key_resolver())
-            .allowed_algorithms([jwt_keys.algorithm()])
+            .allowed_algorithms(jwt_keys.verification_algorithms())
             .legacy_scope_claims(config.legacy_scope_claims)
             .purpose_policy(PurposePolicy::RequireAccessToken)
             .bearer_parse_mode(BearerParseMode::RequireBearer)
             .clock(session_clock.clone())
             .scope_matcher(scope_matcher.clone());
-        if jwt_keys.algorithm() == Algorithm::HS256 {
-            validator_builder = validator_builder.accept_hs256(true);
+        if jwt_keys.algorithm().is_hmac() {
+            validator_builder = validator_builder.accept_hmac(true);
         }
         let access_token_validator = validator_builder.build()?;
         #[cfg(feature = "password")]
@@ -436,7 +437,9 @@ where
     ///
     /// The current signing key comes first, followed by every
     /// [`AuthConfig::previous_verification_keys`] entry, each with its own
-    /// `kid`. Previous keys verify but never sign. HS256 configurations return
+    /// `kid` and algorithm. RS256 keys are published as `kty: "RSA"` and
+    /// ML-DSA keys (with the `pqc` feature) as RFC 9964 `kty: "AKP"`. Previous
+    /// keys verify but never sign. HMAC configurations return
     /// [`AuthError::JwksUnsupported`].
     pub fn jwks(&self) -> AuthResult<JsonValue> {
         self.jwt_keys.jwks()
@@ -605,16 +608,15 @@ where
 
     /// Selects the verification key for a locally issued JWT by header `alg`
     /// and `kid`: the current signing key or a verification-only previous key.
-    pub(super) fn local_jwt_decoding_key(&self, token: &str) -> AuthResult<Arc<DecodingKey>> {
-        self.jwt_keys.decoding_key_for_token(token)
+    pub(super) fn local_jwt_key(&self, token: &str) -> AuthResult<ResolvedKey> {
+        self.jwt_keys.key_for_token(token)
     }
 
-    pub(super) fn validation_for_audience(&self, audience: &str) -> Validation {
-        build_jwt_validation(
-            self.jwt_keys.algorithm(),
-            &self.config.issuer,
-            &[audience.to_string()],
-            0,
-        )
+    pub(super) fn validation_for_audience(
+        &self,
+        algorithm: JwsAlgorithm,
+        audience: &str,
+    ) -> JwtValidation {
+        build_jwt_validation(algorithm, &self.config.issuer, &[audience.to_string()], 0)
     }
 }

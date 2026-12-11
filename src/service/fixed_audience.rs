@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Weak};
 
-use jsonwebtoken::Algorithm;
 use serde_json::Value as JsonValue;
 
 use super::AuthService;
@@ -108,8 +107,9 @@ where
     /// Returns [`AuthError::InvalidConfiguration`] when the audience is empty,
     /// over 1024 bytes, padded with whitespace, contains control characters, or
     /// matches the owner's normal audience ignoring ASCII case. Also refuses an
-    /// owner without an active-session resolver, and any owner not signing with
-    /// RS256: a receiver verifying an HS256 token would hold the secret that
+    /// owner without an active-session resolver, and any owner signing with an
+    /// HMAC algorithm (RS256 and, with the `pqc` feature, ML-DSA owners are
+    /// accepted): a receiver verifying an HMAC token would hold the secret that
     /// signs normal-audience tokens, so the audience would not confine it.
     ///
     /// ```no_run
@@ -171,7 +171,8 @@ where
     /// contains duplicate audiences (ignoring ASCII case), or any entry is
     /// empty, over 1024 bytes, padded with whitespace, contains control
     /// characters, or matches the owner's normal audience ignoring ASCII case.
-    /// Also requires RS256 signing and a configured active-session resolver.
+    /// Also requires asymmetric (RS256 or ML-DSA) signing and a configured
+    /// active-session resolver.
     pub fn into_shared_with_fixed_audience_delegations<I, S>(
         mut self,
         audiences: I,
@@ -180,9 +181,10 @@ where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        if self.jwt_keys.algorithm() != Algorithm::RS256 {
+        if !self.jwt_keys.algorithm().is_asymmetric() {
             return Err(AuthError::InvalidConfiguration(
-                "fixed-audience delegation requires an RS256 owner".to_string(),
+                "fixed-audience delegation requires an asymmetric (RS256 or ML-DSA) owner"
+                    .to_string(),
             ));
         }
         if self.active_user_session_resolver.is_none() {

@@ -101,10 +101,7 @@ fn rotating_jwks_guard_blocks_while_in_flight_and_clears_on_parse_failure_and_dr
     assert!(set.begin_forced_refresh().is_none());
     guard_two.replace_jwks(&jwks).unwrap();
     assert!(set.resolve(Some("auth-key-1")).is_ok());
-    assert_eq!(
-        set.known_algorithms(),
-        Some(vec![jsonwebtoken::Algorithm::RS256])
-    );
+    assert_eq!(set.known_algorithms(), Some(vec![JwsAlgorithm::Rs256]));
 }
 
 #[test]
@@ -116,11 +113,11 @@ fn rotating_jwks_concurrent_reads_share_arc_decoding_key() {
     let handles = (0..8)
         .map(|_| {
             let set = Arc::clone(&set);
-            let expected = Arc::clone(&first.decoding_key);
+            let expected = first.key.clone();
             thread::spawn(move || {
                 for _ in 0..50 {
                     let resolved = set.resolve(Some("auth-key-1")).unwrap();
-                    assert!(Arc::ptr_eq(&resolved.decoding_key, &expected));
+                    assert!(resolved.key.shares_material_with(&expected));
                 }
             })
         })

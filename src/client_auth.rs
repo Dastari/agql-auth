@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use jsonwebtoken::EncodingKey;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::jws::{JwsAlgorithm, JwsEncodeHeader, JwsSigningKey};
 use crate::util::fill_os_random;
 use crate::{AuthError, AuthResult};
 
@@ -88,15 +89,37 @@ pub enum ClientJwtAlgorithm {
     RS256,
     /// RSASSA-PSS with SHA-256. Use a PKCS#1 or PKCS#8 PEM RSA private key.
     PS256,
+    /// RFC 9964 ML-DSA-44. Use an RFC 9881 PKCS#8 PEM (seed or seed+expanded form), or
+    /// [`ClientJwtSigner::from_ml_dsa_private_jwk`]. Requires the `pqc` feature.
+    #[cfg(feature = "pqc")]
+    #[serde(rename = "ML-DSA-44")]
+    MlDsa44,
+    /// RFC 9964 ML-DSA-65. Use an RFC 9881 PKCS#8 PEM (seed or seed+expanded form), or
+    /// [`ClientJwtSigner::from_ml_dsa_private_jwk`]. Requires the `pqc` feature.
+    #[cfg(feature = "pqc")]
+    #[serde(rename = "ML-DSA-65")]
+    MlDsa65,
+    /// RFC 9964 ML-DSA-87. Use an RFC 9881 PKCS#8 PEM (seed or seed+expanded form), or
+    /// [`ClientJwtSigner::from_ml_dsa_private_jwk`]. Requires the `pqc` feature.
+    #[cfg(feature = "pqc")]
+    #[serde(rename = "ML-DSA-87")]
+    MlDsa87,
 }
 
 impl ClientJwtAlgorithm {
-    fn jwt_algorithm(self) -> Algorithm {
+    /// Returns the JWS algorithm this client algorithm signs with.
+    pub fn jws_algorithm(self) -> JwsAlgorithm {
         match self {
-            Self::ES256 => Algorithm::ES256,
-            Self::ES384 => Algorithm::ES384,
-            Self::RS256 => Algorithm::RS256,
-            Self::PS256 => Algorithm::PS256,
+            Self::ES256 => JwsAlgorithm::Es256,
+            Self::ES384 => JwsAlgorithm::Es384,
+            Self::RS256 => JwsAlgorithm::Rs256,
+            Self::PS256 => JwsAlgorithm::Ps256,
+            #[cfg(feature = "pqc")]
+            Self::MlDsa44 => JwsAlgorithm::MlDsa44,
+            #[cfg(feature = "pqc")]
+            Self::MlDsa65 => JwsAlgorithm::MlDsa65,
+            #[cfg(feature = "pqc")]
+            Self::MlDsa87 => JwsAlgorithm::MlDsa87,
         }
     }
 }
@@ -270,7 +293,7 @@ impl ClientJwtClaims {
 #[derive(Clone)]
 pub struct ClientJwtSigner {
     algorithm: ClientJwtAlgorithm,
-    key: Arc<EncodingKey>,
+    key: Arc<JwsSigningKey>,
     claims: ClientJwtClaims,
 }
 
@@ -309,19 +332,67 @@ impl ClientJwtSigner {
         claims: ClientJwtClaims,
     ) -> AuthResult<Self> {
         claims.validate()?;
-        let key = match algorithm {
-            ClientJwtAlgorithm::ES256 | ClientJwtAlgorithm::ES384 => {
-                EncodingKey::from_ec_pem(private_key_pem)
-            }
-            ClientJwtAlgorithm::RS256 | ClientJwtAlgorithm::PS256 => {
-                EncodingKey::from_rsa_pem(private_key_pem)
-            }
-        }
-        .map_err(|_| {
+        let not_for_algorithm = || {
             AuthError::InvalidConfiguration(
                 "client JWT private key is not a valid PEM key for the algorithm".to_string(),
             )
-        })?;
+        };
+        let classical = |key: jsonwebtoken::errors::Result<EncodingKey>| {
+            key.map(|key| JwsSigningKey::Classical {
+                key,
+                algorithm: algorithm.jws_algorithm(),
+            })
+            .map_err(|_| not_for_algorithm())
+        };
+        let key = match algorithm {
+            ClientJwtAlgorithm::ES256 | ClientJwtAlgorithm::ES384 => {
+                classical(EncodingKey::from_ec_pem(private_key_pem))?
+            }
+            ClientJwtAlgorithm::RS256 | ClientJwtAlgorithm::PS256 => {
+                classical(EncodingKey::from_rsa_pem(private_key_pem))?
+            }
+            #[cfg(feature = "pqc")]
+            ClientJwtAlgorithm::MlDsa44
+            | ClientJwtAlgorithm::MlDsa65
+            | ClientJwtAlgorithm::MlDsa87 => {
+                let pem = std::str::from_utf8(private_key_pem).map_err(|_| not_for_algorithm())?;
+                let key = crate::jws::ml_dsa::MlDsaSigningKey::from_pkcs8_pem(pem)
+                    .map_err(|_| not_for_algorithm())?;
+                if key.parameter_set().algorithm() != algorithm.jws_algorithm() {
+                    return Err(not_for_algorithm());
+                }
+                JwsSigningKey::MlDsa(key)
+            }
+        };
+        Self::from_signing_key(algorithm, key, claims)
+    }
+
+    /// Builds an ML-DSA signer from an RFC 9964 private JWK (`kty: "AKP"`,
+    /// 32-byte seed in `priv`). The JWK `alg` selects the algorithm and its
+    /// `kid` is not used; set [`ClientJwtClaims::key_id`] for the header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidConfiguration`] for an invalid JWK or claim
+    /// template.
+    #[cfg(feature = "pqc")]
+    pub fn from_ml_dsa_private_jwk(jwk_json: &str, claims: ClientJwtClaims) -> AuthResult<Self> {
+        claims.validate()?;
+        let jwk = crate::jws::ml_dsa::parse_private_jwk(jwk_json)?;
+        let algorithm = match jwk.parameter_set {
+            crate::MlDsaParameterSet::MlDsa44 => ClientJwtAlgorithm::MlDsa44,
+            crate::MlDsaParameterSet::MlDsa65 => ClientJwtAlgorithm::MlDsa65,
+            crate::MlDsaParameterSet::MlDsa87 => ClientJwtAlgorithm::MlDsa87,
+        };
+        let key = crate::jws::ml_dsa::MlDsaSigningKey::from_seed(jwk.parameter_set, &jwk.seed);
+        Self::from_signing_key(algorithm, JwsSigningKey::MlDsa(key), claims)
+    }
+
+    fn from_signing_key(
+        algorithm: ClientJwtAlgorithm,
+        key: JwsSigningKey,
+        claims: ClientJwtClaims,
+    ) -> AuthResult<Self> {
         let signer = Self {
             algorithm,
             key: Arc::new(key),
@@ -386,11 +457,11 @@ impl ClientJwtSigner {
             exp,
             jti,
         };
-        let mut header = Header::new(self.algorithm.jwt_algorithm());
-        header.typ = Some("JWT".to_string());
-        header.kid = self.claims.key_id.clone();
-        header.x5t_s256 = self.claims.x509_sha256_thumbprint.clone();
-        encode(&header, &payload, &self.key)
+        let header = JwsEncodeHeader {
+            kid: self.claims.key_id.as_deref(),
+            x5t_s256: self.claims.x509_sha256_thumbprint.as_deref(),
+        };
+        crate::jws::encode(&header, &payload, &self.key)
             .map_err(|_| AuthError::TokenCreation("client JWT signing failed".to_string()))
     }
 }
