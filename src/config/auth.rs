@@ -28,12 +28,14 @@ pub struct AuthConfig {
     pub audience: String,
     /// Configured local JWT signing mode.
     pub jwt_signing: JwtSigningConfig,
-    /// Verification-only RS256 public keys from earlier signing keys.
+    /// Verification-only public keys from earlier signing keys.
     ///
     /// They are published by [`crate::AuthService::jwks`] and accepted by the
     /// service's own validation when a token's `kid` names them, but are never
-    /// used to sign. Keep a key here until every token it signed has expired;
-    /// see `docs/key-rotation.md`. Requires RS256 signing.
+    /// used to sign. Each key keeps its own algorithm, so a rotation may change
+    /// algorithm (for example RS256 to ML-DSA-65). Keep a key here until every
+    /// token it signed has expired; see `docs/key-rotation.md`. Requires
+    /// asymmetric (RS256 or ML-DSA) signing.
     pub previous_verification_keys: Vec<JwtVerificationKey>,
     /// Ordinary session access-token lifetime.
     ///
@@ -127,12 +129,20 @@ impl AuthConfig {
     /// The secret is validated by [`AuthConfig::validate`] and
     /// [`crate::AuthService::new`] and must be at least 32 bytes.
     pub fn with_hs256_secret(secret: impl Into<String>) -> Self {
+        Self::from_jwt_signing(JwtSigningConfig::Hs256 {
+            secret: secret.into(),
+        })
+    }
+
+    /// Creates a configuration that signs with `signing` and uses the
+    /// default issuer, audience, lifetimes, and policies.
+    ///
+    /// This is the constructor for HS384, HS512, and ML-DSA signing.
+    pub fn from_jwt_signing(jwt_signing: JwtSigningConfig) -> Self {
         Self {
             issuer: "agql-auth".to_string(),
             audience: "agql-auth-clients".to_string(),
-            jwt_signing: JwtSigningConfig::Hs256 {
-                secret: secret.into(),
-            },
+            jwt_signing,
             previous_verification_keys: Vec::new(),
             access_token_ttl: Duration::minutes(15),
             max_access_token_ttl: Duration::hours(24),
@@ -156,26 +166,11 @@ impl AuthConfig {
         public_key_pem: impl Into<String>,
         key_id: impl Into<String>,
     ) -> Self {
-        Self {
-            issuer: "agql-auth".to_string(),
-            audience: "agql-auth-clients".to_string(),
-            jwt_signing: JwtSigningConfig::Rs256 {
-                private_key_pem: private_key_pem.into(),
-                public_key_pem: public_key_pem.into(),
-                key_id: key_id.into(),
-            },
-            previous_verification_keys: Vec::new(),
-            access_token_ttl: Duration::minutes(15),
-            max_access_token_ttl: Duration::hours(24),
-            max_session_bound_delegation_ttl: Duration::minutes(15),
-            refresh_token_ttl: Duration::days(30),
-            max_session_lifetime: Some(DEFAULT_MAX_SESSION_LIFETIME),
-            access_token_scope_claim_format: AccessTokenScopeClaimFormat::Standard,
-            legacy_scope_claims: LegacyScopeClaims::Reject,
-            rate_limits: AuthRateLimitConfig::default(),
-            #[cfg(feature = "password")]
-            password_hashing: PasswordHashingConfig::default(),
-        }
+        Self::from_jwt_signing(JwtSigningConfig::Rs256 {
+            private_key_pem: private_key_pem.into(),
+            public_key_pem: public_key_pem.into(),
+            key_id: key_id.into(),
+        })
     }
 
     /// Replaces the local JWT signing configuration.
@@ -207,7 +202,7 @@ impl AuthConfig {
         self
     }
 
-    /// Adds a verification-only public key from an earlier RS256 signing key.
+    /// Adds a verification-only RS256 public key from an earlier signing key.
     ///
     /// See [`Self::previous_verification_keys`].
     #[must_use]
@@ -221,7 +216,7 @@ impl AuthConfig {
         self
     }
 
-    /// Replaces the list of verification-only public keys from earlier RS256 signing keys.
+    /// Replaces the list of verification-only public keys from earlier signing keys.
     #[must_use]
     pub fn with_previous_verification_keys<I>(mut self, keys: I) -> Self
     where
@@ -496,9 +491,11 @@ pub enum LegacyScopeClaims {
 
 /// Signing configuration for locally issued `agql-auth` JWTs.
 ///
-/// `Debug` redacts key material, and `Drop` zeroizes the HS256 secret or RS256
-/// private key PEM.
+/// `Debug` redacts key material, and `Drop` zeroizes the HMAC secret, RS256
+/// private key PEM or ML-DSA seed. New variants may be added in minor
+/// releases, so a `match` needs a wildcard arm.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum JwtSigningConfig {
     /// HS256 signing with a shared symmetric secret.
     Hs256 {
@@ -514,15 +511,186 @@ pub enum JwtSigningConfig {
         /// Key identifier placed in JWT headers and JWKS output.
         key_id: String,
     },
+    /// HS384 signing with a shared symmetric secret.
+    Hs384 {
+        /// Shared signing and validation secret. Must be at least 48 bytes.
+        secret: String,
+    },
+    /// HS512 signing with a shared symmetric secret.
+    Hs512 {
+        /// Shared signing and validation secret. Must be at least 64 bytes.
+        secret: String,
+    },
+    /// RFC 9964 ML-DSA signing (FIPS 204), requires the `pqc` feature.
+    ///
+    /// The public key is derived from the seed, so the pair cannot mismatch.
+    /// [`crate::AuthService::jwks`] publishes it as a `kty: "AKP"` JWK.
+    #[cfg(feature = "pqc")]
+    MlDsa {
+        /// Parameter set; [`crate::MlDsaParameterSet::MlDsa65`] is the
+        /// recommended default.
+        parameter_set: crate::MlDsaParameterSet,
+        /// 32-byte private key seed (the RFC 9964 `priv` value). Generate it
+        /// from a CSPRNG and store it like any other signing secret.
+        seed: [u8; crate::ML_DSA_SEED_BYTES],
+        /// Key identifier placed in JWT headers and JWKS output.
+        key_id: String,
+    },
 }
 
 impl JwtSigningConfig {
+    /// Loads ML-DSA signing from an RFC 9964 private JWK (`kty: "AKP"`, an
+    /// `ML-DSA-*` `alg`, and the 32-byte seed in `priv`).
+    ///
+    /// When the JWK has `pub`, it must match the key derived from `priv`. A
+    /// missing `kid` defaults to the RFC 7638 thumbprint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidConfiguration`] for any other JWK, an
+    /// expanded private key instead of a seed, or a mismatched `pub`.
+    #[cfg(feature = "pqc")]
+    pub fn ml_dsa_from_private_jwk(jwk_json: &str) -> crate::AuthResult<Self> {
+        let jwk = crate::jws::ml_dsa::parse_private_jwk(jwk_json)?;
+        Ok(Self::MlDsa {
+            parameter_set: jwk.parameter_set,
+            seed: *jwk.seed,
+            key_id: jwk.key_id,
+        })
+    }
+
+    /// Loads ML-DSA signing from an RFC 9881 PKCS#8 PEM
+    /// (`-----BEGIN PRIVATE KEY-----`); the key's OID selects the parameter
+    /// set.
+    ///
+    /// The `seed` form and the `both` form (seed plus expanded key, the
+    /// default of `openssl genpkey -algorithm ML-DSA-65` in OpenSSL 3.5) are
+    /// accepted. In the `both` form the expanded key must match the seed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidConfiguration`] for other PEM documents,
+    /// including PKCS#8 keys that carry only the expanded private key.
+    #[cfg(feature = "pqc")]
+    pub fn ml_dsa_from_pkcs8_pem(
+        private_key_pem: &str,
+        key_id: impl Into<String>,
+    ) -> crate::AuthResult<Self> {
+        let key = crate::jws::ml_dsa::MlDsaSigningKey::from_pkcs8_pem(private_key_pem)?;
+        Ok(Self::MlDsa {
+            parameter_set: key.parameter_set(),
+            seed: *key.seed(),
+            key_id: key_id.into(),
+        })
+    }
+
+    /// Generates a new ML-DSA signing key from the operating system CSPRNG.
+    ///
+    /// Persist the key, for example with [`Self::ml_dsa_private_jwk`] and a
+    /// secret manager, and load it with [`Self::ml_dsa_from_private_jwk`]. A
+    /// key generated at every start invalidates all outstanding tokens on
+    /// restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidConfiguration`] when the operating system
+    /// random number generator fails or `key_id` is blank.
+    #[cfg(feature = "pqc")]
+    pub fn generate_ml_dsa(
+        parameter_set: crate::MlDsaParameterSet,
+        key_id: impl Into<String>,
+    ) -> crate::AuthResult<Self> {
+        let key_id = key_id.into();
+        if key_id.trim().is_empty() {
+            return Err(AuthError::InvalidConfiguration(
+                "ML-DSA key_id must not be empty".to_string(),
+            ));
+        }
+        let mut seed = zeroize::Zeroizing::new([0u8; crate::ML_DSA_SEED_BYTES]);
+        getrandom::fill(seed.as_mut()).map_err(|_| {
+            AuthError::InvalidConfiguration("operating system RNG failed".to_string())
+        })?;
+        Ok(Self::MlDsa {
+            parameter_set,
+            seed: *seed,
+            key_id,
+        })
+    }
+
+    /// Returns the public verification key for this signing key, for use in
+    /// [`AuthConfig::previous_verification_keys`] after a rotation.
+    ///
+    /// Returns `None` for HMAC signing, which has no public key.
+    pub fn verification_key(&self) -> Option<JwtVerificationKey> {
+        match self {
+            Self::Hs256 { .. } | Self::Hs384 { .. } | Self::Hs512 { .. } => None,
+            Self::Rs256 {
+                public_key_pem,
+                key_id,
+                ..
+            } => Some(JwtVerificationKey::rs256_pem(
+                key_id.clone(),
+                public_key_pem.clone(),
+            )),
+            #[cfg(feature = "pqc")]
+            Self::MlDsa {
+                parameter_set,
+                seed,
+                key_id,
+            } => {
+                let signing = crate::jws::ml_dsa::MlDsaSigningKey::from_seed(*parameter_set, seed);
+                Some(JwtVerificationKey::ml_dsa(
+                    key_id.clone(),
+                    *parameter_set,
+                    signing.verifying_key().encode(),
+                ))
+            }
+        }
+    }
+
+    /// Exports an ML-DSA key as an RFC 9964 private JWK (`kty: "AKP"`, with
+    /// the seed in `priv`), the format [`Self::ml_dsa_from_private_jwk`]
+    /// reads. Returns `None` for other algorithms.
+    ///
+    /// The JSON contains the private seed; store it as a secret. The
+    /// returned string is zeroized on drop.
+    #[cfg(feature = "pqc")]
+    pub fn ml_dsa_private_jwk(&self) -> Option<zeroize::Zeroizing<String>> {
+        match self {
+            Self::MlDsa {
+                parameter_set,
+                seed,
+                key_id,
+            } => {
+                let signing = crate::jws::ml_dsa::MlDsaSigningKey::from_seed(*parameter_set, seed);
+                Some(crate::jws::ml_dsa::private_jwk_json(key_id, &signing))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the JWS algorithm this configuration signs with.
+    pub fn algorithm(&self) -> crate::JwsAlgorithm {
+        match self {
+            Self::Hs256 { .. } => crate::JwsAlgorithm::Hs256,
+            Self::Hs384 { .. } => crate::JwsAlgorithm::Hs384,
+            Self::Hs512 { .. } => crate::JwsAlgorithm::Hs512,
+            Self::Rs256 { .. } => crate::JwsAlgorithm::Rs256,
+            #[cfg(feature = "pqc")]
+            Self::MlDsa { parameter_set, .. } => parameter_set.algorithm(),
+        }
+    }
+
     pub(crate) fn zeroize_secrets(&mut self) {
         match self {
-            JwtSigningConfig::Hs256 { secret } => secret.zeroize(),
-            JwtSigningConfig::Rs256 {
+            Self::Hs256 { secret } | Self::Hs384 { secret } | Self::Hs512 { secret } => {
+                secret.zeroize();
+            }
+            Self::Rs256 {
                 private_key_pem, ..
             } => private_key_pem.zeroize(),
+            #[cfg(feature = "pqc")]
+            Self::MlDsa { seed, .. } => seed.zeroize(),
         }
     }
 }
@@ -536,14 +704,33 @@ impl Drop for JwtSigningConfig {
 impl fmt::Debug for JwtSigningConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            JwtSigningConfig::Hs256 { .. } => f
+            Self::Hs256 { .. } => f
                 .debug_struct("Hs256")
                 .field("secret", &"[redacted]")
                 .finish(),
-            JwtSigningConfig::Rs256 { key_id, .. } => f
+            Self::Hs384 { .. } => f
+                .debug_struct("Hs384")
+                .field("secret", &"[redacted]")
+                .finish(),
+            Self::Hs512 { .. } => f
+                .debug_struct("Hs512")
+                .field("secret", &"[redacted]")
+                .finish(),
+            Self::Rs256 { key_id, .. } => f
                 .debug_struct("Rs256")
                 .field("private_key_pem", &"[redacted]")
                 .field("public_key_pem", &"[redacted]")
+                .field("key_id", key_id)
+                .finish(),
+            #[cfg(feature = "pqc")]
+            Self::MlDsa {
+                parameter_set,
+                key_id,
+                ..
+            } => f
+                .debug_struct("MlDsa")
+                .field("parameter_set", parameter_set)
+                .field("seed", &"[redacted]")
                 .field("key_id", key_id)
                 .finish(),
         }
@@ -555,13 +742,25 @@ pub const MAX_PREVIOUS_VERIFICATION_KEYS: usize = 8;
 
 /// Verification-only public key of an earlier local signing key.
 ///
-/// Configure it through [`AuthConfig::previous_verification_keys`]. Public key
-/// material is not secret, so `Debug` shows the key id only for brevity.
+/// Configure it through [`AuthConfig::previous_verification_keys`]. Each key
+/// carries its own algorithm, so it may differ from the current signer's.
+/// Public key material is not secret, so `Debug` shows the key id and
+/// algorithm only for brevity.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct JwtVerificationKey {
     key_id: String,
-    public_key_pem: String,
+    material: JwtVerificationKeyMaterial,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum JwtVerificationKeyMaterial {
+    Rs256Pem(String),
+    #[cfg(feature = "pqc")]
+    MlDsa {
+        parameter_set: crate::MlDsaParameterSet,
+        public_key: Vec<u8>,
+    },
 }
 
 impl JwtVerificationKey {
@@ -569,7 +768,25 @@ impl JwtVerificationKey {
     pub fn rs256_pem(key_id: impl Into<String>, public_key_pem: impl Into<String>) -> Self {
         Self {
             key_id: key_id.into(),
-            public_key_pem: public_key_pem.into(),
+            material: JwtVerificationKeyMaterial::Rs256Pem(public_key_pem.into()),
+        }
+    }
+
+    /// Creates an ML-DSA verification key from a raw FIPS 204 public key (the
+    /// decoded `pub` of an RFC 9964 JWK). The length is checked when the
+    /// service starts.
+    #[cfg(feature = "pqc")]
+    pub fn ml_dsa(
+        key_id: impl Into<String>,
+        parameter_set: crate::MlDsaParameterSet,
+        public_key: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            key_id: key_id.into(),
+            material: JwtVerificationKeyMaterial::MlDsa {
+                parameter_set,
+                public_key: public_key.into(),
+            },
         }
     }
 
@@ -578,9 +795,31 @@ impl JwtVerificationKey {
         &self.key_id
     }
 
-    /// PEM-encoded RSA public key.
-    pub fn public_key_pem(&self) -> &str {
-        &self.public_key_pem
+    /// Algorithm the earlier key signed with.
+    pub fn algorithm(&self) -> crate::JwsAlgorithm {
+        match &self.material {
+            JwtVerificationKeyMaterial::Rs256Pem(_) => crate::JwsAlgorithm::Rs256,
+            #[cfg(feature = "pqc")]
+            JwtVerificationKeyMaterial::MlDsa { parameter_set, .. } => parameter_set.algorithm(),
+        }
+    }
+
+    /// PEM-encoded RSA public key, for RS256 keys.
+    pub fn public_key_pem(&self) -> Option<&str> {
+        match &self.material {
+            JwtVerificationKeyMaterial::Rs256Pem(pem) => Some(pem),
+            #[cfg(feature = "pqc")]
+            JwtVerificationKeyMaterial::MlDsa { .. } => None,
+        }
+    }
+
+    /// Raw ML-DSA public key bytes, for ML-DSA keys.
+    #[cfg(feature = "pqc")]
+    pub fn ml_dsa_public_key(&self) -> Option<&[u8]> {
+        match &self.material {
+            JwtVerificationKeyMaterial::MlDsa { public_key, .. } => Some(public_key),
+            JwtVerificationKeyMaterial::Rs256Pem(_) => None,
+        }
     }
 }
 
@@ -588,6 +827,7 @@ impl fmt::Debug for JwtVerificationKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JwtVerificationKey")
             .field("key_id", &self.key_id)
+            .field("algorithm", &self.algorithm())
             .finish_non_exhaustive()
     }
 }

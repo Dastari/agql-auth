@@ -1,5 +1,127 @@
 # Migration Guide
 
+## 0.28.x to 0.29.0
+
+`0.29.0` is a breaking pre-1.0 minor release. It removes `jsonwebtoken` types
+from the public API, adds `HS384`/`HS512` local signing, makes previous
+verification keys cross-algorithm, and adds RFC 9964 ML-DSA (`ML-DSA-44`,
+`ML-DSA-65`, `ML-DSA-87`) behind the new opt-in `pqc` Cargo feature. Hosts that
+neither name `jsonwebtoken` types nor `match` on `JwtSigningConfig` need no
+code changes. See [Post-quantum](docs/post-quantum.md).
+
+### `jsonwebtoken` is no longer part of the public API
+
+`jsonwebtoken::Algorithm` has no ML-DSA variants and is a closed enum, so
+`agql-auth` now has its own algorithm and key types. Hosts and composing
+crates (for example `graphql-orm-router`) no longer need to pin the same
+`jsonwebtoken` version as `agql-auth`; drop the dependency if it was only there
+for type unification.
+
+| 0.28 | 0.29 |
+| --- | --- |
+| `jsonwebtoken::Algorithm::RS256` | `agql_auth::JwsAlgorithm::Rs256` (`Hs256`..`Hs512`, `Rs*`, `Ps*`, `Es256`, `Es384`, `EdDsa`; `MlDsa44`/`65`/`87` with `pqc`) |
+| `Algorithm::from_str("RS256")` | `"RS256".parse::<JwsAlgorithm>()` (exact JOSE names; error `UnsupportedJwsAlgorithm`) |
+| `AccessTokenValidatorBuilder::allowed_algorithms([Algorithm::RS256])` | `allowed_algorithms([JwsAlgorithm::Rs256])` |
+| `ResolvedKey { decoding_key: Arc<DecodingKey>, algorithm: Algorithm, kid }` | `ResolvedKey { key: VerificationKey, algorithm: JwsAlgorithm, kid }`, or `ResolvedKey::new(key, alg, kid)?` / `ResolvedKey::from_jwk_json(json)?` |
+| `Arc::new(DecodingKey::from_rsa_pem(pem)?)` | `VerificationKey::rsa_pem(pem)?` (also `ec_pem`, `ed_pem`, `hmac_secret`, and `ml_dsa` with `pqc`) |
+| `AccessTokenKeyResolver::known_algorithms() -> Option<Vec<Algorithm>>` | `-> Option<Vec<JwsAlgorithm>>` |
+
+`VerificationKey` is a cheap `Clone` (an `Arc` inside) and its `Debug` is
+redacted. `ResolvedKey::new` checks that the key can verify the algorithm (for
+example it refuses an RSA key with `ES256`, or a 32-byte HMAC secret with
+`HS512`); a hand-built `ResolvedKey` with a mismatched pair fails closed at
+verification time instead.
+
+A custom resolver migrates like this:
+
+```rust
+// Before (0.28)
+Ok(ResolvedKey {
+    decoding_key: Arc::new(DecodingKey::from_rsa_pem(pem.as_bytes())?),
+    algorithm: Algorithm::RS256,
+    kid: Some(kid.to_string()),
+})
+
+// After (0.29)
+ResolvedKey::new(
+    VerificationKey::rsa_pem(pem)?,
+    JwsAlgorithm::Rs256,
+    Some(kid.to_string()),
+)
+```
+
+`StaticVerificationKey::new(resolved)` is a new ready-made single-key resolver
+for any algorithm.
+
+`OidcProviderConfig::allowed_id_token_algs` stays `Vec<String>`.
+
+### `JwtSigningConfig` is `#[non_exhaustive]`
+
+New variants: `Hs384 { secret }` (at least 48 bytes), `Hs512 { secret }` (at
+least 64 bytes), and, with `pqc`, `MlDsa { parameter_set, seed, key_id }`. A
+`match` needs a wildcard arm; prefer `JwtSigningConfig::algorithm()`:
+
+```rust
+// Before
+match &config.jwt_signing {
+    JwtSigningConfig::Hs256 { .. } => "hmac",
+    JwtSigningConfig::Rs256 { .. } => "rsa",
+}
+
+// After
+if config.jwt_signing.algorithm().is_hmac() { "hmac" } else { "asymmetric" }
+```
+
+`AuthConfig::from_jwt_signing(signing)` is the constructor for the new
+variants (it applies the same defaults as `with_hs256_secret`).
+
+### Previous verification keys carry their own algorithm
+
+`JwtVerificationKey` now holds an RS256 PEM or, with `pqc`, a raw ML-DSA
+public key, so a rotation can change algorithm (RS256 to ML-DSA and back).
+
+- `JwtVerificationKey::public_key_pem()` returns `Option<&str>` (was `&str`);
+  `None` for ML-DSA keys. Use `algorithm()` and, with `pqc`,
+  `ml_dsa_public_key()`.
+- Build `JwtVerificationKey` with `rs256_pem` or `ml_dsa`, or take it from the
+  old signing configuration with `JwtSigningConfig::verification_key()`.
+- Previous keys with HMAC signing (now including HS384/HS512) are still a
+  configuration error; the message is now "previous verification keys require
+  asymmetric signing" (was "... require RS256 signing").
+- Fixed-audience delegation accepts any asymmetric owner (RS256 or ML-DSA); the
+  HMAC refusal message changed accordingly.
+
+### OIDC
+
+`allowed_id_token_algs` may combine one classical key family with
+`ML-DSA-44`/`65`/`87` (with `pqc`) for a provider's post-quantum rollout. The
+error for an algorithm outside the allowlist reads "ID token alg ... is not
+allowed".
+
+### Behaviour unchanged
+
+- Without `pqc`, RFC 9964 `kty: "AKP"` keys are skipped in JWKS documents as in
+  0.28.1; any AKP key carrying `priv` is now refused outright.
+- Classical verification still runs through `jsonwebtoken` 12 (`rust_crypto`),
+  with the same registered-claim checks and the same error mapping. ML-DSA
+  tokens use the same claim checks.
+- Token claim shapes, `kid` rules and HMAC opt-in (`accept_hmac`) are
+  unchanged.
+
+### Enabling ML-DSA
+
+```toml
+agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.29.0", features = ["pqc"] }
+```
+
+Resource servers (including `graphql-orm-router`) must tolerate `kty: "AKP"`
+keys in the issuer's JWKS before the issuer publishes one; a validator that
+rejects the whole document on an unknown key type breaks as soon as an ML-DSA
+key appears, even while tokens are still RS256. Follow the order in
+[Key rotation](docs/key-rotation.md#rotating-the-issuers-signing-key): upgrade
+and enable `pqc` on every resource server, publish the ML-DSA key, then switch
+signing.
+
 ## 0.27.0 to 0.28.0
 
 `0.28.0` is a breaking pre-1.0 minor release. It upgrades `jsonwebtoken` to 12

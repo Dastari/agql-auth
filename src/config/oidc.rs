@@ -3,8 +3,6 @@ use std::fmt;
 #[cfg(feature = "oidc")]
 use std::str::FromStr;
 
-#[cfg(feature = "oidc")]
-use jsonwebtoken::{Algorithm, AlgorithmFamily};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "oidc")]
 use time::Duration;
@@ -171,9 +169,11 @@ pub struct OidcProviderConfig {
     /// Lifetime for OAuth state records, at most
     /// [`crate::MAX_OAUTH_STATE_TTL_SECONDS`].
     pub state_ttl: Duration,
-    /// Allowed ID-token signature algorithms. All must belong to one key
-    /// family (RSA `RS*`/`PS*`, EC `ES256`/`ES384`, or `EdDSA`); symmetric
-    /// `HS*` algorithms are refused.
+    /// Allowed ID-token signature algorithms. Classical algorithms must
+    /// belong to one key family (RSA `RS*`/`PS*`, EC `ES256`/`ES384`, or
+    /// `EdDSA`); symmetric `HS*` algorithms are refused. With the `pqc`
+    /// feature, `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` may be added
+    /// alongside them for a provider's post-quantum rollout.
     pub allowed_id_token_algs: Vec<String>,
     /// Authorization response mode. Defaults to [`OAuthResponseMode::Query`].
     #[serde(default)]
@@ -589,21 +589,30 @@ impl OidcProviderConfig {
         Ok(())
     }
 
-    /// Parses `allowed_id_token_algs`, requiring one asymmetric key family.
-    pub(crate) fn id_token_algorithms(&self) -> crate::AuthResult<Vec<Algorithm>> {
+    /// Parses `allowed_id_token_algs`, requiring one classical asymmetric key
+    /// family. ML-DSA algorithms (with the `pqc` feature) may be combined with
+    /// it for a provider's classical-to-post-quantum rollout: an RFC 9964 key
+    /// verifies only its own parameter set, so mixing cannot confuse keys.
+    pub(crate) fn id_token_algorithms(&self) -> crate::AuthResult<Vec<crate::JwsAlgorithm>> {
         let invalid = |message: &str| AuthError::InvalidConfiguration(message.to_string());
         let mut family = None;
         let mut algorithms = Vec::with_capacity(self.allowed_id_token_algs.len());
         for name in &self.allowed_id_token_algs {
-            let algorithm = Algorithm::from_str(name).map_err(|_| {
+            let algorithm = crate::JwsAlgorithm::from_str(name).map_err(|_| {
                 invalid("OIDC allowed_id_token_algs contains an unsupported algorithm")
             })?;
-            let algorithm_family = algorithm.family();
-            if algorithm_family == AlgorithmFamily::Hmac {
+            if algorithm.is_hmac() {
                 return Err(invalid(
                     "OIDC allowed_id_token_algs must not contain symmetric HS algorithms",
                 ));
             }
+            if algorithm.is_post_quantum() {
+                if !algorithms.contains(&algorithm) {
+                    algorithms.push(algorithm);
+                }
+                continue;
+            }
+            let algorithm_family = algorithm.family();
             if family.is_some_and(|family| family != algorithm_family) {
                 return Err(invalid(
                     "OIDC allowed_id_token_algs must all belong to one key family",

@@ -143,6 +143,7 @@ pub mod grant;
 pub mod graphql;
 #[cfg(feature = "graphql")]
 pub mod guards;
+pub mod jws;
 pub mod keys;
 pub mod memory_rate_limit;
 pub mod models;
@@ -238,10 +239,13 @@ pub use guards::{
     RequireAnyRole, RequireAnyScope, RequireAuth, RequireChannelScheme, RequireOperation,
     RequirePrincipal, RequirePrincipalScope, RequireResource, RequireRole, RequireScope,
 };
+pub use jws::{JwsAlgorithm, UnsupportedJwsAlgorithm, VerificationKey};
+#[cfg(feature = "pqc")]
+pub use jws::{ML_DSA_SEED_BYTES, MlDsaParameterSet};
 pub use keys::{
     AccessTokenKeyResolver, ForcedRefreshGuard, KeyRefreshPolicy, ResolvedKey, RotatingJwksKeySet,
     StaleKeyPolicy, StaticHs256Key, StaticHs384Key, StaticHs512Key, StaticJwksKeySet,
-    StaticRs256Key,
+    StaticRs256Key, StaticVerificationKey,
 };
 #[cfg(any(feature = "oidc", feature = "oauth2"))]
 #[allow(deprecated)]

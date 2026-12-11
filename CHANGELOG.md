@@ -1,5 +1,81 @@
 # Changelog
 
+## 0.29.0
+
+Breaking pre-1.0 minor release: Phase 1 of the post-quantum plan (#92). Adds
+RFC 9964 ML-DSA JWT signing and verification behind the new opt-in `pqc`
+feature, `HS384`/`HS512` local signing, and cross-algorithm key rotation, and
+removes `jsonwebtoken` types from the public API. See
+[MIGRATION.md](MIGRATION.md#028x-to-0290) and
+[docs/post-quantum.md](docs/post-quantum.md).
+
+### Breaking changes
+
+- **`jsonwebtoken` types removed from the public API.** New
+  `JwsAlgorithm` (`#[non_exhaustive]`, JOSE names via `FromStr`/`Display`/serde)
+  replaces `jsonwebtoken::Algorithm`, and new `VerificationKey` (cheap `Clone`,
+  redacted `Debug`; `rsa_pem`, `ec_pem`, `ed_pem`, `hmac_secret`, `ml_dsa`)
+  replaces `Arc<jsonwebtoken::DecodingKey>`:
+  - `ResolvedKey` is now `{ key: VerificationKey, algorithm: JwsAlgorithm, kid }`
+    with `ResolvedKey::new` (checks the key supports the algorithm) and
+    `ResolvedKey::from_jwk_json`.
+  - `AccessTokenValidatorBuilder::allowed_algorithms` takes `JwsAlgorithm`s.
+  - `AccessTokenKeyResolver::known_algorithms` returns `Vec<JwsAlgorithm>`.
+  - Downstream crates no longer need to unify their `jsonwebtoken` version with
+    `agql-auth`.
+- **`JwtSigningConfig` is `#[non_exhaustive]`** and gains `Hs384`, `Hs512`
+  and (with `pqc`) `MlDsa` variants; `match` needs a wildcard arm. New
+  `JwtSigningConfig::algorithm()`.
+- **`JwtVerificationKey::public_key_pem()` returns `Option<&str>`.** Previous
+  verification keys now carry their own algorithm (`rs256_pem` or, with `pqc`,
+  `ml_dsa`), with `algorithm()` and `ml_dsa_public_key()` accessors.
+- Error messages: "previous verification keys require asymmetric signing"
+  (was "... RS256 signing"); "fixed-audience delegation requires an asymmetric
+  (RS256 or ML-DSA) owner"; OIDC "ID token alg ML-DSA-65 is not allowed"
+  (algorithm now shown by JOSE name).
+- `StaticJwksKeySet`, `RotatingJwksKeySet` and OIDC JWKS fetching refuse a
+  whole JWKS document in which any `kty: "AKP"` key carries `priv` (whatever
+  its `use`), in every build.
+
+### Added
+
+- **RFC 9964 ML-DSA (`pqc` feature, off by default):** `ML-DSA-44`,
+  `ML-DSA-65` and `ML-DSA-87` through the pure-Rust RustCrypto `ml-dsa` 0.1.3
+  backend (not independently audited; see the post-quantum guide):
+  - `AuthService` signing of access, purpose and password-reset tokens with
+    hedged FIPS 204 signatures and the empty JOSE context; `jwks()` publishes a
+    `kty: "AKP"` JWK.
+  - Verification in `AuthService`, `AccessTokenValidator`,
+    `StaticJwksKeySet`, `RotatingJwksKeySet`, OIDC ID tokens
+    (`allowed_id_token_algs` may add `ML-DSA-*` to one classical family),
+    role-scope catalogues and fixed-audience delegation. Signature and public
+    key lengths are checked against the parameter set before verification.
+  - Key loading from an RFC 9964 private JWK
+    (`JwtSigningConfig::ml_dsa_from_private_jwk`), an RFC 9881 PKCS#8 PEM in
+    the seed or seed-plus-expanded form written by OpenSSL 3.5
+    (`ml_dsa_from_pkcs8_pem`; the expanded key must match the seed, and
+    expanded-only keys are refused), or a raw seed; `generate_ml_dsa` and
+    `ml_dsa_private_jwk` for key generation and export.
+  - `ClientJwtAlgorithm::MlDsa44`/`MlDsa65`/`MlDsa87` and
+    `ClientJwtSigner::from_ml_dsa_private_jwk` for `private_key_jwt` client
+    assertions; `ClientJwtSigner::from_pem` accepts ML-DSA PKCS#8 keys.
+  - `MlDsaParameterSet` and `ML_DSA_SEED_BYTES`.
+  - Tests against the RFC 9964 Appendix A JOSE vectors and OpenSSL 3.5
+    generated keys and signatures (`testdata/rfc9964`, `testdata/ml-dsa`).
+- **`HS384` and `HS512` local signing** with 48- and 64-byte minimum secrets.
+- **Cross-algorithm rotation:** previous verification keys may use a different
+  algorithm than the current signer (RS256 to ML-DSA and back);
+  `JwtSigningConfig::verification_key()` returns the public half for that list.
+- `AuthConfig::from_jwt_signing(signing)` constructor.
+- `StaticVerificationKey`, a single-key resolver for any algorithm.
+- `ClientJwtAlgorithm::jws_algorithm()`.
+- Benchmarks: `jwt_alg/*` signing and verification per algorithm
+  (`cargo bench --features pqc -- jwt_alg`).
+
+### CI
+
+- The feature matrix adds a `pqc` lane and an `--all-features` lane.
+
 ## 0.28.1
 
 Additive patch release combining Phase 0 post-quantum crypto-agility (#91),

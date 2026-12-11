@@ -30,10 +30,32 @@ with multiple systems increases blast radius.
 signing mode should be explicit.
 
 `AuthConfig.jwt_signing` is the single authoritative signing configuration; use
-`AuthConfig::with_hs256_secret`, `AuthConfig::with_rs256_pem`, or
-`AuthConfig::set_jwt_signing` to configure or replace signing key material.
-Dropping `AuthConfig` or `JwtSigningConfig` zeroizes the HS256 secret or RS256
-private key PEM.
+`AuthConfig::with_hs256_secret`, `AuthConfig::with_rs256_pem`,
+`AuthConfig::from_jwt_signing`, or `AuthConfig::set_jwt_signing` to configure
+or replace signing key material. Dropping `AuthConfig` or `JwtSigningConfig`
+zeroizes the HMAC secret, RS256 private key PEM, or ML-DSA seed.
+
+`JwtSigningConfig` is `#[non_exhaustive]` since 0.29: a `match` on it needs a
+wildcard arm. `JwtSigningConfig::algorithm()` returns the `JwsAlgorithm` it
+signs with.
+
+## HS384 And HS512
+
+`JwtSigningConfig::Hs384` (secret of at least 48 bytes) and
+`JwtSigningConfig::Hs512` (at least 64 bytes) sign with the larger HMAC hashes
+that CNSA 2.0 asks for. They behave like HS256: no JWKS, no `kid`, no previous
+verification keys.
+
+```rust
+use agql_auth::{AuthConfig, JwtSigningConfig};
+
+let config = AuthConfig::from_jwt_signing(JwtSigningConfig::Hs512 {
+    secret: std::env::var("JWT_HS512_SECRET")?,
+});
+```
+
+Resource servers validate them with `hs384_secret` / `hs512_secret` and
+`accept_hmac(true)`.
 
 ## RS256
 
@@ -70,6 +92,57 @@ RS256 behavior:
 The service parses and validates key material during `AuthService::new`, so
 invalid PEM, empty key IDs, and mismatched keys fail fast.
 
+## ML-DSA (Post-Quantum, `pqc` Feature)
+
+With the opt-in `pqc` Cargo feature, `AuthService` signs with RFC 9964
+ML-DSA (FIPS 204): `ML-DSA-44`, `ML-DSA-65` (recommended) or `ML-DSA-87`
+(CNSA 2.0 level). See [Post-quantum](post-quantum.md) for the posture, sizes
+and the unaudited-backend caveat.
+
+```toml
+agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.29.0", features = ["pqc"] }
+```
+
+The key is a 32-byte seed; the public key is derived from it, so the pair
+cannot mismatch. Load it from any of:
+
+```rust
+use agql_auth::{AuthConfig, JwtSigningConfig, MlDsaParameterSet};
+
+// RFC 9964 private JWK: {"kty":"AKP","alg":"ML-DSA-65","kid":"...","pub":"...","priv":"<seed>"}
+let signing = JwtSigningConfig::ml_dsa_from_private_jwk(&std::env::var("JWT_ML_DSA_JWK")?)?;
+
+// RFC 9881 PKCS#8 PEM, as written by `openssl genpkey -algorithm ML-DSA-65`
+// (OpenSSL 3.5+). The seed-only and seed+expanded forms are accepted.
+let signing = JwtSigningConfig::ml_dsa_from_pkcs8_pem(&pem, "auth-key-2026-12")?;
+
+// Raw seed from a secret manager.
+let signing = JwtSigningConfig::MlDsa {
+    parameter_set: MlDsaParameterSet::MlDsa65,
+    seed,
+    key_id: "auth-key-2026-12".to_string(),
+};
+
+let config = AuthConfig::from_jwt_signing(signing);
+```
+
+`JwtSigningConfig::generate_ml_dsa(parameter_set, key_id)` creates a new key
+from the OS CSPRNG, and `ml_dsa_private_jwk()` exports it (zeroized on drop)
+for storage. Generate once and store it; a key generated at every start
+invalidates all outstanding tokens on restart.
+
+ML-DSA behavior:
+
+- access, purpose and password-reset tokens use `alg = ML-DSA-65` (etc.) and
+  the configured `kid`
+- signing is hedged (randomized), the FIPS 204 default, with the empty
+  context string RFC 9964 requires
+- signatures are 2,420 / 3,309 / 4,627 bytes, so tokens are roughly 3.8 /
+  4.9 / 6.7 KB; size HTTP header limits accordingly
+- verification checks the exact signature length for the parameter set before
+  any lattice arithmetic
+- fixed-audience delegation works with an ML-DSA owner
+
 ## JWKS Export
 
 Host applications can expose public signing keys through their own framework:
@@ -99,12 +172,28 @@ For RS256, `auth.jwks()` returns:
 }
 ```
 
+For ML-DSA, the key is an RFC 9964 `AKP` JWK:
+
+```json
+{
+  "keys": [
+    {
+      "kty": "AKP",
+      "use": "sig",
+      "alg": "ML-DSA-65",
+      "kid": "auth-key-2026-12",
+      "pub": "..."
+    }
+  ]
+}
+```
+
 No private key fields are included. With
 `AuthConfig::previous_verification_keys` configured, the document lists the
 current signing key first and then each previous key, each with its own `kid`;
 see [Key rotation](key-rotation.md#rotating-the-issuers-signing-key).
 
-For HS256, JWKS export returns `AuthError::JwksUnsupported`. A symmetric secret
+For HS256, HS384 and HS512, JWKS export returns `AuthError::JwksUnsupported`. A symmetric secret
 is not public key material and should not be exposed as JWKS.
 
 ## Store-Free Resource-Server Validation
@@ -153,7 +242,7 @@ See [Resource servers](resource-servers.md).
 
 For router or external-service validation:
 
-- prefer RS256 or another future asymmetric mode
+- prefer RS256, or ML-DSA with the `pqc` feature
 - keep the private key only in the auth service
 - expose only the public JWKS document
 - configure routers with issuer, audience, algorithm, and JWKS URL
@@ -200,7 +289,7 @@ needs immediate session revocation.
 
 Purpose tokens are short-lived JWTs for narrow non-session grants, such as a
 mobile upload grant or a one-off capture grant. They are signed with the same
-configured HS256 or RS256 key material but are structurally separated from
+configured signing key but are structurally separated from
 access tokens:
 
 - `typ = "purpose_token"`

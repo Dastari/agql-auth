@@ -53,6 +53,8 @@ by default. The pre-0.14 `scopes` array is rejected by default; see
 ## Validation Policy Highlights
 
 - RS256 by default; explicit algorithm allowlist via `allowed_algorithms`
+  (`JwsAlgorithm` values; `JwsAlgorithm::MlDsa44`/`65`/`87` with the `pqc`
+  feature)
 - Issuer and audience validation (including multi-audience tokens)
 - Expiry and `nbf` checks with configurable bounded clock skew (`leeway_seconds`, max 300)
 - Injectable clock for deterministic tests

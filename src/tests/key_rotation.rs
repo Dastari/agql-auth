@@ -171,12 +171,12 @@ fn static_jwks_labels_each_key_with_its_own_algorithm() {
     let set = StaticJwksKeySet::from_jwks_json(&jwks).unwrap();
     assert_eq!(
         set.resolve(Some("ec-key-1")).unwrap().algorithm,
-        Algorithm::ES256
+        JwsAlgorithm::Es256
     );
 
     let validator = validator_builder()
         .jwks_json(jwks)
-        .allowed_algorithms([Algorithm::ES256])
+        .allowed_algorithms([JwsAlgorithm::Es256])
         .build()
         .unwrap();
     let token = sign(
@@ -247,14 +247,14 @@ fn key_resolver_returning_hmac_keys_requires_accept_hs256() {
     }
 
     let hs384 = Arc::new(FixedResolver(ResolvedKey {
-        decoding_key: Arc::new(DecodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap()),
-        algorithm: Algorithm::HS384,
+        key: VerificationKey::hmac_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
+        algorithm: JwsAlgorithm::Hs384,
         kid: None,
     }));
     assert!(matches!(
         validator_builder()
             .key_resolver(hs384)
-            .allowed_algorithms([Algorithm::HS384])
+            .allowed_algorithms([JwsAlgorithm::Hs384])
             .build(),
         Err(AuthError::InvalidConfiguration(_))
     ));
@@ -281,17 +281,13 @@ fn key_resolver_switching_to_hmac_at_request_time_is_refused() {
         fn resolve(&self, kid: Option<&str>) -> AuthResult<ResolvedKey> {
             Ok(match kid {
                 Some("hmac") => ResolvedKey {
-                    decoding_key: Arc::new(
-                        DecodingKey::from_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
-                    ),
-                    algorithm: Algorithm::HS256,
+                    key: VerificationKey::hmac_secret(TEST_HS256_SECRET.as_bytes()).unwrap(),
+                    algorithm: JwsAlgorithm::Hs256,
                     kid: Some("hmac".into()),
                 },
                 _ => ResolvedKey {
-                    decoding_key: Arc::new(
-                        DecodingKey::from_rsa_pem(RSA_PUBLIC_KEY_A.as_bytes()).unwrap(),
-                    ),
-                    algorithm: Algorithm::RS256,
+                    key: VerificationKey::rsa_pem(RSA_PUBLIC_KEY_A).unwrap(),
+                    algorithm: JwsAlgorithm::Rs256,
                     kid: kid.map(str::to_string),
                 },
             })
@@ -299,7 +295,7 @@ fn key_resolver_switching_to_hmac_at_request_time_is_refused() {
     }
     let validator = validator_builder()
         .key_resolver(Arc::new(SwitchingResolver))
-        .allowed_algorithms([Algorithm::RS256])
+        .allowed_algorithms([JwsAlgorithm::Rs256])
         .build()
         .unwrap();
     let token = sign(
@@ -876,7 +872,7 @@ fn validator_builder_rejects_silent_fallbacks_and_handles_non_rs256_resolvers() 
     ));
     let explicit_custom = validator_builder()
         .key_resolver(custom)
-        .allowed_algorithms([Algorithm::ES256])
+        .allowed_algorithms([JwsAlgorithm::Es256])
         .build()
         .unwrap();
     assert_eq!(
@@ -909,6 +905,9 @@ fn rfc9964_akp_jwk(kid: Option<&str>, alg: Option<&str>) -> JsonValue {
     JsonValue::Object(obj)
 }
 
+// With `pqc`, ML-DSA AKP keys are parsed, so these placeholder keys fail
+// closed instead; `tests::pqc` covers that build.
+#[cfg(not(feature = "pqc"))]
 #[tokio::test]
 async fn rfc9964_akp_keys_are_skipped_in_mixed_static_and_rotating_jwks() {
     let rsa = issuer(RSA_PRIVATE_KEY_A, RSA_PUBLIC_KEY_A, "rsa-key-1");
@@ -935,19 +934,19 @@ async fn rfc9964_akp_keys_are_skipped_in_mixed_static_and_rotating_jwks() {
     let static_set = StaticJwksKeySet::from_jwks_json(&mixed_jwks).unwrap();
     assert_eq!(
         static_set.resolve(Some("rsa-key-1")).unwrap().algorithm,
-        Algorithm::RS256
+        JwsAlgorithm::Rs256
     );
     assert_eq!(
         static_set.resolve(Some("ec-key-1")).unwrap().algorithm,
-        Algorithm::ES256
+        JwsAlgorithm::Es256
     );
     assert!(matches!(
         static_set.resolve(Some("mldsa-65-1")),
         Err(AuthError::InvalidAccessToken)
     ));
     let mut known = static_set.known_algorithms().unwrap();
-    known.sort_by_key(|alg| format!("{alg:?}"));
-    assert_eq!(known, vec![Algorithm::ES256, Algorithm::RS256]);
+    known.sort_by_key(|alg| alg.as_str());
+    assert_eq!(known, vec![JwsAlgorithm::Es256, JwsAlgorithm::Rs256]);
 
     // AccessTokenValidator and RotatingJwksKeySet validate classical tokens seamlessly.
     let rsa_token = access_token(&rsa).await;
@@ -1131,7 +1130,7 @@ fn hs384_and_hs512_static_keys_and_validator_enforce_lengths_opt_in_and_algorith
     ));
     assert_eq!(
         pinned_384.resolve(Some("k384")).unwrap().algorithm,
-        Algorithm::HS384
+        JwsAlgorithm::Hs384
     );
     assert!(!format!("{pinned_384:?}").contains(TEST_HS384_SECRET));
 
@@ -1142,7 +1141,7 @@ fn hs384_and_hs512_static_keys_and_validator_enforce_lengths_opt_in_and_algorith
     ));
     assert_eq!(
         pinned_512.resolve(Some("k512")).unwrap().algorithm,
-        Algorithm::HS512
+        JwsAlgorithm::Hs512
     );
     assert!(!format!("{pinned_512:?}").contains(TEST_HS512_SECRET));
 

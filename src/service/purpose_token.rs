@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use jsonwebtoken::decode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use time::{Duration, OffsetDateTime};
@@ -118,13 +117,12 @@ where
             return Err(AuthError::InvalidPurposeToken);
         }
 
-        let decoding_key = self
-            .local_jwt_decoding_key(token)
+        let resolved = self
+            .local_jwt_key(token)
             .map_err(|_| AuthError::InvalidPurposeToken)?;
-        let validation = self.validation_for_audience(&expected.audience);
-        let token_data = decode::<PurposeTokenClaims>(token, &decoding_key, &validation)
+        let validation = self.validation_for_audience(resolved.algorithm, &expected.audience);
+        let claims = crate::jws::decode::<PurposeTokenClaims>(token, &resolved.key, &validation)
             .map_err(map_purpose_token_decode_error)?;
-        let claims = token_data.claims;
         if claims.typ != PURPOSE_TOKEN_TYPE
             || claims.purpose != expected.purpose
             || claims.aud != expected.audience

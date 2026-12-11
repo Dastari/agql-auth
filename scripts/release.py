@@ -19,6 +19,7 @@ EXPECTED_FEATURES = {
     "oidc": ["dep:percent-encoding"],
     "oauth2": ["dep:percent-encoding"],
     "api-tokens": [],
+    "pqc": ["dep:ml-dsa", "dep:pkcs8", "getrandom/sys_rng"],
 }
 
 

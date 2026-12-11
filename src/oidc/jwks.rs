@@ -2,12 +2,13 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use jsonwebtoken::jwk::{JwkSet, KeyOperations, PublicKeyUse};
-use jsonwebtoken::{Algorithm, DecodingKey};
+use jsonwebtoken::DecodingKey;
+use jsonwebtoken::jwk::{Jwk, KeyOperations, PublicKeyUse};
 use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
 
 use super::OidcProvider;
+use crate::jws::{JwsAlgorithm, VerificationKey};
 use crate::{AuthError, AuthResult};
 
 const FORCED_JWKS_REFRESH_FAILURE_BACKOFF: time::Duration = time::Duration::seconds(5);
@@ -16,7 +17,9 @@ pub(super) struct CachedJwkEntry {
     public_key_use: Option<PublicKeyUse>,
     key_operations: Option<Vec<KeyOperations>>,
     key_algorithm: Option<String>,
-    pub(super) decoding_key: Option<Arc<DecodingKey>>,
+    /// `None` when the key cannot verify signatures in this build, for example
+    /// an RFC 9964 AKP key without the `pqc` feature.
+    pub(super) key: Option<VerificationKey>,
     /// Per-key `issuer` metadata (Microsoft Entra), keyed by the first key
     /// with each `kid`, matching [`JwkSet::find`].
     pub(super) issuer: Option<String>,
@@ -94,22 +97,27 @@ impl OidcProvider {
                 AuthError::OidcDiscovery("provider JWKS request failed".to_string())
             })?;
         let mut key_issuers = jwks_key_issuers(&raw);
-        let jwks: JwkSet = serde_json::from_value(raw).map_err(|_| {
+        let entries = crate::keys::parse_jwk_entries(&raw).ok_or_else(|| {
             AuthError::OidcDiscovery("provider JWKS response was invalid".to_string())
         })?;
-        let mut keys = HashMap::with_capacity(jwks.keys.len());
-        for jwk in jwks.keys {
+        if crate::keys::publishes_akp_private_key(&entries) {
+            return Err(AuthError::OidcDiscovery(
+                "provider JWKS response contains a private key".to_string(),
+            ));
+        }
+        let mut keys = HashMap::with_capacity(entries.len());
+        for (raw_key, jwk) in entries {
             let Some(kid) = jwk.common.key_id.clone() else {
                 continue;
             };
             if let Entry::Vacant(slot) = keys.entry(kid) {
                 let issuer = key_issuers.remove(slot.key());
-                let decoding_key = DecodingKey::from_jwk(&jwk).ok().map(Arc::new);
+                let (key, key_algorithm) = cached_verification_key(&raw_key, &jwk);
                 slot.insert(CachedJwkEntry {
                     public_key_use: jwk.common.public_key_use,
                     key_operations: jwk.common.key_operations,
-                    key_algorithm: jwk.common.key_algorithm.map(|alg| alg.to_string()),
-                    decoding_key,
+                    key_algorithm,
+                    key,
                     issuer,
                 });
             }
@@ -200,7 +208,7 @@ fn jwks_key_issuers(raw: &JsonValue) -> HashMap<String, String> {
 
 pub(super) fn validate_cached_jwk_for_header(
     entry: &CachedJwkEntry,
-    alg: Algorithm,
+    alg: JwsAlgorithm,
 ) -> AuthResult<()> {
     if let Some(public_key_use) = &entry.public_key_use
         && public_key_use != &PublicKeyUse::Signature
@@ -219,7 +227,7 @@ pub(super) fn validate_cached_jwk_for_header(
     }
 
     if let Some(key_alg) = &entry.key_algorithm
-        && !algorithm_matches(key_alg, alg)
+        && key_alg != alg.as_str()
     {
         return Err(AuthError::OidcTokenValidation(
             "JWK alg does not match ID token header alg".to_string(),
@@ -229,20 +237,35 @@ pub(super) fn validate_cached_jwk_for_header(
     Ok(())
 }
 
-fn algorithm_matches(key_alg: &str, alg: Algorithm) -> bool {
-    match alg {
-        Algorithm::HS256 => key_alg == "HS256",
-        Algorithm::HS384 => key_alg == "HS384",
-        Algorithm::HS512 => key_alg == "HS512",
-        Algorithm::ES256 => key_alg == "ES256",
-        Algorithm::ES384 => key_alg == "ES384",
-        Algorithm::RS256 => key_alg == "RS256",
-        Algorithm::RS384 => key_alg == "RS384",
-        Algorithm::RS512 => key_alg == "RS512",
-        Algorithm::PS256 => key_alg == "PS256",
-        Algorithm::PS384 => key_alg == "PS384",
-        Algorithm::PS512 => key_alg == "PS512",
-        Algorithm::EdDSA => key_alg == "EdDSA",
-        _ => key_alg == format!("{alg:?}"),
+/// Parses one provider JWK into a verification key and its declared `alg`.
+///
+/// Unusable keys are cached without a key so a token naming them fails closed
+/// while other keys keep working. RFC 9964 AKP keys carrying `priv` are never
+/// used.
+fn cached_verification_key(
+    raw: &JsonValue,
+    jwk: &Jwk,
+) -> (Option<VerificationKey>, Option<String>) {
+    if raw.get("kty").and_then(JsonValue::as_str) == Some(crate::keys::AKP_KEY_TYPE) {
+        let algorithm = raw
+            .get("alg")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+        #[cfg(feature = "pqc")]
+        if raw.get("priv").is_none()
+            && let Some(parameter_set) = algorithm
+                .as_deref()
+                .and_then(|alg| alg.parse::<JwsAlgorithm>().ok())
+                .and_then(JwsAlgorithm::ml_dsa_parameter_set)
+            && let Some(public_key) = raw.get("pub").and_then(JsonValue::as_str)
+        {
+            let key = crate::jws::ml_dsa::verification_key_from_akp(parameter_set, public_key).ok();
+            return (key, algorithm);
+        }
+        return (None, algorithm);
     }
+    let key = DecodingKey::from_jwk(jwk)
+        .ok()
+        .map(VerificationKey::from_decoding_key);
+    (key, jwk.common.key_algorithm.map(|alg| alg.to_string()))
 }

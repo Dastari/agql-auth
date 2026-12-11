@@ -7,14 +7,16 @@ use std::time::Duration as StdDuration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::jwk::{
-    AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse,
+    AlgorithmParameters, EllipticCurve, Jwk, KeyAlgorithm, KeyOperations, PublicKeyUse,
 };
 use jsonwebtoken::{Algorithm, DecodingKey};
+use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
 
 use crate::AuthResult;
 use crate::clock::{Clock, SystemClock};
 use crate::errors::AuthError;
+use crate::jws::{JwsAlgorithm, VerificationKey};
 
 /// Minimum HS256 secret length in bytes (256 bits), enforced on every HS256 path.
 pub(crate) const MIN_HS256_SECRET_BYTES: usize = 32;
@@ -104,25 +106,71 @@ fn validate_optional_kid(kid: Option<&str>) -> AuthResult<()> {
     Ok(())
 }
 
-/// Returns whether `algorithm` is a symmetric HMAC algorithm.
-pub(crate) fn is_hmac(algorithm: Algorithm) -> bool {
-    matches!(
-        algorithm,
-        Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512
-    )
-}
-
 /// Resolved verification key for a JWT.
 ///
-/// The key verifies only tokens whose header `alg` equals [`Self::algorithm`].
+/// The key verifies only tokens whose header `alg` equals [`Self::algorithm`],
+/// and only when [`VerificationKey::supports`] that algorithm; a mismatched
+/// pair built by hand fails closed at verification time.
 #[derive(Clone)]
 pub struct ResolvedKey {
-    /// Shared decoding key material.
-    pub decoding_key: Arc<DecodingKey>,
+    /// Shared verification key material.
+    pub key: VerificationKey,
     /// Algorithm this key may be used with.
-    pub algorithm: Algorithm,
+    pub algorithm: JwsAlgorithm,
     /// Key id when known.
     pub kid: Option<String>,
+}
+
+impl ResolvedKey {
+    /// Pairs a key with the one algorithm it verifies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidConfiguration`] when `key` cannot verify
+    /// `algorithm` (for example an RSA key with `ES256`, an ML-DSA-44 key with
+    /// `ML-DSA-65`, or a 32-byte HMAC secret with `HS512`) or `kid` is blank.
+    pub fn new(
+        key: VerificationKey,
+        algorithm: JwsAlgorithm,
+        kid: Option<String>,
+    ) -> AuthResult<Self> {
+        validate_optional_kid(kid.as_deref())?;
+        if !key.supports(algorithm) {
+            return Err(AuthError::InvalidConfiguration(format!(
+                "verification key does not support {algorithm}"
+            )));
+        }
+        Ok(Self {
+            key,
+            algorithm,
+            kid,
+        })
+    }
+
+    /// Parses one public JWK with the same rules as [`StaticJwksKeySet`]:
+    /// the algorithm comes from `alg` or the key type, symmetric and private
+    /// keys are refused, and RSA keys must be at least 2048 bits. RFC 9964
+    /// `kty: "AKP"` ML-DSA keys are accepted with the `pqc` feature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidConfiguration`] for malformed, private,
+    /// symmetric, non-signing or unsupported keys.
+    pub fn from_jwk_json(jwk_json: &str) -> AuthResult<Self> {
+        let invalid = || AuthError::InvalidConfiguration("unsupported JWK".to_string());
+        let raw: JsonValue = serde_json::from_str(jwk_json).map_err(|_| invalid())?;
+        let jwk: Jwk = serde_json::from_value(raw.clone()).map_err(|_| invalid())?;
+        if !is_signing_jwk(&jwk) {
+            return Err(invalid());
+        }
+        validate_optional_kid(jwk.common.key_id.as_deref())?;
+        let (algorithm, key) = parse_signing_jwk(&raw, &jwk)?.ok_or_else(invalid)?;
+        Ok(Self {
+            key,
+            algorithm,
+            kid: jwk.common.key_id.clone(),
+        })
+    }
 }
 
 impl std::fmt::Debug for ResolvedKey {
@@ -130,7 +178,7 @@ impl std::fmt::Debug for ResolvedKey {
         f.debug_struct("ResolvedKey")
             .field("algorithm", &self.algorithm)
             .field("kid", &self.kid)
-            .field("decoding_key", &"[redacted]")
+            .field("key", &self.key)
             .finish()
     }
 }
@@ -147,7 +195,7 @@ pub trait AccessTokenKeyResolver: Send + Sync + std::fmt::Debug {
     /// `allowed_algorithms` allowlist when none is specified explicitly.
     /// Returning `None` indicates the resolver cannot enumerate its algorithms
     /// ahead of time.
-    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
+    fn known_algorithms(&self) -> Option<Vec<JwsAlgorithm>> {
         None
     }
 }
@@ -155,7 +203,7 @@ pub trait AccessTokenKeyResolver: Send + Sync + std::fmt::Debug {
 /// Single static RS256 public PEM key.
 #[derive(Clone)]
 pub struct StaticRs256Key {
-    decoding_key: Arc<DecodingKey>,
+    key: VerificationKey,
     kid: Option<String>,
 }
 
@@ -163,14 +211,13 @@ impl StaticRs256Key {
     /// Creates a static RS256 public-key resolver.
     pub fn from_pem(public_key_pem: &str, kid: Option<String>) -> AuthResult<Self> {
         validate_optional_kid(kid.as_deref())?;
-        let decoding_key = DecodingKey::from_rsa_pem(public_key_pem.as_bytes()).map_err(|_| {
-            AuthError::InvalidConfiguration("invalid RS256 public key PEM".to_string())
+        let key = VerificationKey::rsa_pem(public_key_pem).map_err(|error| match error {
+            AuthError::InvalidConfiguration(message) if message.starts_with("RSA key modulus") => {
+                AuthError::InvalidConfiguration(message)
+            }
+            _ => AuthError::InvalidConfiguration("invalid RS256 public key PEM".to_string()),
         })?;
-        validate_rsa_decoding_key(&decoding_key)?;
-        Ok(Self {
-            decoding_key: Arc::new(decoding_key),
-            kid,
-        })
+        Ok(Self { key, kid })
     }
 }
 
@@ -178,7 +225,7 @@ impl std::fmt::Debug for StaticRs256Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StaticRs256Key")
             .field("kid", &self.kid)
-            .field("decoding_key", &"[redacted]")
+            .field("key", &"[redacted]")
             .finish()
     }
 }
@@ -194,14 +241,48 @@ impl AccessTokenKeyResolver for StaticRs256Key {
             return Err(AuthError::InvalidAccessToken);
         }
         Ok(ResolvedKey {
-            decoding_key: Arc::clone(&self.decoding_key),
-            algorithm: Algorithm::RS256,
+            key: self.key.clone(),
+            algorithm: JwsAlgorithm::Rs256,
             kid: self.kid.clone(),
         })
     }
 
-    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
-        Some(vec![Algorithm::RS256])
+    fn known_algorithms(&self) -> Option<Vec<JwsAlgorithm>> {
+        Some(vec![JwsAlgorithm::Rs256])
+    }
+}
+
+/// Single static verification key for any supported algorithm, including
+/// ML-DSA with the `pqc` feature.
+///
+/// `kid` matching follows [`StaticRs256Key`]: a key with a `kid` requires
+/// tokens to carry that `kid`, and a key without one ignores the token `kid`.
+/// Build the key with [`ResolvedKey::new`] or [`ResolvedKey::from_jwk_json`].
+#[derive(Clone, Debug)]
+pub struct StaticVerificationKey {
+    resolved: ResolvedKey,
+}
+
+impl StaticVerificationKey {
+    /// Creates a resolver that always returns `resolved`.
+    pub fn new(resolved: ResolvedKey) -> Self {
+        Self { resolved }
+    }
+}
+
+impl AccessTokenKeyResolver for StaticVerificationKey {
+    fn resolve(&self, kid: Option<&str>) -> AuthResult<ResolvedKey> {
+        match (self.resolved.kid.as_deref(), kid) {
+            (Some(expected), Some(actual)) if expected != actual => {
+                Err(AuthError::InvalidAccessToken)
+            }
+            (Some(_), None) => Err(AuthError::InvalidAccessToken),
+            _ => Ok(self.resolved.clone()),
+        }
+    }
+
+    fn known_algorithms(&self) -> Option<Vec<JwsAlgorithm>> {
+        Some(vec![self.resolved.algorithm])
     }
 }
 
@@ -211,49 +292,47 @@ impl AccessTokenKeyResolver for StaticRs256Key {
 /// its key type when `alg` is absent: RSA as RS256, EC P-256 as ES256, EC
 /// P-384 as ES384 and OKP Ed25519 as EdDSA. A key verifies only tokens whose
 /// header `alg` matches. Keys with `use` other than `sig` or with `key_ops`
-/// that do not include `verify` are skipped. Keys using unrecognized future
-/// key types (such as RFC 9964 `kty: "AKP"` for ML-DSA) with an unrecognized or
-/// omitted `alg` are also skipped during transitional dual-key rollouts as long
-/// as at least one supported signing key remains; their `kid` still participates
-/// in non-empty, uniqueness, and multi-key identification checks.
+/// that do not include `verify` are skipped.
 ///
-/// Parsing refuses symmetric (`oct`) keys, HMAC or encryption `alg` values,
-/// malformed or unsupported classical (`RSA`, `EC`, `OKP`) keys, RSA keys
-/// smaller than 2048 bits, blank/whitespace or duplicate `kid`s, documents with
-/// zero supported signing keys and, in a document with more than one signing
-/// key, any key without a `kid`. A multi-key set resolves only by token `kid`,
-/// so it can hold the outgoing and incoming keys during a rotation overlap. A
-/// one-key set whose JWK has a `kid` requires tokens to carry that `kid`; a
-/// one-key set without a `kid` accepts only tokens without one.
+/// With the `pqc` feature, RFC 9964 `kty: "AKP"` keys whose `alg` is
+/// `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87` are parsed and verify ML-DSA tokens;
+/// their `pub` must have the exact length of the parameter set. Without it,
+/// and for AKP keys with any other or no `alg`, those keys are skipped during
+/// transitional dual-key rollouts as long as at least one supported signing key
+/// remains. Skipped keys still take part in the `kid` non-empty, uniqueness and
+/// multi-key identification checks.
+///
+/// Parsing refuses symmetric (`oct`) keys, any AKP key carrying `priv`, HMAC
+/// or encryption `alg` values, malformed or unsupported classical (`RSA`, `EC`,
+/// `OKP`) keys, RSA keys smaller than 2048 bits, blank/whitespace or duplicate
+/// `kid`s, documents with zero supported signing keys and, in a document with
+/// more than one signing key, any key without a `kid`. A multi-key set resolves
+/// only by token `kid`, so it can hold the outgoing and incoming keys during a
+/// rotation overlap. A one-key set whose JWK has a `kid` requires tokens to
+/// carry that `kid`; a one-key set without a `kid` accepts only tokens without
+/// one.
 #[derive(Clone)]
 pub struct StaticJwksKeySet {
-    keys_by_kid: HashMap<String, (Algorithm, Arc<DecodingKey>)>,
-    unnamed_key: Option<(Algorithm, Arc<DecodingKey>)>,
+    keys_by_kid: HashMap<String, (JwsAlgorithm, VerificationKey)>,
+    unnamed_key: Option<(JwsAlgorithm, VerificationKey)>,
 }
 
 impl StaticJwksKeySet {
     /// Parses a JWKS JSON document into a static key set.
     pub fn from_jwks_json(jwks_json: &str) -> AuthResult<Self> {
         let invalid = |message: &str| AuthError::InvalidConfiguration(message.to_string());
-        let jwks: JwkSet =
+        let document: JsonValue =
             serde_json::from_str(jwks_json).map_err(|_| invalid("invalid JWKS JSON document"))?;
+        let entries =
+            parse_jwk_entries(&document).ok_or_else(|| invalid("invalid JWKS JSON document"))?;
+        // Checked before the signing-key filter, so `use: "enc"` cannot hide it.
+        if publishes_akp_private_key(&entries) {
+            return Err(invalid("JWKS document contains a private key"));
+        }
 
-        let signing_keys = jwks
-            .keys
+        let signing_keys = entries
             .iter()
-            .filter(|jwk| {
-                let use_ok = jwk
-                    .common
-                    .public_key_use
-                    .as_ref()
-                    .is_none_or(|key_use| *key_use == PublicKeyUse::Signature);
-                let ops_ok = jwk
-                    .common
-                    .key_operations
-                    .as_ref()
-                    .is_none_or(|ops| ops.contains(&KeyOperations::Verify));
-                use_ok && ops_ok
-            })
+            .filter(|(_, jwk)| is_signing_jwk(jwk))
             .collect::<Vec<_>>();
         if signing_keys.is_empty() {
             return Err(invalid("JWKS document contains no signing keys"));
@@ -262,7 +341,7 @@ impl StaticJwksKeySet {
         let mut seen_kids = HashSet::with_capacity(signing_keys.len());
         let mut keys_by_kid = HashMap::new();
         let mut unnamed_key = None;
-        for jwk in &signing_keys {
+        for (raw, jwk) in &signing_keys {
             // Enforce key-id rules across every signing key, including skipped
             // future key types (such as RFC 9964 `kty: "AKP"`), so an
             // unsupported key cannot collide on `kid` with a supported key or
@@ -285,21 +364,14 @@ impl StaticJwksKeySet {
                 }
             };
 
-            if is_skippable_unknown_key_type(jwk)? {
+            let Some(entry) = parse_signing_jwk(raw, jwk)? else {
                 continue;
-            }
-
-            let algorithm = jwk_algorithm(jwk)?;
-            if let AlgorithmParameters::RSA(rsa) = &jwk.algorithm {
-                validate_rsa_modulus_b64(&rsa.n)?;
-            }
-            let key =
-                Arc::new(DecodingKey::from_jwk(jwk).map_err(|_| invalid("unsupported JWKS key"))?);
+            };
             match kid {
                 Some(kid) => {
-                    keys_by_kid.insert(kid.to_string(), (algorithm, key));
+                    keys_by_kid.insert(kid.to_string(), entry);
                 }
-                None => unnamed_key = Some((algorithm, key)),
+                None => unnamed_key = Some(entry),
             }
         }
 
@@ -317,7 +389,7 @@ impl StaticJwksKeySet {
         self.keys_by_kid.contains_key(kid)
     }
 
-    pub(crate) fn algorithms_for_kids(&self, kids: &[String]) -> Vec<Algorithm> {
+    pub(crate) fn algorithms_for_kids(&self, kids: &[String]) -> Vec<JwsAlgorithm> {
         let mut algorithms = Vec::new();
         if kids.is_empty() {
             let mut sorted_kids = self.keys_by_kid.keys().collect::<Vec<_>>();
@@ -346,9 +418,117 @@ impl StaticJwksKeySet {
     }
 }
 
-/// Returns `Ok(true)` when `jwk` uses an unrecognized future key type (such as
-/// RFC 9964 `kty: "AKP"` for ML-DSA) that should be skipped during transitional
-/// dual-key rollouts.
+/// Splits a JWKS document into each key's raw JSON and its `jsonwebtoken`
+/// parse. Returns `None` when `keys` is missing, not an array, or holds a
+/// member that is not a JWK object.
+pub(crate) fn parse_jwk_entries(document: &JsonValue) -> Option<Vec<(JsonValue, Jwk)>> {
+    document
+        .get("keys")?
+        .as_array()?
+        .iter()
+        .map(|raw| {
+            let jwk = serde_json::from_value::<Jwk>(raw.clone()).ok()?;
+            Some((raw.clone(), jwk))
+        })
+        .collect()
+}
+
+/// Returns whether any RFC 9964 `kty: "AKP"` entry carries its private seed
+/// (`priv`), whatever its `use` or `key_ops`. A public key set that does so is
+/// refused as a whole.
+pub(crate) fn publishes_akp_private_key(entries: &[(JsonValue, Jwk)]) -> bool {
+    entries.iter().any(|(raw, _)| {
+        raw.get("kty").and_then(JsonValue::as_str) == Some(AKP_KEY_TYPE)
+            && raw.get("priv").is_some()
+    })
+}
+
+/// Returns whether a JWK may verify signatures (`use` absent or `sig`, and
+/// `key_ops` absent or containing `verify`).
+pub(crate) fn is_signing_jwk(jwk: &Jwk) -> bool {
+    let use_ok = jwk
+        .common
+        .public_key_use
+        .as_ref()
+        .is_none_or(|key_use| *key_use == PublicKeyUse::Signature);
+    let ops_ok = jwk
+        .common
+        .key_operations
+        .as_ref()
+        .is_none_or(|ops| ops.contains(&KeyOperations::Verify));
+    use_ok && ops_ok
+}
+
+/// Parses one signing JWK into its algorithm and verification key.
+///
+/// Returns `Ok(None)` for keys that are skipped during transitional rollouts
+/// (unrecognized key types, and RFC 9964 AKP keys whose algorithm this build
+/// does not implement) and an error for keys that must fail closed.
+pub(crate) fn parse_signing_jwk(
+    raw: &JsonValue,
+    jwk: &Jwk,
+) -> AuthResult<Option<(JwsAlgorithm, VerificationKey)>> {
+    let invalid = || AuthError::InvalidConfiguration("unsupported JWKS key".to_string());
+    if raw.get("kty").and_then(JsonValue::as_str) == Some(AKP_KEY_TYPE) {
+        return parse_akp_jwk(raw, jwk);
+    }
+    if is_skippable_unknown_key_type(jwk)? {
+        return Ok(None);
+    }
+    let algorithm = jwk_algorithm(jwk)?;
+    if let AlgorithmParameters::RSA(rsa) = &jwk.algorithm {
+        validate_rsa_modulus_b64(&rsa.n)?;
+    }
+    let key = DecodingKey::from_jwk(jwk).map_err(|_| invalid())?;
+    Ok(Some((
+        algorithm,
+        VerificationKey::classical(key, algorithm.family()),
+    )))
+}
+
+/// RFC 9964 Algorithm Key Pair key type.
+pub(crate) const AKP_KEY_TYPE: &str = "AKP";
+
+/// Parses an RFC 9964 `kty: "AKP"` JWK.
+fn parse_akp_jwk(
+    raw: &JsonValue,
+    jwk: &Jwk,
+) -> AuthResult<Option<(JwsAlgorithm, VerificationKey)>> {
+    let invalid = |message: &str| AuthError::InvalidConfiguration(message.to_string());
+    // A public key set must never publish the private seed.
+    if raw.get("priv").is_some() {
+        return Err(invalid("JWKS document contains a private key"));
+    }
+    let alg = match raw.get("alg") {
+        // RFC 9964 requires `alg`; without it the key cannot be used safely.
+        None => return Ok(None),
+        Some(JsonValue::String(alg)) => alg.as_str(),
+        Some(_) => return Err(invalid("unsupported JWKS key")),
+    };
+    #[cfg(feature = "pqc")]
+    if let Some(parameter_set) = alg
+        .parse::<JwsAlgorithm>()
+        .ok()
+        .and_then(JwsAlgorithm::ml_dsa_parameter_set)
+    {
+        let public_key = raw
+            .get("pub")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| invalid("unsupported JWKS key"))?;
+        let key = crate::jws::ml_dsa::verification_key_from_akp(parameter_set, public_key)?;
+        return Ok(Some((parameter_set.algorithm(), key)));
+    }
+    #[cfg(not(feature = "pqc"))]
+    let _ = alg;
+    // A known classical, HMAC, or encryption `alg` on an AKP key is malformed.
+    match jwk.common.key_algorithm {
+        None | Some(KeyAlgorithm::UNKNOWN_ALGORITHM) => Ok(None),
+        Some(_) => Err(invalid("unsupported JWKS key")),
+    }
+}
+
+/// Returns `Ok(true)` when `jwk` uses an unrecognized future key type that
+/// should be skipped during transitional dual-key rollouts.
 ///
 /// Because `jsonwebtoken::jwk::AlgorithmParameters` is `#[serde(untagged)]`,
 /// malformed classical/symmetric keys (`kty` in `RSA`, `EC`, `OKP`, `oct`) and
@@ -381,36 +561,36 @@ fn is_skippable_unknown_key_type(jwk: &Jwk) -> AuthResult<bool> {
     }
 }
 
-fn jwk_algorithm(jwk: &Jwk) -> AuthResult<Algorithm> {
+fn jwk_algorithm(jwk: &Jwk) -> AuthResult<JwsAlgorithm> {
     let invalid = || AuthError::InvalidConfiguration("unsupported JWKS key".to_string());
     let implied = match &jwk.algorithm {
-        AlgorithmParameters::RSA(_) => Algorithm::RS256,
+        AlgorithmParameters::RSA(_) => JwsAlgorithm::Rs256,
         AlgorithmParameters::EllipticCurve(params) => match params.curve {
-            EllipticCurve::P256 => Algorithm::ES256,
-            EllipticCurve::P384 => Algorithm::ES384,
+            EllipticCurve::P256 => JwsAlgorithm::Es256,
+            EllipticCurve::P384 => JwsAlgorithm::Es384,
             _ => return Err(invalid()),
         },
         AlgorithmParameters::OctetKeyPair(params) if params.curve == EllipticCurve::Ed25519 => {
-            Algorithm::EdDSA
+            JwsAlgorithm::EdDsa
         }
         // Symmetric keys are secrets and never belong in a public key set.
         _ => return Err(invalid()),
     };
     let declared = match jwk.common.key_algorithm {
         None => return Ok(implied),
-        Some(KeyAlgorithm::RS256) => Algorithm::RS256,
-        Some(KeyAlgorithm::RS384) => Algorithm::RS384,
-        Some(KeyAlgorithm::RS512) => Algorithm::RS512,
-        Some(KeyAlgorithm::PS256) => Algorithm::PS256,
-        Some(KeyAlgorithm::PS384) => Algorithm::PS384,
-        Some(KeyAlgorithm::PS512) => Algorithm::PS512,
-        Some(KeyAlgorithm::ES256) => Algorithm::ES256,
-        Some(KeyAlgorithm::ES384) => Algorithm::ES384,
-        Some(KeyAlgorithm::EdDSA) => Algorithm::EdDSA,
+        Some(KeyAlgorithm::RS256) => JwsAlgorithm::Rs256,
+        Some(KeyAlgorithm::RS384) => JwsAlgorithm::Rs384,
+        Some(KeyAlgorithm::RS512) => JwsAlgorithm::Rs512,
+        Some(KeyAlgorithm::PS256) => JwsAlgorithm::Ps256,
+        Some(KeyAlgorithm::PS384) => JwsAlgorithm::Ps384,
+        Some(KeyAlgorithm::PS512) => JwsAlgorithm::Ps512,
+        Some(KeyAlgorithm::ES256) => JwsAlgorithm::Es256,
+        Some(KeyAlgorithm::ES384) => JwsAlgorithm::Es384,
+        Some(KeyAlgorithm::EdDSA) => JwsAlgorithm::EdDsa,
         Some(_) => return Err(invalid()),
     };
     if declared.family() != implied.family()
-        || (implied.family() == jsonwebtoken::AlgorithmFamily::Ec && declared != implied)
+        || (implied.family() == crate::jws::JwsKeyFamily::Ec && declared != implied)
     {
         return Err(invalid());
     }
@@ -441,13 +621,13 @@ impl AccessTokenKeyResolver for StaticJwksKeySet {
             },
         };
         Ok(ResolvedKey {
-            decoding_key: Arc::clone(key),
+            key: key.clone(),
             algorithm: *algorithm,
             kid,
         })
     }
 
-    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
+    fn known_algorithms(&self) -> Option<Vec<JwsAlgorithm>> {
         let algorithms = self.algorithms_for_kids(&[]);
         (!algorithms.is_empty()).then_some(algorithms)
     }
@@ -456,7 +636,7 @@ impl AccessTokenKeyResolver for StaticJwksKeySet {
 /// Static HS256 secret resolver. Requires explicit enablement by the host.
 #[derive(Clone)]
 pub struct StaticHs256Key {
-    decoding_key: Arc<DecodingKey>,
+    key: VerificationKey,
     kid: Option<String>,
 }
 
@@ -467,12 +647,8 @@ impl StaticHs256Key {
     pub fn from_secret(secret: &str, kid: Option<String>) -> AuthResult<Self> {
         validate_optional_kid(kid.as_deref())?;
         validate_hs256_secret(secret)?;
-        let decoding_key = DecodingKey::from_secret(secret.as_bytes())
-            .map_err(|_| AuthError::InvalidConfiguration("invalid HS256 secret".to_string()))?;
-        Ok(Self {
-            decoding_key: Arc::new(decoding_key),
-            kid,
-        })
+        let key = VerificationKey::hmac_secret(secret.as_bytes())?;
+        Ok(Self { key, kid })
     }
 }
 
@@ -480,7 +656,7 @@ impl std::fmt::Debug for StaticHs256Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StaticHs256Key")
             .field("kid", &self.kid)
-            .field("decoding_key", &"[redacted]")
+            .field("key", &"[redacted]")
             .finish()
     }
 }
@@ -496,21 +672,21 @@ impl AccessTokenKeyResolver for StaticHs256Key {
             return Err(AuthError::InvalidAccessToken);
         }
         Ok(ResolvedKey {
-            decoding_key: Arc::clone(&self.decoding_key),
-            algorithm: Algorithm::HS256,
+            key: self.key.clone(),
+            algorithm: JwsAlgorithm::Hs256,
             kid: self.kid.clone(),
         })
     }
 
-    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
-        Some(vec![Algorithm::HS256])
+    fn known_algorithms(&self) -> Option<Vec<JwsAlgorithm>> {
+        Some(vec![JwsAlgorithm::Hs256])
     }
 }
 
 /// Static HS384 secret resolver. Requires explicit HMAC enablement by the host.
 #[derive(Clone)]
 pub struct StaticHs384Key {
-    decoding_key: Arc<DecodingKey>,
+    key: VerificationKey,
     kid: Option<String>,
 }
 
@@ -522,12 +698,8 @@ impl StaticHs384Key {
     pub fn from_secret(secret: &str, kid: Option<String>) -> AuthResult<Self> {
         validate_optional_kid(kid.as_deref())?;
         validate_hs384_secret(secret)?;
-        let decoding_key = DecodingKey::from_secret(secret.as_bytes())
-            .map_err(|_| AuthError::InvalidConfiguration("invalid HS384 secret".to_string()))?;
-        Ok(Self {
-            decoding_key: Arc::new(decoding_key),
-            kid,
-        })
+        let key = VerificationKey::hmac_secret(secret.as_bytes())?;
+        Ok(Self { key, kid })
     }
 }
 
@@ -535,7 +707,7 @@ impl std::fmt::Debug for StaticHs384Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StaticHs384Key")
             .field("kid", &self.kid)
-            .field("decoding_key", &"[redacted]")
+            .field("key", &"[redacted]")
             .finish()
     }
 }
@@ -551,21 +723,21 @@ impl AccessTokenKeyResolver for StaticHs384Key {
             return Err(AuthError::InvalidAccessToken);
         }
         Ok(ResolvedKey {
-            decoding_key: Arc::clone(&self.decoding_key),
-            algorithm: Algorithm::HS384,
+            key: self.key.clone(),
+            algorithm: JwsAlgorithm::Hs384,
             kid: self.kid.clone(),
         })
     }
 
-    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
-        Some(vec![Algorithm::HS384])
+    fn known_algorithms(&self) -> Option<Vec<JwsAlgorithm>> {
+        Some(vec![JwsAlgorithm::Hs384])
     }
 }
 
 /// Static HS512 secret resolver. Requires explicit HMAC enablement by the host.
 #[derive(Clone)]
 pub struct StaticHs512Key {
-    decoding_key: Arc<DecodingKey>,
+    key: VerificationKey,
     kid: Option<String>,
 }
 
@@ -577,12 +749,8 @@ impl StaticHs512Key {
     pub fn from_secret(secret: &str, kid: Option<String>) -> AuthResult<Self> {
         validate_optional_kid(kid.as_deref())?;
         validate_hs512_secret(secret)?;
-        let decoding_key = DecodingKey::from_secret(secret.as_bytes())
-            .map_err(|_| AuthError::InvalidConfiguration("invalid HS512 secret".to_string()))?;
-        Ok(Self {
-            decoding_key: Arc::new(decoding_key),
-            kid,
-        })
+        let key = VerificationKey::hmac_secret(secret.as_bytes())?;
+        Ok(Self { key, kid })
     }
 }
 
@@ -590,7 +758,7 @@ impl std::fmt::Debug for StaticHs512Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StaticHs512Key")
             .field("kid", &self.kid)
-            .field("decoding_key", &"[redacted]")
+            .field("key", &"[redacted]")
             .finish()
     }
 }
@@ -606,14 +774,14 @@ impl AccessTokenKeyResolver for StaticHs512Key {
             return Err(AuthError::InvalidAccessToken);
         }
         Ok(ResolvedKey {
-            decoding_key: Arc::clone(&self.decoding_key),
-            algorithm: Algorithm::HS512,
+            key: self.key.clone(),
+            algorithm: JwsAlgorithm::Hs512,
             kid: self.kid.clone(),
         })
     }
 
-    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
-        Some(vec![Algorithm::HS512])
+    fn known_algorithms(&self) -> Option<Vec<JwsAlgorithm>> {
+        Some(vec![JwsAlgorithm::Hs512])
     }
 }
 
@@ -882,7 +1050,7 @@ impl AccessTokenKeyResolver for RotatingJwksKeySet {
         snapshot.key_set.resolve(kid)
     }
 
-    fn known_algorithms(&self) -> Option<Vec<Algorithm>> {
+    fn known_algorithms(&self) -> Option<Vec<JwsAlgorithm>> {
         self.snapshot
             .read()
             .ok()

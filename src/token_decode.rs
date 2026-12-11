@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use jsonwebtoken::{DecodingKey, Header, Validation, decode};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -16,6 +15,7 @@ use crate::claims::{
 use crate::clock::Clock;
 use crate::config::{AccessTokenScopeClaimFormat, LegacyScopeClaims};
 use crate::errors::AuthError;
+use crate::jws::{JwsAlgorithm, JwsHeader, JwtValidation, VerificationKey};
 use crate::models::AuthUser;
 use crate::session::SessionContext;
 use crate::util::{dedupe_stable, map_access_token_decode_error};
@@ -386,8 +386,8 @@ impl<'de> Deserialize<'de> for AccessTokenClaims {
 }
 
 pub(crate) struct AccessTokenDecodeConfig<'a> {
-    pub(crate) decoding_key: &'a DecodingKey,
-    pub(crate) validation: &'a Validation,
+    pub(crate) key: &'a VerificationKey,
+    pub(crate) validation: &'a JwtValidation,
     pub(crate) leeway_seconds: u64,
     pub(crate) purpose_policy: PurposePolicy,
     pub(crate) legacy_scope_claims: LegacyScopeClaims,
@@ -399,21 +399,21 @@ pub(crate) struct AccessTokenDecodeConfig<'a> {
 }
 
 pub(crate) fn build_jwt_validation(
-    algorithm: jsonwebtoken::Algorithm,
+    algorithm: JwsAlgorithm,
     issuer: &str,
     audiences: &[String],
     leeway_seconds: u64,
-) -> Validation {
-    let mut validation = Validation::new(algorithm);
-    validation.algorithms = vec![algorithm];
-    validation.set_issuer(std::slice::from_ref(&issuer));
-    validation.set_audience(audiences);
-    validation.leeway = leeway_seconds;
+) -> JwtValidation {
+    let mut validation = JwtValidation::new(algorithm);
+    let claims = &mut validation.claims;
+    claims.set_issuer(std::slice::from_ref(&issuer));
+    claims.set_audience(audiences);
+    claims.leeway = leeway_seconds;
     // Perform exp/nbf checks with the injectable clock so tests are
     // deterministic and leeway is applied consistently.
-    validation.validate_exp = false;
-    validation.validate_nbf = false;
-    validation.required_spec_claims.extend(
+    claims.validate_exp = false;
+    claims.validate_nbf = false;
+    claims.required_spec_claims.extend(
         ["exp", "iat", "iss", "aud", "sub"]
             .into_iter()
             .map(str::to_string),
@@ -423,22 +423,21 @@ pub(crate) fn build_jwt_validation(
 
 pub(crate) fn decode_access_token_claims(
     token: &str,
-    header: &Header,
+    header: &JwsHeader,
     config: &AccessTokenDecodeConfig<'_>,
 ) -> AuthResult<DecodedAccessTokenClaims> {
-    if !config.validation.algorithms.contains(&header.alg) {
+    if config.validation.algorithm != header.alg {
         return Err(AuthError::InvalidAccessToken);
     }
 
     // Callers pre-build `Validation` with `validate_exp = false` and
     // `validate_nbf = false` so time checks use the injectable clock and
     // consistent leeway without cloning `Validation` per request.
-    debug_assert!(!config.validation.validate_exp);
-    debug_assert!(!config.validation.validate_nbf);
+    debug_assert!(!config.validation.claims.validate_exp);
+    debug_assert!(!config.validation.claims.validate_nbf);
 
-    let token_data = decode::<AccessTokenClaims>(token, config.decoding_key, config.validation)
+    let mut claims = crate::jws::decode::<AccessTokenClaims>(token, config.key, config.validation)
         .map_err(map_access_token_decode_error)?;
-    let mut claims = token_data.claims;
 
     let expires_at = validate_time_claims(&claims, config)?;
     validate_type_and_purpose(&claims, config.purpose_policy)?;
@@ -560,8 +559,8 @@ fn validate_type_and_purpose(
     }
 }
 
-fn resolve_verified_audience(aud: JsonValue, validation: &Validation) -> Option<String> {
-    let expected = validation.aud.as_ref();
+fn resolve_verified_audience(aud: JsonValue, validation: &JwtValidation) -> Option<String> {
+    let expected = validation.claims.aud.as_ref();
     match aud {
         JsonValue::String(aud) => (!aud.trim().is_empty()
             && expected.is_none_or(|allowed| allowed.contains(&aud)))

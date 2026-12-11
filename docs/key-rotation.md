@@ -6,7 +6,8 @@ happens to be present. Issuer, audience, algorithm allowlist, purpose, expiry,
 
 ## Rotating The Issuer's Signing Key
 
-`AuthService` signs with one RS256 key and can also hold up to
+`AuthService` signs with one asymmetric key (RS256, or ML-DSA with the `pqc`
+feature) and can also hold up to
 `MAX_PREVIOUS_VERIFICATION_KEYS` (8) verification-only previous keys. A
 previous key is published by `jwks()` and accepted by the service's own
 validation (access tokens, purpose tokens, password-reset tokens) when a
@@ -18,6 +19,27 @@ use agql_auth::AuthConfig;
 let config = AuthConfig::with_rs256_pem(new_private_pem, new_public_pem, "auth-key-2026-11")
     .with_previous_verification_key("auth-key-2026-07", old_public_pem);
 ```
+
+A previous key keeps its own algorithm, so a rotation can change algorithm.
+`JwtSigningConfig::verification_key()` returns the public half of a signing
+configuration; for example, moving from RS256 to ML-DSA-65:
+
+```rust
+use agql_auth::{AuthConfig, JwtSigningConfig, JwtVerificationKey, MlDsaParameterSet};
+
+let old = AuthConfig::with_rs256_pem(old_private_pem, old_public_pem, "auth-key-2026-07");
+let previous = old.jwt_signing.verification_key().expect("RS256 has a public key");
+
+let config = AuthConfig::from_jwt_signing(JwtSigningConfig::ml_dsa_from_private_jwk(&jwk)?)
+    .with_previous_verification_keys([previous]);
+// Or, from a published AKP JWK:
+// JwtVerificationKey::ml_dsa("auth-key-2026-12", MlDsaParameterSet::MlDsa65, raw_public_key)
+```
+
+`jwks()` then publishes both keys. Each verifies only tokens whose header
+`alg` is its own algorithm, so a token cannot borrow the other key's `kid`.
+Resource servers loading that JWKS need the `pqc` feature to verify the
+ML-DSA tokens; without it they skip the `AKP` key and keep verifying RS256.
 
 Procedure, with `T` = the longest lifetime of anything the old key signed: the
 access-token maximum (`max_access_token_ttl`, which also bounds ordinary
@@ -43,9 +65,9 @@ signed with the old key fails at once. To withdraw a compromised key, skip the
 wait and remove it immediately; tokens it signed then fail everywhere once
 resource servers refresh.
 
-HS256 has no previous-key support: the secret cannot be published and HS256
-tokens carry no `kid`. A previous key with HS256 signing is a configuration
-error.
+HMAC (HS256, HS384, HS512) has no previous-key support: the secret cannot be
+published and HMAC tokens carry no `kid`. A previous key with HMAC signing is a
+configuration error.
 
 ## Static PEM
 
@@ -57,12 +79,14 @@ let validator = AccessTokenValidator::builder()
     .audience("orders-api")
     .rs256_public_pem(public_pem)
     .key_id("auth-key-2026-07")
-    .allowed_algorithms([jsonwebtoken::Algorithm::RS256])
+    .allowed_algorithms([agql_auth::JwsAlgorithm::Rs256])
     .build()?;
 ```
 
 A PEM holds one key, so it cannot span a rotation. Use a JWKS document for
-overlap.
+overlap. For any other single key, including ML-DSA, build a `ResolvedKey`
+(`ResolvedKey::new` or `ResolvedKey::from_jwk_json`) and install it with
+`key_resolver(Arc::new(StaticVerificationKey::new(resolved)))`.
 
 ## Static JWKS
 
@@ -87,11 +111,17 @@ let validator = AccessTokenValidator::builder()
 
 Each key keeps its own algorithm: the JWK `alg`, or, when absent, RS256 for
 RSA, ES256 for EC P-256, ES384 for EC P-384 and EdDSA for Ed25519. A key only
-verifies tokens whose header `alg` equals its algorithm. The validator's
-allowlist defaults to RS256; add other algorithms with `allowed_algorithms`.
+verifies tokens whose header `alg` equals its algorithm. Without
+`allowed_algorithms`, the allowlist is the set of algorithms in the document.
 Parsing refuses symmetric (`oct`) keys, HMAC or encryption `alg` values,
 duplicate `kid`s and unidentified keys in a multi-key document. Keys whose
 `use` is not `sig` are skipped.
+
+RFC 9964 `kty: "AKP"` keys need an `alg`. With the `pqc` feature,
+`ML-DSA-44`/`65`/`87` keys are parsed and their `pub` must have the exact
+length for the parameter set. Without it, or for another AKP `alg`, they are
+skipped as long as a supported key remains. An AKP key carrying `priv` is
+always refused.
 
 ## Rotating JWKS Set
 

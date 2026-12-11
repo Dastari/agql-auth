@@ -1066,3 +1066,61 @@ async fn multi_audience_fixed_delegation_isolates_receivers_and_validates_startu
             .is_err()
     );
 }
+
+#[cfg(feature = "pqc")]
+#[tokio::test]
+async fn ml_dsa_owner_issues_fixed_audience_tokens_and_hs512_is_refused() {
+    let sessions = active_store(OffsetDateTime::now_utc());
+    let config = AuthConfig::from_jwt_signing(JwtSigningConfig::MlDsa {
+        parameter_set: MlDsaParameterSet::MlDsa65,
+        seed: [21; ML_DSA_SEED_BYTES],
+        key_id: KEY_ID.to_string(),
+    });
+    let (owner, facade) = owner_and_facade(config, &sessions);
+
+    let direct = facade
+        .issue_session_bound_access_token_only(facade_request(&facade, &sessions).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        token_part(&direct.access_token, 0)["alg"],
+        json!("ML-DSA-65")
+    );
+    assert_eq!(token_part(&direct.access_token, 1)["aud"], json!(RECEIVER));
+    assert_eq!(
+        facade
+            .authenticate_access_token(&direct.access_token)
+            .unwrap(),
+        direct.user
+    );
+    assert!(matches!(
+        owner.authenticate_access_token(&direct.access_token),
+        Err(AuthError::InvalidAccessToken)
+    ));
+
+    // The receiver validates from the facade's published AKP JWKS.
+    let receiver = AccessTokenValidator::builder()
+        .issuer("agql-auth")
+        .audience(RECEIVER)
+        .jwks_json(facade.jwks().unwrap().to_string())
+        .key_id(KEY_ID)
+        .build()
+        .unwrap();
+    assert_eq!(
+        receiver
+            .authenticate_access_token(&direct.access_token)
+            .unwrap(),
+        direct.user
+    );
+
+    let hs512 = test_auth_service_with_resolver(
+        AuthConfig::from_jwt_signing(JwtSigningConfig::Hs512 {
+            secret: "h".repeat(64),
+        }),
+        &sessions,
+    );
+    assert!(matches!(
+        startup_error(hs512.into_shared_with_fixed_audience_delegation(RECEIVER)),
+        AuthError::InvalidConfiguration(_)
+    ));
+}

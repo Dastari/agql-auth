@@ -287,8 +287,10 @@ Every discovered endpoint (authorization, token, JWKS and, when present,
 userinfo) must be `https://` as well. A failing document is
 `OidcDiscovery` (`AUTH_SERVICE_UNAVAILABLE`) and is not cached.
 
-`allowed_id_token_algs` must name algorithms of one key family (Entra uses
-`RS256`); `HS*` is refused at configuration time. `redirect_uri` must be an
+`allowed_id_token_algs` must name classical algorithms of one key family
+(Entra uses `RS256`); `HS*` is refused at configuration time. With the `pqc`
+feature, RFC 9964 `ML-DSA-*` algorithms may be listed alongside them for a
+generic provider that publishes `kty: "AKP"` keys; Entra does not today. `redirect_uri` must be an
 absolute `https://` URL without a fragment, and `state_ttl` at most one hour. If an ID token has multiple audiences, `azp` must be
 present and equal to the configured `client_id`; additional audiences must be
 listed in `allowed_additional_audiences`.
